@@ -1276,32 +1276,43 @@ QSize physical_size_for_device_pixel_ratio(QSize size, qreal device_pixel_ratio)
     };
 }
 
-// The strand of the logomark's artwork, which the artwork strokes 109 units wide in a box of 2179 by 1774 units.
-static constexpr auto LOGOMARK_STRAND = "M-4-9c190 274 656 863 919 836s16-774-74-951S503-828-2-829-798-266-898 7s-245 814-5 823S-281 361-29 10s720-886 957-837S948-57 787 232 360 876-86 825-819 247-930-100s-184-752 57-728S-194-283-4-9z"sv;
-static constexpr QSizeF LOGOMARK_BOX { 2179, 1774 };
-
-// The artwork has a heavier strand at small sizes: 128 units up to a width of 30 px, and 109 units from 50 px.
-static qreal logomark_strand_width(qreal logomark_width)
+// Coccinel's ladybug in one color, in the units of UI/Icons/coccinel.svg: the head, the pronotum and the wing cases, with
+// the seven spots, the seam between the wing cases and the edge of the pronotum cut out. The legs and antennae are left
+// out, as they would be thinner than a pixel at the button's size.
+static QPainterPath create_logomark()
 {
-    return clamp(156.5 - 0.95 * logomark_width, 109.0, 128.0);
+    QPainterPath wing_cases;
+    wing_cases.addEllipse(QPointF(256, 310), 133, 140);
+    QPainterPath cuts;
+    struct Spot {
+        qreal x, y, radius;
+    };
+    for (auto spot : { Spot { 152, 248, 20 }, Spot { 190, 305, 28 }, Spot { 166, 392, 21 }, Spot { 360, 248, 20 },
+             Spot { 322, 305, 28 }, Spot { 346, 392, 21 }, Spot { 256, 196, 28 } })
+        cuts.addEllipse(QPointF(spot.x, spot.y), spot.radius, spot.radius);
+    cuts.addRect(250, 170, 12, 280);
+    QPainterPathStroker stroker;
+    stroker.setWidth(14);
+    cuts = cuts.united(stroker.createStroke(parse_svg_path("M172 204Q256 176 340 204"sv)));
+
+    auto front = parse_svg_path("M172 204C168 160 200 136 256 136C312 136 344 160 340 204Q256 176 172 204Z"sv);
+    QPainterPath head;
+    head.addEllipse(QPointF(256, 128), 34, 24);
+    return wing_cases.subtracted(cuts).united(front).united(head);
 }
 
 void paint_logomark(QPainter& painter, QRectF const& rect, QBrush const& brush)
 {
-    static auto const strand = parse_svg_path(LOGOMARK_STRAND);
-    static auto const strand_bounds = strand.boundingRect();
+    static auto const mark = create_logomark();
+    static auto const mark_bounds = mark.boundingRect();
 
-    auto strand_width = logomark_strand_width(min(rect.width(), rect.height() * LOGOMARK_BOX.width() / LOGOMARK_BOX.height()));
-    auto scale = min(rect.width() / (strand_bounds.width() + strand_width), rect.height() / (strand_bounds.height() + strand_width));
-    QPainterPathStroker stroker;
-    stroker.setWidth(strand_width);
-
+    auto scale = min(rect.width() / mark_bounds.width(), rect.height() / mark_bounds.height());
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.translate(rect.center());
     painter.scale(scale, scale);
-    painter.translate(-strand_bounds.center());
-    painter.fillPath(stroker.createStroke(strand), brush);
+    painter.translate(-mark_bounds.center());
+    painter.fillPath(mark, brush);
     painter.restore();
 }
 
