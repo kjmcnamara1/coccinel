@@ -1,0 +1,28 @@
+[package]
+name = "coccinel_gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# GPUI follows the latest stable Rust, which is newer than the toolchain the engine pins, so this prototype is a
+# workspace of its own.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+gpui = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+libc = "0.2"
+libipc_rust = { path = "../../Libraries/LibIPC/Rust" }
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
