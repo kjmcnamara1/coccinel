@@ -1,0 +1,37 @@
+name: Sync upstream
+
+# Fast-forwards master to Ladybird's master, then opens a pull request from master into main when main is behind.
+# Needs the SYNC_TOKEN secret: a fine-grained token for this repository with Contents, Workflows and Pull requests
+# set to read and write. GITHUB_TOKEN cannot do it, because upstream commits often change .github/workflows.
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: sync-upstream
+
+jobs:
+  sync:
+    if: github.repository == 'kjmcnamara1/coccinel'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Fast-forward master to upstream
+        # master never carries fork commits, so this is always a fast-forward.
+        run: gh repo sync "$REPO" --branch master
+
+      - name: Open a pull request from master into main
+        run: |
+          ahead=$(gh api "repos/$REPO/compare/main...master" --jq .ahead_by)
+          echo "main is $ahead commits behind master"
+          [ "$ahead" -gt 0 ] || exit 0
+          open=$(gh pr list -R "$REPO" --head master --base main --state open --json number --jq length)
+          [ "$open" -eq 0 ] || { echo "A sync pull request is already open"; exit 0; }
+          gh pr create -R "$REPO" --head master --base main \
+            --title "Merge upstream Ladybird" \
+            --body "Brings in the latest Ladybird changes. Merge with a merge commit, not squash or rebase, so later syncs keep working. If GitHub reports conflicts, merge \`master\` into \`main\` locally, resolve them, and push."
