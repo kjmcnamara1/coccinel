@@ -167,7 +167,7 @@ pub struct NavigationSnapshots {
 
 /// navigate throws a "SecurityError" DOMException.
 #[derive(Debug)]
-pub(super) struct SecurityError;
+pub struct SecurityError;
 
 /// An HTML::Navigable, held on the stack, which keeps it alive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +257,10 @@ impl NavigableRef {
         Self(cell)
     }
 
+    pub fn as_ptr(self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
     fn core(&self) -> &NavigableCore {
         // SAFETY: The navigable is live, and keeps its core.
         unsafe { web_html_navigable_core(*self).as_ref() }
@@ -268,8 +272,17 @@ impl NavigableRef {
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-parent
-    fn parent(self) -> Option<NavigableRef> {
+    pub fn parent(self) -> Option<NavigableRef> {
         self.core().parent.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
+    pub fn container(self) -> Option<NodeRef> {
+        // SAFETY: The navigable keeps its container alive.
+        self.core()
+            .container
+            .get()
+            .map(|container| unsafe { NodeRef::from_pointer(container) })
     }
 
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container
@@ -305,6 +318,20 @@ impl NavigableRef {
         self.inclusive_ancestors().any(NavigableRef::has_been_destroyed)
     }
 
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-top
+    pub fn top_level_traversable(self) -> NavigableRef {
+        // 1. Let navigable be inputNavigable.
+        let mut navigable = self;
+
+        // 2. While navigable's parent is not null, set navigable to navigable's parent.
+        while let Some(parent) = navigable.parent() {
+            navigable = parent;
+        }
+
+        // 3. Return navigable.
+        navigable
+    }
+
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable
     pub(super) fn is_top_level_traversable(self) -> bool {
         // A top-level traversable is a traversable navigable with a null parent.
@@ -317,13 +344,13 @@ impl NavigableRef {
         receive_from(|context| unsafe { web_html_navigable_active_document_url(self, context, receive_url) })
     }
 
-    fn active_document_origin(self) -> Option<Origin> {
+    pub fn active_document_origin(self) -> Option<Origin> {
         // SAFETY: The navigable is live.
         receive_from(|context| unsafe { web_html_navigable_active_document_origin(self, context, receive_origin) })
     }
 
     /// The active HTML::WindowProxy of the navigable, or null.
-    pub(super) fn active_window_proxy(self) -> *mut c_void {
+    pub fn active_window_proxy(self) -> *mut c_void {
         // SAFETY: The navigable is live.
         unsafe { web_html_navigable_active_window_proxy(self) }
     }
@@ -435,8 +462,15 @@ pub fn is_document_too_deeply_nested_to_load(cx: impl OnMainThread, document: &N
     node_navigable(document).is_some_and(|navigable| is_too_deeply_nested_to_load(*navigable, url, true))
 }
 
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-source-snapshot-params
+pub fn snapshot_source_snapshot_params(cx: impl OnMainThread, source_document: &NodeCell) -> SourceSnapshotParams {
+    let (_, source_document) = main_thread_and_node_of_call(cx, source_document);
+    // SAFETY: The document is live.
+    unsafe { web_html_snapshot_source_snapshot_params(Some(source_document).into()) }
+}
+
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#allowed-to-navigate
-fn allowed_by_sandboxing_to_navigate(
+pub fn allowed_by_sandboxing_to_navigate(
     source: NavigableRef,
     target: NavigableRef,
     source_snapshot_params: &SourceSnapshotParams,
@@ -489,7 +523,7 @@ fn allowed_by_sandboxing_to_navigate(
 
 /// Can run script.
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-pub(super) fn navigate(
+pub(crate) fn navigate(
     _: &mut MainThread<'_>,
     navigable: NavigableRef,
     url: &Url,

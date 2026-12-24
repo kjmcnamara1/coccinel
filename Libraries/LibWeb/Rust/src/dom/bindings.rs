@@ -215,6 +215,7 @@ use crate::html::autocomplete as html_autocomplete;
 use crate::html::button;
 pub use crate::html::close_watcher::CloseWatcherException;
 pub use crate::html::close_watcher::CloseWatcherId;
+pub use crate::html::close_watcher::CloseWatcherManager;
 pub use crate::html::close_watcher::CloseWatcherScriptOps;
 pub use crate::html::close_watcher::close_for_script as close_watcher_close;
 pub use crate::html::close_watcher::destroy_for_script as close_watcher_destroy;
@@ -281,6 +282,7 @@ use crate::html::legend;
 use crate::html::marquee;
 pub use crate::html::media::{HAVE_ENOUGH_DATA, MediaException};
 use crate::html::named_properties;
+use crate::html::navigable::{self as html_navigable, NavigableRef, NavigateParams, SecurityError};
 use crate::html::option;
 pub use crate::html::option::OptionMember;
 use crate::html::options_collection;
@@ -4723,6 +4725,41 @@ pub fn custom_element_registry_of_element(cx: impl OnMainThread, element: &NodeC
     custom_element_registry::look_up_a_custom_element_registry(node(cx, element)).into()
 }
 
+/// Navigates `navigable` to `url` using `source_document`. Can run script.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+pub fn navigate(
+    cx: impl OnMainThread,
+    navigable: NavigableRef,
+    url: &liburl_rust::Url,
+    source_document: &NodeCell,
+    params: &NavigateParams,
+) -> Result<(), SecurityError> {
+    let (mut main_thread, source_document) = main_thread_and_node(cx, source_document);
+    html_navigable::navigate(&mut main_thread, navigable, url, Some(source_document), params)
+}
+
+/// Runs "the end" for `document`, which the user agent acts as if it had stopped parsing. Can run script.
+/// https://html.spec.whatwg.org/multipage/parsing.html#the-end
+pub fn run_the_end_without_an_html_parser(_cx: impl OnMainThread, document: &NodeCell) {
+    the_end::run_the_end_without_an_html_parser(document);
+}
+
+/// Runs the focusing steps for `new_focus_target`, without a fallback target, focus trigger or options.
+/// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
+pub fn run_focusing_steps(cx: impl OnMainThread, new_focus_target: &NodeCell) {
+    let (mut main_thread, new_focus_target) = main_thread_and_node(cx, new_focus_target);
+    html_focus::run_focusing_steps_for(&mut main_thread, new_focus_target);
+}
+
+/// The custom element registry of `document`, or null.
+pub fn custom_element_registry_of_document(cx: impl OnMainThread, document: &NodeCell) -> RawCustomElementRegistry {
+    node(cx, document)
+        .document_core()
+        .custom_element_registry()
+        .get()
+        .into()
+}
+
 /// The custom element definition of `element`, or null.
 pub fn custom_element_definition_of_element(cx: impl OnMainThread, element: &NodeCell) -> RawCustomElementDefinition {
     custom_element_registry::custom_element_definition(node(cx, element)).into()
@@ -5376,6 +5413,20 @@ pub fn window_named_element(cx: impl OnMainThread, document: &NodeCell, name: &a
             NamedElement::Collection(CollectionFilter::NamedElementsOfWindow)
         }
     }
+}
+
+/// Whether an element is among the named objects of the window whose associated Document is the document with the name.
+/// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-nameditem-filter
+pub fn window_has_named_element(cx: impl OnMainThread, document: &NodeCell, name: &ak::Utf16FlyString) -> bool {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    named_properties::window_has_named_element(&main_thread, document, name)
+}
+
+/// The names that elements contribute to the supported property names of the window whose associated Document is the
+/// document. https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
+pub fn window_named_element_names(cx: impl OnMainThread, document: &NodeCell) -> Vec<ak::Utf16FlyString> {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    named_properties::window_named_element_names(&main_thread, document)
 }
 
 /// The supported property names of the document.

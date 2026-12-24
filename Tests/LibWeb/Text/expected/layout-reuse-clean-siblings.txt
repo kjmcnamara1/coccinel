@@ -6,6 +6,7 @@ moved: a changed margin before the next box: reused [#b2.b #b3.b], matches a ful
 moved: an empty box that margins collapse through: reused [#e #b3.b], matches a full rebuild
 moved: negative margins: reused [#b2.b #b3.b #b4.b], matches a full rebuild
 moved: a float before the changed box: reused [], matches a full rebuild
+moved: a collapsed top margin moves siblings past a float: reused [#b3 #b4], text left 0, matches a full rebuild
 moved: a float after the moved boxes: reused [#b2.b #b4], matches a full rebuild
 moved: a box with clearance: reused [#c.b #b3.b], matches a full rebuild
 moved: a percentage height: reused [#pc #b3.b], matches a full rebuild
@@ -26,14 +27,14 @@ moved: a table between the boxes: reused [#b3.b], matches a full rebuild
 moved: a table with collapsed borders between the boxes: reused [#b3.b], matches a full rebuild
 moved: a list item whose empty first box grows: reused [#t #b3.b], matches a full rebuild
 moved: a multi-column container: reused [#a.b #b3.b], matches a full rebuild
-moved: a box with a formatting context of its own and a float in it: reused [#b3.b], matches a full rebuild
+moved: a box with a formatting context of its own and a float in it: reused [#f #b3.b], matches a full rebuild
 moved: margins that stop collapsing through a box: reused [#b2 #b3.b #b4.b], matches a full rebuild
 moved: a container that gets narrower: reused [], matches a full rebuild
 moved: a container whose text-align changes: reused [], matches a full rebuild
 moved: a sticky box: reused [#s.b #b3.b], matches a full rebuild
 moved: a change deep inside a sibling: reused [#a.b #y.b #z.b #b3.b], matches a full rebuild
 moved: two changes in one layout: reused [#b2.b #b4.b], matches a full rebuild
-moved: a scrolled scroll container: reused [#b3.b], scrollTop 30, matches a full rebuild
+moved: a scrolled scroll container: reused [#sc #b3.b], scrollTop 30, matches a full rebuild
 moved: an anchor: reused [#b4.b], matches a full rebuild
 moved: a table cell with a percentage height inside: reused [#pc #b3.b], matches a full rebuild
 moved: a line-clamp container: reused [], matches a full rebuild

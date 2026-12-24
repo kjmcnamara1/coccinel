@@ -338,27 +338,30 @@ Every floating surface has a 1 px hairline ring (`edge`). Shadows are added by l
 
 ### The logomark
 
-- The mark is a 2:3 Lissajous figure (x = sin 2t, y = sin 3t), scaled 179 : 145, drawn as
-  one continuous line on a 22 × 18.4 grid.
-- The artwork has a gradient along its strands, in a dark version for light surfaces and a
-  bright one for dark surfaces. No shadows inside the window.
+- The mark is Coccinel's ladybug, a seven-spot ladybug seen from above, drawn flat in red,
+  black and cream. Its master artwork is `UI/Icons/coccinel.svg`.
+- On dark surfaces the ladybug gets a pale outline, so its black head and legs don't fade.
+  No shadows inside the window.
+- On the Ladybird button the mark is a single-color silhouette in the theme's colors: the
+  head, the pronotum and the wing cases with the spots cut out, without legs or antennae.
+- About animates the ladybug once as it opens and again when it is clicked: it scuttles,
+  twitches its antennae and lifts its wing cases. Reduced motion keeps it still.
 - The mark appears in the window only on the Ladybird button. Ladybird pages may show it
   large (About, welcome).
 
 ### App icon
 
 - A soft lavender-grey tile (`#F5F2FB` to `#E9E5F2`, top to bottom) with a hairline edge,
-  and the artwork at about 68% of the tile width.
+  and the ladybug at about 68% of the tile height.
 - No shine, no shadow on the mark.
-- The strands are slightly heavier than the artwork's, and heavier still at 32 px and
-  smaller, so they don't fade.
 - macOS: Apple's rounded-square grid, built in Icon Composer so the system's Dark, Clear
   and Tinted icon styles apply automatically.
 - Windows: the same rounded-square tile as on macOS.
 - Linux: the tile with a thin, slightly darker bottom edge (GNOME style).
-- Private windows: a violet-dark tile (`#2F2347` to `#1D1430`) with the bright artwork.
+- Private windows: a violet-dark tile (`#2F2347` to `#1D1430`) with the ladybug outlined in
+  lavender.
 - The icon inside the window in the dark theme, as in the update notice: a dark tile
-  (`#2C2A33` to `#1D1C22`) with the bright artwork.
+  (`#2C2A33` to `#1D1C22`) with the ladybug outlined in pale grey.
 
 ---
 

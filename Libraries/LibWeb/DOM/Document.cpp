@@ -1164,17 +1164,6 @@ void Document::reset_load_completion_for_open()
     m_opened_contents_still_loading = true;
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open-window
-WebIDL::ExceptionOr<GC::Ptr<HTML::WindowProxy>> Document::open(Utf16View url, Utf16View name, Utf16View features)
-{
-    // 1. If this is not fully active, then throw an "InvalidAccessError" DOMException.
-    if (!is_fully_active())
-        return WebIDL::InvalidAccessError::create("Cannot perform open on a document that isn't fully active."_utf16);
-
-    // 2. Return the result of running the window open steps with url, name, and features.
-    return window()->window_open_steps(url, name, features);
-}
-
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
 GC::Ptr<HTML::WindowProxy> Document::default_view()
 {
@@ -8069,7 +8058,6 @@ void web_dom_document_set_page_showing(Document*, bool);
 void web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(Document*);
 void web_html_navigable_inform_the_navigation_api_about_aborting_navigation(HTML::LocalNavigable*);
 bool web_html_navigable_ongoing_navigation_is_navigation_id(HTML::LocalNavigable const*);
-void web_html_navigable_stop_loading(HTML::LocalNavigable*);
 }
 
 // NB: The entry global object's associated Document. The entry global object is the global object of the entry
@@ -8145,11 +8133,6 @@ void web_html_navigable_inform_the_navigation_api_about_aborting_navigation(HTML
 bool web_html_navigable_ongoing_navigation_is_navigation_id(HTML::LocalNavigable const* navigable)
 {
     return navigable->ongoing_navigation().has<Utf16String>();
-}
-
-void web_html_navigable_stop_loading(HTML::LocalNavigable* navigable)
-{
-    navigable->stop_loading();
 }
 
 }

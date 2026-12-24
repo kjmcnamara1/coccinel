@@ -2273,14 +2273,20 @@ void web_page_client_request_extension_change_for_testing(HTML::Window& window, 
 
 // Called by Bindings/Rust/src/page/page.rs.
 PageClient* web_page_client(Page&);
+void web_page_window_position(Page const&, Gfx::IntPoint&);
+void web_page_window_size(Page const&, Gfx::IntSize&);
 void web_page_prepare_canvas_contexts_for_compositing(Page&);
+void web_page_hosted_navigables(Page const&, void* navigables, void (*on_navigable)(void*, HTML::Navigable*));
 
 // Called by Bindings/Rust/src/page/page_client.rs.
 u64 web_page_client_id(PageClient const&);
+double web_page_client_device_pixels_per_css_pixel(PageClient const&);
 double web_page_client_maximum_frames_per_second(PageClient const&);
 bool web_page_client_wait_for_display_tick(PageClient&);
 void web_page_client_page_did_report_worker_exception(PageClient&, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno);
 void web_page_client_page_did_close_shared_worker(PageClient&);
+void web_page_client_page_did_consume_user_activation(PageClient&, HTML::UserActivationConsumption);
+void web_page_client_page_did_notify_about_user_activation(PageClient&, DOM::Document const&);
 void web_page_client_page_did_import_service_worker_script(PageClient&, URL::FFI::RustUrl const&, Fetch::Infrastructure::ResponseView const&, Core::ImmutableBytes const& body);
 void web_page_client_page_did_use_service_worker_script(PageClient&, URL::FFI::RustUrl const&);
 void web_page_client_page_did_fetch_imported_service_worker_script_from_network(PageClient&);
@@ -2348,14 +2354,35 @@ PageClient* web_page_client(Page& page)
     return &page.client();
 }
 
+void web_page_window_position(Page const& page, Gfx::IntPoint& position)
+{
+    position = page.window_position().to_type<int>();
+}
+
+void web_page_window_size(Page const& page, Gfx::IntSize& size)
+{
+    size = page.window_size().to_type<int>();
+}
+
 void web_page_prepare_canvas_contexts_for_compositing(Page& page)
 {
     page.prepare_canvas_contexts_for_compositing();
 }
 
+void web_page_hosted_navigables(Page const& page, void* navigables, void (*on_navigable)(void*, HTML::Navigable*))
+{
+    for (auto const& navigable : page.hosted_navigables())
+        on_navigable(navigables, navigable.ptr());
+}
+
 u64 web_page_client_id(PageClient const& page_client)
 {
     return page_client.id().value();
+}
+
+double web_page_client_device_pixels_per_css_pixel(PageClient const& page_client)
+{
+    return page_client.device_pixels_per_css_pixel();
 }
 
 double web_page_client_maximum_frames_per_second(PageClient const& page_client)
@@ -2376,6 +2403,16 @@ void web_page_client_page_did_report_worker_exception(PageClient& page_client, F
 void web_page_client_page_did_close_shared_worker(PageClient& page_client)
 {
     page_client.page_did_close_shared_worker();
+}
+
+void web_page_client_page_did_consume_user_activation(PageClient& page_client, HTML::UserActivationConsumption consumption)
+{
+    page_client.page_did_consume_user_activation(consumption);
+}
+
+void web_page_client_page_did_notify_about_user_activation(PageClient& page_client, DOM::Document const& document)
+{
+    page_client.page_did_notify_about_user_activation(document.id());
 }
 
 void web_page_client_page_did_import_service_worker_script(PageClient& page_client, URL::FFI::RustUrl const& rust_url, Fetch::Infrastructure::ResponseView const& response, Core::ImmutableBytes const& body)
