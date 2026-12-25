@@ -713,7 +713,7 @@ impl Shell {
         };
         let existing = bookmarks.find(&state.url);
         let items = bookmarks.items();
-        let mut folders = vec![(None, "Bookmarks".to_owned())];
+        let mut folders = vec![(None, "Bookmarks bar".to_owned())];
         folders.extend(items.iter().filter(|item| item.url.is_none()).map(|item| {
             let label = if item.path.is_empty() {
                 item.title.clone()
