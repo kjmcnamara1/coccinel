@@ -204,7 +204,7 @@ struct OriginTuple {
 
 #[derive(Clone, Debug, Encode, Decode)]
 enum Host {
-    /// The first octet in the lowest byte.
+    /// The number of the URL spec, with the first octet in the highest byte, as URL::Host serializes it.
     Ipv4(u32),
     Ipv6([u8; 16]),
     Domain(ByteString),
@@ -214,7 +214,7 @@ enum Host {
 impl Host {
     fn serialize(&self) -> String {
         match self {
-            Self::Ipv4(address) => Ipv4Addr::from(address.to_le_bytes()).to_string(),
+            Self::Ipv4(address) => Ipv4Addr::from(*address).to_string(),
             Self::Ipv6(address) => format!("[{}]", Ipv6Addr::from(*address)),
             Self::Domain(name) | Self::Opaque(name) => String::from_utf8_lossy(&name.0).into_owned(),
         }
@@ -563,7 +563,7 @@ mod tests {
         let ipv4 = [
             &[0u8, 0][..],
             &[0],
-            &u32::from_le_bytes([127, 0, 0, 1]).to_ne_bytes(),
+            &u32::from_be_bytes([127, 0, 0, 1]).to_ne_bytes(),
             &[0, 0],
         ]
         .concat();
