@@ -33,6 +33,8 @@ def main() -> None:
         if name == "HubClient":
             requests = " | ".join(m.name.upper() for m in endpoint.messages if m.has_response())
             print(f"    pub fn expects_response(id: i32) -> bool {{\n        matches!(id, {requests})\n    }}")
+            names = "".join(f'        {m.name.upper()} => "{m.name}",\n' for m in endpoint.messages)
+            print(f"    pub fn name(id: i32) -> &'static str {{\n        match id {{\n{names}        _ => \"unknown\",\n        }}\n    }}")
         print("}")
 
 

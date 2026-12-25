@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use libipc_rust::create_anonymous_file;
 use libipc_rust::wire::{ByteString, Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, File, Utf16String};
 
-use crate::types::{Cursor, DmaBufPlane, InputMethodState, KeyEvent, MouseEvent, Rect, SharedImage, Size, ViewState};
+use crate::types::{DmaBufPlane, InputMethodState, KeyEvent, MouseEvent, Rect, SharedImage, Size, ViewState};
 
 /// Web::CSS::PreferredColorScheme::Light
 pub const PREFERRED_COLOR_SCHEME_LIGHT: i32 = 2;
@@ -285,26 +285,6 @@ fn decode_dma_buf_parts<T: Decode>(decoder: &mut Decoder<'_>) -> Result<Vec<T>, 
         return Err(DecodeError::InvalidValue("number of dma-buf planes or objects"));
     }
     (0..count).map(|_| decoder.decode()).collect()
-}
-
-/// Gfx::Cursor
-impl Decode for Cursor {
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let is_image = decoder.decode::<u8>()? != 0;
-        if is_image {
-            return Ok(Self::Arrow);
-        }
-        // Gfx::StandardCursor
-        Ok(match decoder.decode::<i32>()? {
-            1 => Self::Hidden,
-            4 | 24 => Self::Text,
-            5 | 9 => Self::ResizeHorizontal,
-            6 | 10 => Self::ResizeVertical,
-            11 => Self::Pointer,
-            20 => Self::NotAllowed,
-            _ => Self::Arrow,
-        })
-    }
 }
 
 /// The start of Hub::ViewState, up to the last field that the prototype needs.

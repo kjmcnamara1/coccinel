@@ -7,9 +7,9 @@
 mod hub;
 mod input;
 mod page_surface;
-mod shell;
 mod types;
+mod ui;
 
 fn main() -> anyhow::Result<()> {
-    shell::run()
+    ui::run()
 }

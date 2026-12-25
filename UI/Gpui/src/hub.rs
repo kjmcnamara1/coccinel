@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The connection to the Hub: launching it, the requests that the prototype makes of it, and the few of its messages
-//! that the prototype takes in.
+//! The connection to the Hub: launching it, sending to it and reading from it. What the messages mean is in `messages`,
+//! by area.
 
 mod codecs;
 mod gpu_device;
+mod messages;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -27,14 +28,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, ensure};
 use futures::channel::mpsc::UnboundedSender;
 use libipc_rust::transport::{ReceivedMessage, Transport};
-use libipc_rust::wire::{
-    ABANDONED_REQUEST_MESSAGE_ID, DecodeError, Decoder, Encode, Encoder, MessageHeader, Utf16String,
-};
+use libipc_rust::wire::{ABANDONED_REQUEST_MESSAGE_ID, Decoder, Encode, Encoder, MessageHeader};
 
-use crate::types::{
-    BitmapId, FrameEvent, GpuInfo, HubEvent, KeyEvent, MouseEvent, PageId, SharedImage, Size, ViewId, ViewState,
-};
-use codecs::{NewViewRequest, RenderNode, UiInfo};
+use crate::types::{GpuInfo, ViewId};
+use codecs::{RenderNode, UiInfo};
+use messages::{Area, Inbox};
+pub use messages::{Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, TabsEvent, ViewEvent};
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
 
@@ -163,10 +162,14 @@ impl Hub {
 
     fn start(&self, events: UnboundedSender<HubEvent>) -> anyhow::Result<()> {
         let reader = Reader {
-            hub: self.clone(),
-            events,
-            refusing_backing_stores: HashSet::new(),
-            keeping_front_as_backup: HashSet::new(),
+            inbox: Inbox {
+                hub: self.clone(),
+                events,
+            },
+            areas: messages::areas(),
+            traced: std::env::var("COCCINEL_TRACE")
+                .is_ok_and(|value| value == "1")
+                .then(HashSet::new),
         };
         thread::Builder::new()
             .name("HubReader".into())
@@ -217,165 +220,6 @@ impl Hub {
         Ok(response)
     }
 
-    pub fn create_view(&self, scale: f64, frames_per_second: f64) -> anyhow::Result<(ViewId, ViewState)> {
-        let request = NewViewRequest {
-            is_private: 0,
-            device_pixel_ratio: scale,
-            maximum_frames_per_second: frames_per_second,
-            display_id: None,
-            high_dynamic_range_headroom: None,
-            system_theme: Some(codecs::create_system_theme().context("could not share the theme")?),
-            screen_rects: None,
-            owner_view_id: None,
-            page_host_id: None,
-            websites_prefer_dark: false,
-            is_tab: true,
-        };
-        let response = self.call(hub_server::CREATE_VIEW, hub_server::CREATE_VIEW_RESPONSE, |message| {
-            message.with(&request)
-        })?;
-        let mut decoder = Decoder::new(&response.bytes()[MessageHeader::SIZE..], []);
-        let malformed = |error: DecodeError| anyhow!("the new view does not decode: {error:?}");
-        let view: ViewId = decoder.decode().map_err(malformed)?;
-        ensure!(view != 0, "the Hub could not open a page");
-        lock(&self.0.views).push(view);
-        Ok((view, decoder.decode().map_err(malformed)?))
-    }
-
-    pub fn did_start(&self) {
-        self.post(Message::to_hub(hub_server::UI_DID_START));
-    }
-
-    /// The Hub closes the connection over a URL that does not parse, so the caller must only pass one that does.
-    pub fn load(&self, view: ViewId, url: &str) {
-        const HISTORY_BEHAVIOR_AUTO: u8 = 0;
-        self.post(
-            Message::to_hub(hub_server::VIEW_LOAD)
-                .with(&view)
-                .with(&true)
-                .with(url)
-                .with(&None::<()>)
-                .with(&HISTORY_BEHAVIOR_AUTO),
-        );
-    }
-
-    pub fn set_viewport(&self, view: ViewId, size: Size, scale: f64) {
-        self.post(
-            Message::to_hub(hub_server::VIEW_SET_VIEWPORT)
-                .with(&view)
-                .with(&size)
-                .with(&scale),
-        );
-    }
-
-    pub fn set_visible(&self, view: ViewId, visible: bool) {
-        const VISIBLE: u8 = 0;
-        const HIDDEN: u8 = 1;
-        self.post(
-            Message::to_hub(hub_server::VIEW_SET_SYSTEM_VISIBILITY_STATE)
-                .with(&view)
-                .with(&if visible { VISIBLE } else { HIDDEN }),
-        );
-    }
-
-    pub fn set_current_tab(&self, view: ViewId, current: bool) {
-        self.post(
-            Message::to_hub(hub_server::VIEW_SET_CURRENT_TAB_OF_WINDOW)
-                .with(&view)
-                .with(&current),
-        );
-    }
-
-    pub fn set_focused(&self, view: ViewId, focused: bool) {
-        self.post(
-            Message::to_hub(hub_server::VIEW_SET_HAS_SYSTEM_FOCUS)
-                .with(&view)
-                .with(&focused),
-        );
-    }
-
-    pub fn set_active_view(&self, view: Option<ViewId>) {
-        self.post(Message::to_hub(hub_server::ACTIVE_VIEW_CHANGED).with(&view));
-    }
-
-    pub fn set_presents_from_cpu_memory(&self, view: ViewId, enabled: bool) {
-        self.post(
-            Message::to_hub(hub_server::VIEW_SET_PRESENTS_FROM_CPU_MEMORY)
-                .with(&view)
-                .with(&enabled),
-        );
-    }
-
-    fn traverse_history(&self, view: ViewId, delta: i32) {
-        self.post(
-            Message::to_hub(hub_server::VIEW_TRAVERSE_THE_HISTORY_BY_DELTA)
-                .with(&view)
-                .with(&delta),
-        );
-    }
-
-    pub fn go_back(&self, view: ViewId) {
-        self.traverse_history(view, -1);
-    }
-
-    pub fn go_forward(&self, view: ViewId) {
-        self.traverse_history(view, 1);
-    }
-
-    pub fn reload(&self, view: ViewId) {
-        let bypass_cache = false;
-        self.post(Message::to_hub(hub_server::VIEW_RELOAD).with(&view).with(&bypass_cache));
-    }
-
-    pub fn mouse_event(&self, view: ViewId, event: &MouseEvent) {
-        self.post(
-            Message::to_hub(hub_server::VIEW_ENQUEUE_MOUSE_EVENT)
-                .with(&view)
-                .with(&self.next_id())
-                .with(event),
-        );
-    }
-
-    pub fn key_event(&self, view: ViewId, event: &KeyEvent) {
-        self.post(
-            Message::to_hub(hub_server::VIEW_ENQUEUE_KEY_EVENT)
-                .with(&view)
-                .with(&self.next_id())
-                .with(event),
-        );
-    }
-
-    pub fn set_marked_text(&self, view: ViewId, text: &str) {
-        self.post(
-            Message::to_hub(hub_server::VIEW_SET_MARKED_TEXT_FROM_INPUT_METHOD)
-                .with(&view)
-                .with(&Utf16String::from(text)),
-        );
-    }
-
-    pub fn commit_text(&self, view: ViewId, text: &str) {
-        let (replacement_start, replacement_length) = (0i32, 0i32);
-        self.post(
-            Message::to_hub(hub_server::VIEW_COMMIT_TEXT_FROM_INPUT_METHOD)
-                .with(&view)
-                .with(&Utf16String::from(text))
-                .with(&replacement_start)
-                .with(&replacement_length),
-        );
-    }
-
-    pub fn release_backing_store(&self, page: PageId, bitmap: BitmapId) {
-        self.post(
-            Message::to_hub(hub_server::RELEASE_BACKING_STORE)
-                .with(&page)
-                .with(&bitmap),
-        );
-    }
-
-    fn destroy_view(&self, view: ViewId) {
-        self.post(Message::to_hub(hub_server::DESTROY_VIEW).with(&view));
-    }
-
     pub fn shut_down(&self) {
         let Some(mut child) = lock(&self.0.child).take() else {
             return;
@@ -401,25 +245,19 @@ impl Hub {
 
 /// Takes in what the Hub sends, on a thread of its own.
 struct Reader {
-    hub: Hub,
-    events: UnboundedSender<HubEvent>,
-    /// The views whose last backing stores did not decode, so what follows about them goes back to the Compositor.
-    refusing_backing_stores: HashSet<ViewId>,
-    /// The views that go on showing their frame when their backing stores are cleared, until the next ones are there.
-    keeping_front_as_backup: HashSet<ViewId>,
+    inbox: Inbox,
+    areas: Vec<Box<dyn Area>>,
+    /// The names of the messages that no area decodes and that have been traced already.
+    traced: Option<HashSet<i32>>,
 }
 
 impl Reader {
     fn run(mut self) {
-        while let Some(message) = self.hub.0.transport.receive() {
+        while let Some(message) = self.inbox.hub.0.transport.receive() {
             self.take(message);
         }
-        *lock(&self.hub.0.waiting) = None;
-        self.emit(HubEvent::Disconnected);
-    }
-
-    fn emit(&self, event: HubEvent) {
-        let _ = self.events.unbounded_send(event);
+        *lock(&self.inbox.hub.0.waiting) = None;
+        self.inbox.emit(HubEvent::Disconnected);
     }
 
     fn take(&mut self, message: ReceivedMessage) {
@@ -428,7 +266,7 @@ impl Reader {
             return;
         };
         if header.endpoint_magic == hub_server::MAGIC {
-            let sender = lock(&self.hub.0.waiting)
+            let sender = lock(&self.inbox.hub.0.waiting)
                 .as_mut()
                 .and_then(|waiting| waiting.remove(&header.request_id));
             if let Some(sender) = sender {
@@ -443,127 +281,36 @@ impl Reader {
 
         let (bytes, attachments) = message.into_parts();
         let mut decoder = Decoder::new(&bytes.bytes()[MessageHeader::SIZE..], attachments);
-        if let Err(error) = self.handle(header.message_id, &mut decoder) {
-            eprintln!("Hub: Message {} does not decode: {error:?}", header.message_id);
+        let mut taken = Ok(false);
+        for area in &mut self.areas {
+            taken = area.take(&self.inbox, header.message_id, &mut decoder);
+            if !matches!(taken, Ok(false)) {
+                break;
+            }
+        }
+        match taken {
+            Err(error) => eprintln!(
+                "Hub: Message {} does not decode: {error:?}",
+                hub_client::name(header.message_id)
+            ),
+            Ok(false) => {
+                if let Some(traced) = &mut self.traced
+                    && traced.insert(header.message_id)
+                {
+                    eprintln!("Hub: Not decoding {}", hub_client::name(header.message_id));
+                }
+            }
+            Ok(true) => {}
         }
         if hub_client::expects_response(header.message_id) {
-            self.answer(header);
+            let hub = &self.inbox.hub;
+            if !self.areas.iter_mut().any(|area| area.answer(hub, &header)) {
+                hub.post(Message::new(
+                    hub_client::MAGIC,
+                    ABANDONED_REQUEST_MESSAGE_ID,
+                    header.request_id,
+                ));
+            }
         }
     }
-
-    // NB: A page waits for the answer to what it asks the user, so every request gets one.
-    fn answer(&self, request: MessageHeader) {
-        let respond = |message_id| Message::new(hub_client::MAGIC, message_id, request.request_id);
-        self.hub.post(match request.message_id {
-            hub_client::VIEW_REQUEST_BEFORE_UNLOAD => {
-                respond(hub_client::VIEW_REQUEST_BEFORE_UNLOAD_RESPONSE).with(&true)
-            }
-            hub_client::VIEW_REQUEST_ALERT => respond(hub_client::VIEW_REQUEST_ALERT_RESPONSE),
-            _ => respond(ABANDONED_REQUEST_MESSAGE_ID),
-        });
-    }
-
-    fn handle(&mut self, message_id: i32, decoder: &mut Decoder<'_>) -> Result<(), DecodeError> {
-        match message_id {
-            hub_client::VIEW_STATE_CHANGED => {
-                let view = decoder.decode()?;
-                self.emit(HubEvent::State(view, decoder.decode()?));
-            }
-            hub_client::VIEW_CURSOR_CHANGE => {
-                let view = decoder.decode()?;
-                self.emit(HubEvent::Cursor(view, decoder.decode()?));
-            }
-            // NB: The prototype has no tabs for the views that pages open.
-            hub_client::VIEW_OPEN_NEW_VIEW => {
-                let _opener: ViewId = decoder.decode()?;
-                self.hub.destroy_view(decoder.decode()?);
-            }
-            hub_client::APP_OPEN_VIEW_IN_NEW_TAB => self.hub.destroy_view(decoder.decode()?),
-            hub_client::VIEW_INSTALL_BACKING_STORES
-            | hub_client::VIEW_ADD_BACKING_STORES
-            | hub_client::VIEW_RETIRE_BACKING_STORES
-            | hub_client::VIEW_PRESENT_BACKING_STORE
-            | hub_client::VIEW_KEEP_FRONT_BACKING_STORE_AS_BACKUP
-            | hub_client::VIEW_CLEAR_BACKING_STORES => self.handle_backing_stores(message_id, decoder)?,
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_backing_stores(&mut self, message_id: i32, decoder: &mut Decoder<'_>) -> Result<(), DecodeError> {
-        let view: ViewId = decoder.decode()?;
-        let is_refusing = self.refusing_backing_stores.contains(&view);
-        let event = match message_id {
-            hub_client::VIEW_INSTALL_BACKING_STORES => {
-                let page_id = decoder.decode()?;
-                let bitmap_ids: Vec<BitmapId> = decoder.decode()?;
-                let front = bitmap_ids.first().copied();
-                match decode_stores(bitmap_ids, decoder) {
-                    Ok(stores) => {
-                        self.refusing_backing_stores.remove(&view);
-                        FrameEvent::Install { page_id, stores }
-                    }
-                    Err(error) => {
-                        self.refusing_backing_stores.insert(view);
-                        if let Some(front) = front {
-                            self.hub.release_backing_store(page_id, front);
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            hub_client::VIEW_ADD_BACKING_STORES => {
-                let bitmap_ids = decoder.decode()?;
-                let stores = decode_stores(bitmap_ids, decoder)?;
-                if is_refusing {
-                    return Ok(());
-                }
-                FrameEvent::Add { stores }
-            }
-            hub_client::VIEW_RETIRE_BACKING_STORES => {
-                if is_refusing {
-                    return Ok(());
-                }
-                FrameEvent::Retire {
-                    bitmap_ids: decoder.decode()?,
-                }
-            }
-            hub_client::VIEW_PRESENT_BACKING_STORE => {
-                let page_id = decoder.decode()?;
-                let bitmap_id = decoder.decode()?;
-                if is_refusing {
-                    self.hub.release_backing_store(page_id, bitmap_id);
-                    return Ok(());
-                }
-                FrameEvent::Present {
-                    page_id,
-                    bitmap_id,
-                    size: decoder.decode()?,
-                }
-            }
-            hub_client::VIEW_KEEP_FRONT_BACKING_STORE_AS_BACKUP => {
-                self.keeping_front_as_backup.insert(view);
-                return Ok(());
-            }
-            _ => {
-                if self.keeping_front_as_backup.remove(&view) {
-                    return Ok(());
-                }
-                FrameEvent::Clear
-            }
-        };
-        self.emit(HubEvent::Frame(view, event));
-        Ok(())
-    }
-}
-
-fn decode_stores(
-    bitmap_ids: Vec<BitmapId>,
-    decoder: &mut Decoder<'_>,
-) -> Result<Vec<(BitmapId, SharedImage)>, DecodeError> {
-    let images: Vec<SharedImage> = decoder.decode()?;
-    if images.is_empty() || images.len() != bitmap_ids.len() {
-        return Err(DecodeError::InvalidValue("number of backing stores"));
-    }
-    Ok(bitmap_ids.into_iter().zip(images).collect())
 }

@@ -60,23 +60,23 @@ pub enum SharedImage {
 #[derive(Debug)]
 pub enum FrameEvent {
     /// Replaces every buffer of the view. The first one counts as being shown already.
-    Install { page_id: PageId, stores: Vec<(BitmapId, SharedImage)> },
-    Add { stores: Vec<(BitmapId, SharedImage)> },
-    Retire { bitmap_ids: Vec<BitmapId> },
+    Install {
+        page_id: PageId,
+        stores: Vec<(BitmapId, SharedImage)>,
+    },
+    Add {
+        stores: Vec<(BitmapId, SharedImage)>,
+    },
+    Retire {
+        bitmap_ids: Vec<BitmapId>,
+    },
     /// The top left `size` of the buffer is the frame.
-    Present { page_id: PageId, bitmap_id: BitmapId, size: Size },
+    Present {
+        page_id: PageId,
+        bitmap_id: BitmapId,
+        size: Size,
+    },
     Clear,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cursor {
-    Arrow,
-    Text,
-    Pointer,
-    ResizeHorizontal,
-    ResizeVertical,
-    NotAllowed,
-    Hidden,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -96,15 +96,6 @@ pub struct ViewState {
     pub can_navigate_back: bool,
     pub can_navigate_forward: bool,
     pub input_method: InputMethodState,
-}
-
-#[derive(Debug)]
-pub enum HubEvent {
-    Frame(ViewId, FrameEvent),
-    State(ViewId, Box<ViewState>),
-    Cursor(ViewId, Cursor),
-    /// The Hub is gone, and nothing follows.
-    Disconnected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
