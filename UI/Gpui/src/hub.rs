@@ -28,14 +28,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, ensure};
 use futures::channel::mpsc::UnboundedSender;
 use libipc_rust::transport::{ReceivedMessage, Transport};
-use libipc_rust::wire::{ABANDONED_REQUEST_MESSAGE_ID, Decoder, Encode, Encoder, MessageHeader};
+use libipc_rust::wire::{
+    ABANDONED_REQUEST_MESSAGE_ID, CANCELLED_REQUEST_MESSAGE_ID, Decoder, Encode, Encoder, MessageHeader,
+};
 
 use crate::types::{GpuInfo, ViewId};
 use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
 pub use messages::{
-    Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, Opening, RoutedEvent, TabsEvent, ViewEvent,
-    interaction,
+    Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, Opening, Origin, PermissionRequest, Request,
+    RoutedEvent, SelectItem, SelectMenu, SelectOption, SelectedFile, TabsEvent, ViewEvent, interaction,
 };
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
@@ -280,6 +282,13 @@ impl Reader {
         }
         if header.endpoint_magic != hub_client::MAGIC {
             eprintln!("Hub: Ignoring a message of an unknown endpoint");
+            return;
+        }
+
+        if header.message_id == CANCELLED_REQUEST_MESSAGE_ID {
+            for area in &mut self.areas {
+                area.cancelled(&self.inbox, header.request_id);
+            }
             return;
         }
 

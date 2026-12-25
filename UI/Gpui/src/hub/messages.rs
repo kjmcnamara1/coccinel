@@ -20,7 +20,9 @@ use libipc_rust::wire::{DecodeError, Decoder, MessageHeader};
 use super::Hub;
 use crate::types::{FrameEvent, ViewId};
 
-pub use dialogs::DialogsEvent;
+pub use dialogs::{
+    DialogsEvent, Origin, PermissionRequest, Request, SelectItem, SelectMenu, SelectOption, SelectedFile,
+};
 pub use interaction::{Cursor, InteractionEvent};
 pub use omnibox::OmniboxEvent;
 pub use tabs::{Opening, TabsEvent};
@@ -71,6 +73,9 @@ pub(super) trait Area: Send {
     fn answer(&mut self, _: &Hub, _request: &MessageHeader) -> bool {
         false
     }
+
+    /// Hears that the Hub no longer waits for the answer to a request.
+    fn cancelled(&mut self, _: &Inbox, _request_id: u64) {}
 }
 
 /// Each message goes to the first area that takes it.

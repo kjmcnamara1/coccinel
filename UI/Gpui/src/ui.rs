@@ -127,6 +127,7 @@ struct Shell {
     palette: Option<Palette>,
     tabs: tabs::TabState,
     interaction: interaction::Interaction,
+    dialogs: dialogs::Dialogs,
 }
 
 impl Shell {
@@ -144,6 +145,7 @@ impl Shell {
             palette: None,
             tabs: tabs::TabState::default(),
             interaction: Default::default(),
+            dialogs: Default::default(),
         }
     }
 
