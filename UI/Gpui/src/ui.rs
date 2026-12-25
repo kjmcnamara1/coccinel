@@ -24,12 +24,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::prelude::*;
-use gpui::{Context, Window, WindowBackgroundAppearance, WindowOptions, div, px, rgb};
+use gpui::{Context, Window, div, px, rgb};
 
-use crate::hub::{Hub, HubConfig, HubEvent};
+use crate::hub::{Hub, HubConfig, HubEvent, Opening};
 use crate::input;
 use crate::page_surface::{PageCompositor, probe_gpu};
 use keys::*;
@@ -94,23 +93,11 @@ pub fn run() -> anyhow::Result<()> {
         let hub = hub.clone();
         move |cx| {
             bind_keys(cx);
-            let window_options = WindowOptions {
-                window_background: WindowBackgroundAppearance::Transparent,
-                inactive_frame_interval: None,
-                app_id: Some("coccinel-gpui".to_owned()),
-                ..Default::default()
-            };
-            let window = cx.open_window(window_options, move |_, cx| {
-                cx.new(|_| Shell::new(hub, options.uses_cpu_frames))
-            });
-            cx.spawn(async move |cx| {
-                let result: anyhow::Result<()> = async {
-                    window
-                        .await?
-                        .update(cx, |shell, window, cx| shell.start(options.urls, events, window, cx))?
-                }
-                .await;
-                if let Err(error) = result {
+            let urls = options.urls.into_iter().map(Opening::Url).collect();
+            let window = tabs::open_window(hub, options.uses_cpu_frames, false, urls, cx);
+            cx.spawn(async move |cx| match window.await {
+                Ok(()) => tabs::route_events(events, cx).await,
+                Err(error) => {
                     failure.set(Some(error));
                     cx.update(|cx| cx.quit());
                 }
@@ -128,7 +115,7 @@ struct Shell {
     hub: Hub,
     uses_cpu_frames: bool,
     compositor: Option<PageCompositor>,
-    /// The other pane is only hidden while the split is closed, and comes back with its page.
+    /// The tabs of the window, in the order of the strip. One shows, or two while the window is split.
     panes: Vec<Pane>,
     is_split: bool,
     active: usize,
@@ -138,6 +125,7 @@ struct Shell {
     grab: Option<usize>,
     buttons: u8,
     palette: Option<Palette>,
+    tabs: tabs::TabState,
 }
 
 impl Shell {
@@ -153,16 +141,11 @@ impl Shell {
             grab: None,
             buttons: 0,
             palette: None,
+            tabs: tabs::TabState::default(),
         }
     }
 
-    fn start(
-        &mut self,
-        urls: Vec<String>,
-        mut events: mpsc::UnboundedReceiver<HubEvent>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
+    fn start(&mut self, urls: Vec<Opening>, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let hub = self.hub.clone();
         let release = Arc::new(move |page, bitmap| hub.release_backing_store(page, bitmap));
         self.compositor = Some(PageCompositor::new(window, release)?);
@@ -174,29 +157,15 @@ impl Shell {
             async {}
         })
         .detach();
-        window.on_window_should_close(cx, |_, cx| {
-            cx.quit();
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| shell.close_window(window, cx));
             false
         });
 
-        self.is_split = urls.len() == 2;
-        for url in urls {
-            self.add_pane(url, window, cx)?;
-        }
-        window.focus(&self.panes[0].focus, cx);
+        self.open_first_tabs(urls, window, cx)?;
         cx.observe_window_activation(window, |shell, window, _| shell.sync_views(window))
             .detach();
-
-        cx.spawn_in(window, async move |shell, cx| {
-            while let Some(event) = events.next().await {
-                let result =
-                    cx.update(|window, cx| shell.update(cx, |shell, cx| shell.handle_hub_event(event, window, cx)));
-                if !matches!(result, Ok(Ok(()))) {
-                    break;
-                }
-            }
-        })
-        .detach();
 
         if std::env::var("COCCINEL_TRACE").is_ok_and(|value| value == "1") {
             cx.spawn(async move |shell, cx| {
@@ -258,11 +227,11 @@ impl Render for Shell {
         // Whole pixels, so that no gap shows between the chrome and the page surfaces, which only have whole positions.
         let left_width = ((window.viewport_size().width - px(PANE_GAP)) / 2.0).floor();
         let panes = div().flex().flex_1().min_h_0();
-        let panes = if self.is_split {
+        let panes = if let Some([left, right]) = self.split_panes() {
             panes
-                .child(self.render_pane(0, cx).flex_none().w(left_width))
+                .child(self.render_pane(left, cx).flex_none().w(left_width))
                 .child(div().flex_none().w(px(PANE_GAP)).h_full().bg(rgb(STRIP)))
-                .child(self.render_pane(1, cx).flex_1())
+                .child(self.render_pane(right, cx).flex_1())
         } else {
             panes.child(self.render_pane(self.active, cx).flex_1())
         };

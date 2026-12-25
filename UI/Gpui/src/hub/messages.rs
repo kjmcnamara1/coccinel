@@ -23,7 +23,7 @@ use crate::types::{FrameEvent, ViewId};
 pub use dialogs::DialogsEvent;
 pub use interaction::{Cursor, InteractionEvent};
 pub use omnibox::OmniboxEvent;
-pub use tabs::TabsEvent;
+pub use tabs::{Opening, TabsEvent};
 pub use view::ViewEvent;
 
 #[derive(Debug)]
@@ -38,15 +38,24 @@ pub enum HubEvent {
     Disconnected,
 }
 
+/// An event, and the view whose window it is for. Without a view it is for the active window.
+pub type RoutedEvent = (Option<ViewId>, HubEvent);
+
 /// Where the areas send what they decode.
 pub(super) struct Inbox {
     pub hub: Hub,
-    pub events: UnboundedSender<HubEvent>,
+    pub events: UnboundedSender<RoutedEvent>,
+    /// The view that the message being decoded is about, if it names one.
+    pub view: Option<ViewId>,
 }
 
 impl Inbox {
     pub fn emit(&self, event: impl Into<HubEvent>) {
-        let _ = self.events.unbounded_send(event.into());
+        self.emit_for(self.view, event);
+    }
+
+    pub fn emit_for(&self, view: Option<ViewId>, event: impl Into<HubEvent>) {
+        let _ = self.events.unbounded_send((view, event.into()));
     }
 }
 

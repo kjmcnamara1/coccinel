@@ -6,7 +6,7 @@
 
 //! A pane: a hole in the window for the page of a view, which shows through from the surface underneath.
 
-use std::mem::{replace, take};
+use std::mem::replace;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -20,7 +20,7 @@ use super::interaction::cursor_style;
 use super::page_input::listen_to_mouse;
 use super::theme::{ACCENT, PAGE};
 use super::{BLANK_PAGE, Shell};
-use crate::hub::{Cursor, Hub, ViewEvent};
+use crate::hub::{Cursor, Hub, Opening, ViewEvent};
 use crate::page_surface::PageSurface;
 use crate::types::{FrameEvent, Size, ViewId, ViewState};
 
@@ -78,7 +78,7 @@ pub(super) struct Pane {
     pub(super) state: ViewState,
     pub(super) focus: FocusHandle,
     /// Loaded once the view knows its size.
-    pub(super) first_url: String,
+    pub(super) opening: Opening,
     /// The size and the scale that the view was given last.
     pub(super) viewport: Option<(Size, f32)>,
     pub(super) origin: Point<Pixels>,
@@ -91,36 +91,187 @@ pub(super) struct Pane {
     pub(super) has_frame: bool,
     pub(super) presents_from_cpu_memory: bool,
     pub(super) trace: Trace,
+    pub(super) is_pinned: bool,
+    pub(super) is_playing_audio: bool,
+    /// shortcut: the UI only knows the mute state that it set, as the state of the view is not decoded that far;
+    /// decode Hub::ViewState::page_mute_state once its earlier fields are.
+    pub(super) is_muted: bool,
 }
 
 impl Shell {
-    pub(super) fn add_pane(&mut self, url: String, window: &Window, cx: &Context<Self>) -> anyhow::Result<()> {
+    /// Opens a tab with a view of its own at `at`, which loads `opening` once it has a size.
+    pub(super) fn create_tab(
+        &mut self,
+        opening: Opening,
+        at: usize,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> anyhow::Result<usize> {
         let compositor = self.compositor.as_ref().context("the window is closing")?;
         let surface = compositor.create_page()?;
         let (view, state) = self
             .hub
             .create_view(window.scale_factor().into(), frames_per_second(window, cx))?;
+        Ok(self.insert_tab(view, state, surface, opening, at, cx))
+    }
+
+    /// Opens a tab at `at` for a view that the Hub made, which has its page already.
+    pub(super) fn adopt_tab(
+        &mut self,
+        view: ViewId,
+        state: ViewState,
+        at: usize,
+        cx: &Context<Self>,
+    ) -> anyhow::Result<usize> {
+        let surface = self
+            .compositor
+            .as_ref()
+            .context("the window is closing")
+            .and_then(|compositor| compositor.create_page());
+        match surface {
+            Ok(surface) => Ok(self.insert_tab(view, state, surface, Opening::Nothing, at, cx)),
+            Err(error) => {
+                self.hub.close_view(view);
+                Err(error)
+            }
+        }
+    }
+
+    fn insert_tab(
+        &mut self,
+        view: ViewId,
+        state: ViewState,
+        surface: PageSurface,
+        opening: Opening,
+        at: usize,
+        cx: &Context<Self>,
+    ) -> usize {
         if self.uses_cpu_frames {
             self.hub.set_presents_from_cpu_memory(view, true);
         }
-        self.panes.push(Pane {
-            view,
-            surface,
-            state,
-            focus: cx.focus_handle(),
-            first_url: url,
-            viewport: None,
-            origin: Point::default(),
-            cursor: Cursor::Arrow,
-            marked_text: String::new(),
-            is_visible: false,
-            is_focused: false,
-            is_hovered: false,
-            has_frame: false,
-            presents_from_cpu_memory: self.uses_cpu_frames,
-            trace: Trace::default(),
-        });
-        Ok(())
+        // Only the tabs on the screen are visible to the page; sync_views() shows them.
+        self.hub.set_visible(view, false);
+        self.hub.set_current_tab(view, false);
+        // A tab that opens behind the others takes the size of the current one, so that its page loads meanwhile.
+        let viewport = self.panes.get(self.active).and_then(|pane| pane.viewport);
+        let at = at.min(self.panes.len());
+        if at <= self.active && !self.panes.is_empty() {
+            self.active += 1;
+        }
+        self.grab = None;
+        self.panes.insert(
+            at,
+            Pane {
+                view,
+                surface,
+                state,
+                focus: cx.focus_handle(),
+                opening,
+                viewport,
+                origin: Point::default(),
+                cursor: Cursor::Arrow,
+                marked_text: String::new(),
+                is_visible: false,
+                is_focused: false,
+                is_hovered: false,
+                has_frame: false,
+                presents_from_cpu_memory: self.uses_cpu_frames,
+                trace: Trace::default(),
+                is_pinned: false,
+                is_playing_audio: false,
+                is_muted: false,
+            },
+        );
+        if let Some((size, scale)) = viewport {
+            self.hub.set_viewport(view, size, scale.into());
+            self.start_loading(at);
+        }
+        at
+    }
+
+    fn start_loading(&mut self, index: usize) {
+        let pane = &mut self.panes[index];
+        match replace(&mut pane.opening, Opening::Nothing) {
+            Opening::Url(url) => self.hub.load(pane.view, &url),
+            Opening::Navigation(navigation_id) => self.hub.load_held_navigation(pane.view, &navigation_id),
+            Opening::Nothing => {}
+        }
+    }
+
+    /// Takes the tab at `index` out of the window, and closes the window with its last tab. The page is not asked.
+    pub(super) fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.panes.len() {
+            return;
+        }
+        if index == self.active {
+            self.finish_composition();
+        }
+        self.grab = None;
+        let pane = self.panes.remove(index);
+        if let Opening::Navigation(navigation_id) = &pane.opening {
+            self.hub.release_held_navigation(navigation_id);
+        }
+        self.hub.close_view(pane.view);
+        self.tabs.did_close(&pane);
+        if self.panes.is_empty() {
+            self.close_window(window, cx);
+            return;
+        }
+
+        let was_active = index == self.active;
+        if index < self.active || self.active == self.panes.len() {
+            self.active -= 1;
+        }
+        if self.is_split && self.tabs.split.contains(&pane.view) {
+            let other = self.tabs.split.into_iter().find(|view| *view != pane.view);
+            let other = other.and_then(|view| self.pane_of(view));
+            match other {
+                Some(other) if was_active && other != self.active => {
+                    let slot = usize::from(self.tabs.split[1] == pane.view);
+                    self.tabs.split[slot] = self.panes[self.active].view;
+                }
+                Some(other) => {
+                    self.is_split = false;
+                    self.active = other;
+                }
+                None => self.is_split = false,
+            }
+        }
+        self.focus_pane(self.active, window, cx);
+    }
+
+    /// Moves the tab of `view` to `to`, where the tab at `to` was.
+    pub(super) fn move_tab(&mut self, view: ViewId, to: usize, cx: &mut Context<Self>) {
+        let Some(from) = self.pane_of(view) else {
+            return;
+        };
+        let active = self.panes[self.active].view;
+        self.grab = None;
+        let pane = self.panes.remove(from);
+        self.panes.insert(to.min(self.panes.len()), pane);
+        self.active = self.pane_of(active).unwrap_or(0);
+        cx.notify();
+    }
+
+    /// Makes the tab at `index` current, in the pane that has the focus.
+    pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.panes.get(index).map(|pane| pane.view) else {
+            return;
+        };
+        if self.is_split && !self.tabs.split.contains(&view) {
+            let active = self.panes[self.active].view;
+            let slot = usize::from(self.tabs.split[1] == active);
+            self.tabs.split[slot] = view;
+        }
+        self.focus_pane(index, window, cx);
+    }
+
+    /// The tabs in the left and the right pane, while the window is split.
+    pub(super) fn split_panes(&self) -> Option<[usize; 2]> {
+        if !self.is_split {
+            return None;
+        }
+        Some([self.pane_of(self.tabs.split[0])?, self.pane_of(self.tabs.split[1])?])
     }
 
     /// Tells the Hub which views are on the screen and which one has the keyboard. A view without a size waits for
@@ -132,7 +283,7 @@ impl Shell {
                 continue;
             }
             let is_active = index == self.active;
-            let is_visible = is_active || self.is_split;
+            let is_visible = is_active || (self.is_split && self.tabs.split.contains(&pane.view));
             if replace(&mut pane.is_visible, is_visible) != is_visible {
                 pane.surface.set_visible(is_visible);
                 self.hub.set_visible(pane.view, is_visible);
@@ -142,7 +293,7 @@ impl Shell {
             if replace(&mut pane.is_focused, is_focused) != is_focused {
                 self.hub.set_focused(pane.view, is_focused);
             }
-            if is_active {
+            if is_active && window.is_window_active() {
                 self.hub.set_active_view(Some(pane.view));
             }
         }
@@ -174,9 +325,8 @@ impl Shell {
         }
         self.hub.set_viewport(pane.view, size, scale.into());
         if previous.is_none() {
-            let (view, url) = (pane.view, take(&mut pane.first_url));
             self.sync_views(window);
-            self.hub.load(view, &url);
+            self.start_loading(index);
             if !self.did_start && self.panes.iter().all(|pane| pane.viewport.is_some()) {
                 self.did_start = true;
                 self.hub.did_start();
@@ -251,11 +401,14 @@ impl Shell {
     }
 
     pub(super) fn focus_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_split {
-            self.focus_pane(1 - self.active, window, cx);
+        if let Some(panes) = self.split_panes() {
+            let other = if panes[0] == self.active { panes[1] } else { panes[0] };
+            self.focus_pane(other, window, cx);
         }
     }
 
+    /// Shows a second tab beside the current one: the one it showed last, else the next tab, else a new tab with
+    /// the same page.
     pub(super) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grab = None;
         self.buttons = 0;
@@ -264,18 +417,28 @@ impl Shell {
             self.focus_pane(self.active, window, cx);
             return;
         }
-        if let [pane] = self.panes.as_slice() {
-            let url = match pane.state.url.as_str() {
-                "" => BLANK_PAGE.to_owned(),
-                url => url.to_owned(),
-            };
-            if let Err(error) = self.add_pane(url, window, cx) {
-                eprintln!("Could not split the window: {error:#}");
-                return;
+        let active = self.panes[self.active].view;
+        let previous = self.tabs.split.into_iter().find(|view| *view != active);
+        let other = match previous.and_then(|view| self.pane_of(view)) {
+            Some(other) => other,
+            None if self.panes.len() > 1 => (self.active + 1) % self.panes.len(),
+            None => {
+                let url = match self.panes[self.active].state.url.as_str() {
+                    "" => BLANK_PAGE.to_owned(),
+                    url => url.to_owned(),
+                };
+                match self.create_tab(Opening::Url(url), self.active + 1, window, cx) {
+                    Ok(other) => other,
+                    Err(error) => {
+                        eprintln!("Could not split the window: {error:#}");
+                        return;
+                    }
+                }
             }
-        }
-        self.is_split = self.panes.len() == 2;
-        self.focus_other_pane(window, cx);
+        };
+        self.tabs.split = [active, self.panes[other].view];
+        self.is_split = true;
+        self.focus_pane(other, window, cx);
     }
 
     pub(super) fn with_active_view(&self, run: impl FnOnce(&Hub, ViewId)) {

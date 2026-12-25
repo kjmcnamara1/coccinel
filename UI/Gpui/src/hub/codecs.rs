@@ -289,7 +289,7 @@ fn decode_dma_buf_parts<T: Decode>(decoder: &mut Decoder<'_>) -> Result<Vec<T>, 
 
 /// The start of Hub::ViewState, up to the last field that the prototype needs.
 #[expect(dead_code, reason = "fields are decoded to get to the ones after them")]
-mod view_state {
+pub(super) mod view_state {
     use super::{ByteString, Decode, Rect, Utf16String};
 
     #[derive(Decode)]
@@ -337,7 +337,7 @@ mod view_state {
 
     /// Goes as whether it is opaque, then the fields, just as this enum does.
     #[derive(Decode)]
-    enum Origin {
+    pub enum Origin {
         Tuple(OriginTuple),
         Opaque {
             nonce: [u8; 16],
@@ -347,7 +347,7 @@ mod view_state {
     }
 
     #[derive(Decode)]
-    struct OriginTuple {
+    pub struct OriginTuple {
         scheme: Option<ByteString>,
         host: Host,
         port: Option<u16>,
@@ -355,7 +355,7 @@ mod view_state {
     }
 
     #[derive(Decode)]
-    enum Host {
+    pub enum Host {
         Ipv4(u32),
         Ipv6([u8; 16]),
         Domain(ByteString),
