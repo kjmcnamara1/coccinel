@@ -95,6 +95,7 @@ pub struct ViewState {
     pub is_loading: bool,
     pub can_navigate_back: bool,
     pub can_navigate_forward: bool,
+    pub zoom_level: f64,
     pub input_method: InputMethodState,
 }
 

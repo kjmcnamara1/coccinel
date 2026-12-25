@@ -25,7 +25,7 @@ actions!(
 actions!(
     palette,
     [
-        Backspace, Delete, Left, Right, Home, End, SelectAll, Previous, Next, Confirm, Dismiss
+        Backspace, Delete, Left, Right, Home, End, SelectAll, Copy, Cut, Paste, Previous, Next, Confirm, Dismiss
     ]
 );
 
@@ -51,6 +51,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", Home, palette),
         KeyBinding::new("end", End, palette),
         KeyBinding::new("ctrl-a", SelectAll, palette),
+        KeyBinding::new("ctrl-c", Copy, palette),
+        KeyBinding::new("ctrl-x", Cut, palette),
+        KeyBinding::new("ctrl-v", Paste, palette),
         KeyBinding::new("up", Previous, palette),
         KeyBinding::new("down", Next, palette),
         KeyBinding::new("enter", Confirm, palette),

@@ -33,7 +33,7 @@ use libipc_rust::wire::{ABANDONED_REQUEST_MESSAGE_ID, Decoder, Encode, Encoder, 
 use crate::types::{GpuInfo, ViewId};
 use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
-pub use messages::{Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, TabsEvent, ViewEvent};
+pub use messages::{Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, TabsEvent, ViewEvent, interaction};
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
 

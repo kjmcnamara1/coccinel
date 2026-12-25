@@ -9,7 +9,7 @@
 
 mod dialogs;
 mod frames;
-mod interaction;
+pub mod interaction;
 mod omnibox;
 mod tabs;
 mod view;
