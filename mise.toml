@@ -1,0 +1,121 @@
+# Development tools and tasks for Coccinel. Run `mise tasks` to list them.
+# The engine builds through Meta/ladybird.py, and the GPUI UI in UI/Gpui is a Cargo workspace of its own.
+# System libraries and compilers come from the distribution, as Documentation/BuildInstructionsLadybird.md lists.
+# Put machine-specific values, such as COCCINEL_BUILD for a worktree, in mise.local.toml.
+
+[tools]
+python = "3"
+# Meta/ladybird.py needs CMake 3.30 or newer.
+cmake = "latest"
+ninja = "latest"
+# Rust is not listed: mise would set RUSTUP_TOOLCHAIN, which overrides the engine's pinned toolchain.
+# rustup reads rust-toolchain.toml instead, which pins the engine and gives UI/Gpui the latest stable.
+
+[env]
+# The engine build that provides the Hub and the llvm-libc headers the GPUI bindings need.
+COCCINEL_BUILD = "{{ env.COCCINEL_BUILD | default(value=config_root ~ '/Build/release') }}"
+# Four jobs keep the link steps within 14 GB of memory.
+CARGO_BUILD_JOBS = "4"
+
+# Engine
+
+[tasks.build]
+description = "Build the engine and the Qt UI"
+run = "nice python3 Meta/ladybird.py build -j8"
+
+[tasks.run]
+description = "Build and run the Qt browser"
+run = "nice python3 Meta/ladybird.py run -j8"
+
+[tasks.test]
+description = "Run the engine tests; an argument filters them by regex"
+run = "nice python3 Meta/ladybird.py test -j8"
+
+[tasks.lint]
+description = "Run every linter the CI runs"
+run = "Meta/lint-ci.sh"
+
+[tasks.fmt]
+description = "Format the C++ code"
+run = "python3 Meta/Linters/lint_clang_format.py --overwrite-inplace"
+
+[tasks.install]
+description = "Install the engine and the Qt browser"
+run = "nice python3 Meta/ladybird.py install -j8"
+
+[tasks.clean]
+description = "Remove the engine build"
+run = "python3 Meta/ladybird.py clean"
+
+# GPUI UI
+
+[tasks."gpui:fmt"]
+description = "Format the GPUI UI"
+dir = "{{ config_root }}/UI/Gpui"
+run = "cargo fmt"
+
+[tasks."gpui:fmt:check"]
+description = "Check the formatting of the GPUI UI"
+dir = "{{ config_root }}/UI/Gpui"
+run = "cargo fmt --check"
+
+[tasks."gpui:lint"]
+description = "Run clippy on the GPUI UI"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.COCCINEL_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo clippy --all-targets"
+
+[tasks."gpui:check"]
+description = "Type-check the GPUI UI without building"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.COCCINEL_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo check --all-targets"
+
+[tasks."gpui:test"]
+description = "Run the GPUI UI unit tests"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.COCCINEL_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo test"
+
+[tasks."gpui:ci"]
+description = "Run every check on the GPUI UI"
+depends = ["gpui:fmt:check", "gpui:lint", "gpui:test"]
+
+[tasks."gpui:build"]
+description = "Build the GPUI UI debug binary"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.COCCINEL_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo build"
+
+[tasks."gpui:build:release"]
+description = "Build the GPUI UI release binary"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.COCCINEL_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo build --release"
+
+[tasks."gpui:run"]
+description = "Run the GPUI browser with a temporary profile; extra arguments are URLs or options"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.COCCINEL_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", COCCINEL_HUB = "{{ env.COCCINEL_HUB | default(value=env.COCCINEL_BUILD ~ '/libexec/ladybird-hub') }}" }
+run = 'nice cargo run -- --hub "$COCCINEL_HUB"'
+
+[tasks."gpui:run:trace"]
+description = "Run the GPUI browser and log Hub messages the UI does not handle"
+dir = "{{ config_root }}/UI/Gpui"
+env = { COCCINEL_TRACE = "1", LLVM_LIBC_INCLUDE_DIR = "{{ env.COCCINEL_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", COCCINEL_HUB = "{{ env.COCCINEL_HUB | default(value=env.COCCINEL_BUILD ~ '/libexec/ladybird-hub') }}" }
+run = 'nice cargo run -- --hub "$COCCINEL_HUB"'
+
+[tasks."gpui:install"]
+description = "Install coccinel_gpui into ~/.local/bin; it needs COCCINEL_HUB set to run"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.COCCINEL_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo install --path . --locked --root ~/.local"
+
+[tasks."gpui:uninstall"]
+description = "Remove coccinel_gpui from ~/.local/bin"
+run = "cargo uninstall coccinel_gpui --root ~/.local"
+
+[tasks."gpui:clean"]
+description = "Remove the GPUI UI build output"
+dir = "{{ config_root }}/UI/Gpui"
+run = "cargo clean"
