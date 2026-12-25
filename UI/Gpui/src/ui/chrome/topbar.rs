@@ -1,0 +1,399 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Horizontal top/bottom tab strip + integrated toolbar, and compact-mode hover edge indicator.
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, div, px};
+
+use super::favicon::render_favicon_badge;
+use super::sidebar::{
+    active_workspace_info, extract_host, filter_workspace_tabs, format_tab_title, render_icon_button, render_url_pill,
+};
+use super::{ActionHandler, ChromeAction, ChromeModel};
+use crate::contract::{TabPosition, TabSummary};
+use crate::ui::theme::{blend_colors, color, color_with_alpha, effective_accent, meta_font_size, ui_font_size};
+
+/// Renders the horizontal tab bar and integrated toolbar for `TabPosition::Top` or `Bottom`.
+pub fn render_horizontal_chrome<S: 'static>(
+    model: &ChromeModel,
+    position: TabPosition,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
+    let theme = &model.config.theme;
+    let ws = active_workspace_info(model);
+    let accent = effective_accent(theme, ws.map(|w| w.accent), model.is_private);
+    let (pinned, regular) = filter_workspace_tabs(&model.tabs, model.active_workspace_id);
+    let total_tabs = model.tabs.len().max(1);
+    let is_bottom = position == TabPosition::Bottom;
+
+    let tab_strip = render_horizontal_tab_strip(model, &pinned, &regular, total_tabs, accent, cx, on_action);
+    let toolbar = render_horizontal_toolbar(model, accent, cx, on_action);
+
+    let border_col = color(theme.frame_border);
+    div()
+        .id("chrome-horizontal")
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w_full()
+        .when(is_bottom, |el| el.border_t_1().border_color(border_col))
+        .when(!is_bottom, |el| el.border_b_1().border_color(border_col))
+        .map(|el| {
+            if is_bottom {
+                el.child(toolbar).child(tab_strip)
+            } else {
+                el.child(tab_strip).child(toolbar)
+            }
+        })
+        .into_any_element()
+}
+
+fn render_horizontal_tab_strip<S: 'static>(
+    model: &ChromeModel,
+    pinned: &[&TabSummary],
+    regular: &[&TabSummary],
+    total: usize,
+    accent: u32,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
+    let theme = &model.config.theme;
+    let font_meta = meta_font_size(theme);
+    let new_tab_handler = on_action.clone();
+    let ws_chip = active_workspace_info(model).map(|ws| {
+        let ws_id = ws.id;
+        let handler = on_action.clone();
+        div()
+            .id("topbar-ws-chip")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .h(px(26.0))
+            .rounded(px(7.0))
+            .bg(color_with_alpha(accent, 0.16))
+            .border_1()
+            .border_color(color_with_alpha(accent, 0.4))
+            .text_size(px(font_meta))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color(theme.tab_selected_fg))
+            .hover(|style| style.bg(color_with_alpha(accent, 0.24)))
+            .on_click(cx.listener(move |state, _, window, cx| {
+                handler(state, ChromeAction::SwitchWorkspace(ws_id), window, cx);
+            }))
+            .child(ws.icon.clone())
+            .child(ws.name.clone())
+    });
+
+    div()
+        .id("topbar-tabs")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(36.0))
+        .px(px(8.0))
+        .bg(blend_colors(
+            theme.tab_bar_bg,
+            accent,
+            if model.is_private { 0.08 } else { 0.03 },
+        ))
+        .overflow_hidden()
+        .children(ws_chip)
+        .children(
+            pinned
+                .iter()
+                .map(|tab| render_horizontal_tab(tab, total, model, accent, true, cx, on_action)),
+        )
+        .children(
+            regular
+                .iter()
+                .map(|tab| render_horizontal_tab(tab, total, model, accent, false, cx, on_action)),
+        )
+        .child(
+            div()
+                .id("topbar-new-tab")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(26.0))
+                .rounded(px(7.0))
+                .text_size(px(15.0))
+                .text_color(color(theme.icon))
+                .hover(|style| style.bg(color(theme.tab_hover_bg)))
+                .child("+")
+                .on_click(cx.listener(move |state, _, window, cx| {
+                    new_tab_handler(state, ChromeAction::NewTab, window, cx);
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_horizontal_tab<S: 'static>(
+    tab: &TabSummary,
+    total: usize,
+    model: &ChromeModel,
+    accent: u32,
+    is_pinned: bool,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
+    let theme = &model.config.theme;
+    let cached = model.favicon_cache.get(&tab.view);
+    let fallback = if tab.title.is_empty() {
+        extract_host(&tab.url)
+    } else {
+        tab.title.as_str()
+    };
+    let title = format_tab_title(&model.config.tab_title_format, tab, total);
+    let view = tab.view;
+    let select_handler = on_action.clone();
+    let close_middle_handler = on_action.clone();
+    let close_btn_handler = on_action.clone();
+    let mute_handler = on_action.clone();
+
+    let bg = if tab.is_active {
+        blend_colors(theme.tab_selected_bg, accent, 0.12)
+    } else if is_pinned {
+        color(theme.tab_pinned_bg)
+    } else {
+        color(theme.tab_bg)
+    };
+    let fg = if tab.is_active {
+        theme.tab_selected_fg
+    } else {
+        theme.tab_fg
+    };
+
+    div()
+        .id(("htab", tab.view))
+        .group("htab")
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(28.0))
+        .rounded(px(theme.tab_radius.max(7.0)))
+        .bg(bg)
+        .when(tab.is_active, |el| {
+            el.border_1().border_color(color(theme.frame_border))
+        })
+        .when(!tab.is_active, |el| {
+            el.hover(|style| style.bg(color(theme.tab_hover_bg)))
+        })
+        .map(|el| {
+            if is_pinned {
+                el.flex_none().w(px(36.0)).justify_center()
+            } else {
+                el.flex_1().min_w(px(72.0)).max_w(px(220.0)).pl(px(8.0)).pr(px(5.0))
+            }
+        })
+        .child(render_favicon_badge(
+            tab.favicon.as_ref(),
+            cached,
+            fallback,
+            15.0,
+            theme,
+            tab.is_active,
+            accent,
+        ))
+        .when(!is_pinned, |el| {
+            el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(ui_font_size(theme) - 1.0))
+                    .font_weight(if tab.is_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(color(fg))
+                    .child(title),
+            )
+        })
+        .when(!is_pinned && (tab.is_playing_audio || tab.is_muted), |el| {
+            el.child(
+                div()
+                    .id(("htab-mute", tab.view))
+                    .flex_none()
+                    .px(px(2.0))
+                    .text_size(px(11.0))
+                    .text_color(color(if tab.is_muted { theme.muted } else { accent }))
+                    .child(if tab.is_muted { "🔇" } else { "♪" })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        cx.stop_propagation();
+                        mute_handler(state, ChromeAction::ToggleMute(view), window, cx);
+                    })),
+            )
+        })
+        .when(!is_pinned, |el| {
+            el.child(
+                div()
+                    .id(("htab-close", view))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(16.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(color(theme.muted))
+                    .when(!tab.is_active, |close| close.opacity(0.0))
+                    .group_hover("htab", |style| style.opacity(1.0))
+                    .hover(|style| style.bg(color(theme.hover)).text_color(color(theme.text)))
+                    .child("×")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        cx.stop_propagation();
+                        close_btn_handler(state, ChromeAction::CloseTab(view), window, cx);
+                    })),
+            )
+        })
+        .when(tab.is_active || tab.is_loading || tab.has_error, |el| {
+            let bar_color = if tab.has_error {
+                theme.tab_indicator_error
+            } else if tab.is_loading {
+                theme.tab_indicator_start
+            } else {
+                accent
+            };
+            el.child(
+                div()
+                    .absolute()
+                    .bottom(px(1.0))
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .h(px(2.0))
+                    .rounded_full()
+                    .bg(color(bar_color)),
+            )
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |state, _: &MouseDownEvent, window, cx| {
+                select_handler(state, ChromeAction::SelectTab(view), window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |state, _: &MouseDownEvent, window, cx| {
+                close_middle_handler(state, ChromeAction::CloseTab(view), window, cx);
+            }),
+        )
+        .into_any_element()
+}
+
+fn render_horizontal_toolbar<S: 'static>(
+    model: &ChromeModel,
+    accent: u32,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
+    let theme = &model.config.theme;
+    div()
+        .id("topbar-toolbar")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(42.0))
+        .px(px(8.0))
+        .bg(color(theme.toolbar_bg))
+        .child(render_icon_button(
+            "tb-back",
+            "Back",
+            "←",
+            model.can_go_back,
+            theme,
+            28.0,
+            ChromeAction::GoBack,
+            cx,
+            on_action,
+        ))
+        .child(render_icon_button(
+            "tb-forward",
+            "Forward",
+            "→",
+            model.can_go_forward,
+            theme,
+            28.0,
+            ChromeAction::GoForward,
+            cx,
+            on_action,
+        ))
+        .child(render_icon_button(
+            "tb-reload",
+            "Reload",
+            if model.statusbar.is_loading { "×" } else { "↻" },
+            true,
+            theme,
+            28.0,
+            ChromeAction::Reload,
+            cx,
+            on_action,
+        ))
+        .child(render_url_pill(model, accent, cx, on_action))
+        .when(model.is_private, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(color_with_alpha(theme.status_private_bg, 0.24))
+                    .text_size(px(meta_font_size(theme) - 1.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(theme.status_private_bg))
+                    .child("PRIVATE"),
+            )
+        })
+        .child(render_icon_button(
+            "tb-compact",
+            "Toggle compact mode",
+            "⤢",
+            true,
+            theme,
+            28.0,
+            ChromeAction::ToggleCompact,
+            cx,
+            on_action,
+        ))
+        .into_any_element()
+}
+
+/// Renders a subtle 3px hover edge indicator while compact mode hides navigation chrome.
+pub fn render_compact_edge_indicator<S: 'static>(
+    model: &ChromeModel,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
+    let theme = &model.config.theme;
+    let accent = effective_accent(theme, active_workspace_info(model).map(|w| w.accent), model.is_private);
+    let handler = on_action.clone();
+    let indicator = div()
+        .id("compact-edge-indicator")
+        .absolute()
+        .bg(color_with_alpha(accent, 0.14))
+        .hover(|style| style.bg(color_with_alpha(accent, 0.72)))
+        .on_click(cx.listener(move |state, _, window, cx| {
+            handler(state, ChromeAction::ToggleCompact, window, cx);
+        }));
+
+    match model.config.tab_position {
+        TabPosition::Left => indicator.left_0().top_0().bottom_0().w(px(3.0)),
+        TabPosition::Right => indicator.right_0().top_0().bottom_0().w(px(3.0)),
+        TabPosition::Top => indicator.top_0().left_0().right_0().h(px(3.0)),
+        TabPosition::Bottom => indicator.bottom_0().left_0().right_0().h(px(3.0)),
+    }
+    .into_any_element()
+}

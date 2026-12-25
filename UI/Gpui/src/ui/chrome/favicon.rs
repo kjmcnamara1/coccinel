@@ -1,0 +1,284 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Favicon conversion from BGRA8888 bitmaps to GPUI `RenderImage` and monogram badge rendering.
+
+use std::sync::Arc;
+
+use gpui::prelude::*;
+use gpui::{AnyElement, FontWeight, Image, ImageFormat, ObjectFit, RenderImage, SvgRenderer, div, img, px};
+
+use crate::contract::{FaviconBitmap, ResolvedTheme};
+use crate::ui::theme::{blend_colors, color, color_with_alpha, with_alpha_u32};
+
+const MAX_FAVICON_DIMENSION: u32 = 4096;
+const MAX_DEFLATE_BLOCK: usize = 65_535;
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/// Converts a BGRA8888 `FaviconBitmap` into a GPUI `RenderImage`.
+///
+/// GPUI 0.3 does not re-export the `image` or `smallvec` crates directly, so this encodes an
+/// uncompressed 8-bit RGBA PNG in memory and decodes it through `Image::to_image_data`, which
+/// swaps RGBA back into GPUI's native BGRA8888 `RenderImage` buffer while preserving alpha.
+pub fn convert_favicon_to_render_image(favicon: &FaviconBitmap) -> Option<Arc<RenderImage>> {
+    let png = encode_bgra_as_png(favicon)?;
+    let image = Image::from_bytes(ImageFormat::Png, png);
+    let svg_renderer = SvgRenderer::new(Arc::new(()));
+    image.to_image_data(svg_renderer).ok()
+}
+
+fn encode_bgra_as_png(favicon: &FaviconBitmap) -> Option<Vec<u8>> {
+    if favicon.width == 0
+        || favicon.height == 0
+        || favicon.width > MAX_FAVICON_DIMENSION
+        || favicon.height > MAX_FAVICON_DIMENSION
+    {
+        return None;
+    }
+    let width = favicon.width as usize;
+    let height = favicon.height as usize;
+    let expected_len = width.checked_mul(height)?.checked_mul(4)?;
+    if favicon.bgra.len() != expected_len {
+        return None;
+    }
+
+    let row_bytes = width.checked_mul(4)?;
+    let raw_len = height.checked_mul(row_bytes.checked_add(1)?)?;
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in favicon.bgra.chunks_exact(row_bytes) {
+        raw.push(0); // PNG filter type 0 (None).
+        for pixel in row.as_chunks::<4>().0 {
+            // Convert BGRA to RGBA so GPUI's decoder swaps it back to the original BGRA bytes.
+            raw.push(pixel[2]);
+            raw.push(pixel[1]);
+            raw.push(pixel[0]);
+            raw.push(pixel[3]);
+        }
+    }
+
+    let zlib = wrap_stored_zlib(&raw);
+    let mut out = Vec::with_capacity(PNG_SIGNATURE.len() + 25 + zlib.len() + 24);
+    out.extend_from_slice(&PNG_SIGNATURE);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&favicon.width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&favicon.height.to_be_bytes());
+    ihdr[8] = 8; // Bit depth.
+    ihdr[9] = 6; // Color type: RGBA.
+    write_png_chunk(&mut out, b"IHDR", &ihdr);
+    write_png_chunk(&mut out, b"IDAT", &zlib);
+    write_png_chunk(&mut out, b"IEND", &[]);
+    Some(out)
+}
+
+fn wrap_stored_zlib(data: &[u8]) -> Vec<u8> {
+    let chunk_count = data.len().div_ceil(MAX_DEFLATE_BLOCK).max(1);
+    let mut out = Vec::with_capacity(2 + data.len() + chunk_count * 5 + 4);
+    out.push(0x78); // CMF: DEFLATE, 32 KiB window.
+    out.push(0x01); // FLG: no preset dictionary, fastest level ((0x78 << 8 | 0x01) % 31 == 0).
+
+    if data.is_empty() {
+        out.push(0x01);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0xffffu16.to_le_bytes());
+    } else {
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + MAX_DEFLATE_BLOCK).min(data.len());
+            let chunk = &data[offset..end];
+            let is_final = end == data.len();
+            out.push(if is_final { 0x01 } else { 0x00 });
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+            offset = end;
+        }
+    }
+
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = crc32_update(0xffff_ffff, chunk_type);
+    crc = crc32_update(crc, data);
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    crc
+}
+
+/// Returns a single uppercase monogram character derived from a tab title or host name.
+pub fn monogram_letter(label: &str) -> String {
+    label
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "•".to_owned())
+}
+
+/// Renders either a decoded favicon image or a crisp theme-driven monogram badge.
+pub fn render_favicon_badge(
+    favicon: Option<&FaviconBitmap>,
+    cached: Option<&Arc<RenderImage>>,
+    fallback_title: &str,
+    size_px: f32,
+    theme: &ResolvedTheme,
+    is_active: bool,
+    accent: u32,
+) -> AnyElement {
+    let owned_image = cached
+        .cloned()
+        .or_else(|| favicon.and_then(convert_favicon_to_render_image));
+    let radius = (size_px * 0.28).clamp(3.0, 8.0);
+    if let Some(image) = owned_image {
+        return div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(size_px))
+            .rounded(px(radius))
+            .overflow_hidden()
+            .child(img(image).size(px(size_px)).object_fit(ObjectFit::Contain))
+            .into_any_element();
+    }
+
+    let bg = if is_active {
+        blend_colors(theme.tab_selected_bg, accent, 0.26)
+    } else {
+        color_with_alpha(accent, 0.14)
+    };
+    let border = with_alpha_u32(accent, if is_active { 0x66 } else { 0x2e });
+    let fg = if is_active { theme.tab_selected_fg } else { accent };
+    let font_size = (size_px * 0.56).clamp(9.0, 16.0);
+
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size_px))
+        .rounded(px(radius))
+        .bg(bg)
+        .border_1()
+        .border_color(color(border))
+        .text_size(px(font_size))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color(fg))
+        .child(monogram_letter(fallback_title))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_small_bgra_round_trip_with_alpha() {
+        let bitmap = FaviconBitmap {
+            width: 2,
+            height: 2,
+            bgra: vec![
+                0x11, 0x22, 0x33, 0xff, // pixel (0, 0)
+                0xaa, 0xbb, 0xcc, 0x80, // pixel (1, 0) partial alpha
+                0x00, 0xff, 0x00, 0x40, // pixel (0, 1)
+                0xff, 0x00, 0x00, 0x00, // pixel (1, 1) transparent
+            ],
+        };
+        let render_image = convert_favicon_to_render_image(&bitmap).expect("valid favicon converts");
+        assert_eq!(render_image.frame_count(), 1);
+        assert_eq!(render_image.size(0).width.0, 2);
+        assert_eq!(render_image.size(0).height.0, 2);
+        assert_eq!(render_image.as_bytes(0), Some(bitmap.bgra.as_slice()));
+    }
+
+    #[test]
+    fn converts_larger_bitmap_across_pixel_grid() {
+        let width = 64u32;
+        let height = 64u32;
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                bgra.push((x * 4) as u8);
+                bgra.push((y * 4) as u8);
+                bgra.push(((x + y) * 2) as u8);
+                bgra.push(0xff);
+            }
+        }
+        let bitmap = FaviconBitmap { width, height, bgra };
+        let render_image = convert_favicon_to_render_image(&bitmap).expect("64x64 favicon converts");
+        assert_eq!(render_image.size(0).width.0, 64);
+        assert_eq!(render_image.size(0).height.0, 64);
+        assert_eq!(render_image.as_bytes(0), Some(bitmap.bgra.as_slice()));
+    }
+
+    #[test]
+    fn rejects_invalid_dimensions_and_buffers() {
+        assert!(
+            convert_favicon_to_render_image(&FaviconBitmap {
+                width: 0,
+                height: 16,
+                bgra: Vec::new(),
+            })
+            .is_none()
+        );
+        assert!(
+            convert_favicon_to_render_image(&FaviconBitmap {
+                width: 16,
+                height: 0,
+                bgra: Vec::new(),
+            })
+            .is_none()
+        );
+        assert!(
+            convert_favicon_to_render_image(&FaviconBitmap {
+                width: 2,
+                height: 2,
+                bgra: vec![0; 12],
+            })
+            .is_none()
+        );
+        assert!(
+            convert_favicon_to_render_image(&FaviconBitmap {
+                width: MAX_FAVICON_DIMENSION + 1,
+                height: 1,
+                bgra: Vec::new(),
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn monogram_picks_first_alphanumeric_uppercase() {
+        assert_eq!(monogram_letter("github.com"), "G");
+        assert_eq!(monogram_letter("  (ladybird)"), "L");
+        assert_eq!(monogram_letter("---"), "•");
+    }
+}
