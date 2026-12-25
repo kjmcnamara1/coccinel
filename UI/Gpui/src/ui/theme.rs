@@ -18,6 +18,10 @@ pub const PAGE: u32 = 0x1c1c1e;
 pub const EDGE: u32 = 0xffffff1f;
 pub const SELECTED_ROW: u32 = 0x2463b8;
 pub const ACCENT: u32 = 0x3d8bff;
+/// The `pop` token, of menus and popovers.
+pub const POP: u32 = 0x333336;
+/// The text of the find bar when nothing matches.
+pub const NO_MATCHES: u32 = 0xff9a8f;
 /// The `pop` token at 80% opacity.
 pub const PALETTE: u32 = 0x333336cc;
 

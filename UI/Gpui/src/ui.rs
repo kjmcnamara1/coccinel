@@ -126,6 +126,7 @@ struct Shell {
     buttons: u8,
     palette: Option<Palette>,
     tabs: tabs::TabState,
+    interaction: interaction::Interaction,
 }
 
 impl Shell {
@@ -142,6 +143,7 @@ impl Shell {
             buttons: 0,
             palette: None,
             tabs: tabs::TabState::default(),
+            interaction: Default::default(),
         }
     }
 
@@ -248,8 +250,10 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &GoForward, window, cx| shell.go_forward(window, cx)))
             .on_action(cx.listener(|shell, _: &Reload, window, cx| shell.reload(window, cx)))
             .on_action(cx.listener(|shell, _: &Quit, window, cx| shell.quit(window, cx)))
-            .children(self.render_tab_strip(window, cx))
-            .child(self.render_toolbar(&state, cx))
+            .when(!self.hides_chrome(), |root| {
+                root.children(self.render_tab_strip(window, cx))
+                    .child(self.render_toolbar(&state, cx))
+            })
             .child(panes)
             .children(self.render_dialogs(window, cx))
             .children(self.render_interaction_overlays(window, cx))

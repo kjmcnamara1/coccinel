@@ -83,7 +83,10 @@ struct SettingsObject {
 
 /// Web::HTML::SerializedGlobal
 #[derive(Decode)]
-#[expect(clippy::large_enum_variant, reason = "it is decoded to get past it, and dropped at once")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "it is decoded to get past it, and dropped at once"
+)]
 enum Global {
     Window {
         url: Url,

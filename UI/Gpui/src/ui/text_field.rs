@@ -10,11 +10,12 @@ use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle, Pixels, Point, ShapedLine,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, rgb, rgba, size,
+    Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle, Pixels, Point,
+    ShapedLine, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, rgb, rgba,
+    size,
 };
 
-use super::keys::{Backspace, Delete, End, Home, Left, Right, SelectAll};
+use super::keys::{Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll};
 use super::theme::*;
 
 pub(super) fn utf16_length(text: &str) -> usize {
@@ -38,6 +39,7 @@ pub(super) fn byte_offset(text: &str, utf16_offset: usize) -> usize {
 pub(super) struct TextField {
     pub(super) focus: FocusHandle,
     pub(super) text: String,
+    pub(super) placeholder: &'static str,
     selection: Range<usize>,
     marked: Option<Range<usize>>,
     /// The line as it was painted last, and where.
@@ -51,6 +53,7 @@ impl TextField {
             focus: cx.focus_handle(),
             selection: 0..text.len(),
             text,
+            placeholder: "Search, enter an address or run a command",
             marked: None,
             layout: None,
         }
@@ -88,6 +91,12 @@ impl TextField {
         let end = range.start + text.len();
         self.move_to(end, cx);
         range.start..end
+    }
+
+    fn copy(&self, cx: &mut Context<Self>) {
+        if !self.selection.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.selection.clone()].to_owned()));
+        }
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
@@ -138,7 +147,7 @@ impl TextField {
             strikethrough: None,
         };
         let (text, runs) = if self.text.is_empty() {
-            let placeholder = "Search, enter an address or run a command";
+            let placeholder = self.placeholder;
             (placeholder.to_owned(), vec![run(placeholder.len(), MUTED, false)])
         } else {
             let marked = self.marked.clone().unwrap_or(0..0);
@@ -177,6 +186,16 @@ impl Render for TextField {
             .on_action(cx.listener(|field, _: &Home, _, cx| field.move_to(0, cx)))
             .on_action(cx.listener(|field, _: &End, _, cx| field.move_to(field.text.len(), cx)))
             .on_action(cx.listener(|field, _: &SelectAll, _, cx| field.select(0..field.text.len(), cx)))
+            .on_action(cx.listener(|field, _: &Copy, _, cx| field.copy(cx)))
+            .on_action(cx.listener(|field, _: &Cut, _, cx| {
+                field.copy(cx);
+                field.replace(None, "", cx);
+            }))
+            .on_action(cx.listener(|field, _: &Paste, _, cx| {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    field.replace(None, &text, cx);
+                }
+            }))
             .child(
                 canvas(
                     |_, _, _| (),

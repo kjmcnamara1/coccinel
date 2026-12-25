@@ -304,7 +304,7 @@ pub(super) mod view_state {
         crash_overlay_is_for_memory_limit: bool,
         crash_report_name: Option<ByteString>,
         crash_report_website: Option<ByteString>,
-        zoom_level: f64,
+        pub zoom_level: f64,
         host_for_settings: ByteString,
         web_content_pid: i32,
         can_report_website_issue: bool,
@@ -407,6 +407,7 @@ impl Decode for ViewState {
             is_loading: state.is_loading,
             can_navigate_back: state.can_navigate_back,
             can_navigate_forward: state.can_navigate_forward,
+            zoom_level: state.zoom_level,
             input_method: InputMethodState {
                 is_enabled: input_method.is_enabled,
                 text_before_cursor: input_method.text_before_cursor.to_string_lossy(),
@@ -561,7 +562,7 @@ mod tests {
             &[0, 1],
             &string("report"),
             &[0],
-            &1.0f64.to_ne_bytes(),
+            &1.5f64.to_ne_bytes(),
             &string("example.com"),
             &42i32.to_ne_bytes(),
             &[0, 0, 0, 0, 1, 0, 0, 0, 1],
@@ -597,6 +598,7 @@ mod tests {
             is_loading: true,
             can_navigate_back: true,
             can_navigate_forward: false,
+            zoom_level: 1.5,
             input_method: InputMethodState {
                 is_enabled: true,
                 text_before_cursor: "\u{3042}".into(),

@@ -35,6 +35,7 @@ use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
 pub use messages::{
     Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, Opening, RoutedEvent, TabsEvent, ViewEvent,
+    interaction,
 };
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
