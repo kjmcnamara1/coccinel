@@ -15,7 +15,7 @@ mod bookmarks;
 mod history;
 mod search;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -101,19 +101,43 @@ struct BookmarkEditor {
     folder: usize,
 }
 
+/// The browser data that all windows share: the Hub tells one window of it, and every window shows it.
 #[derive(Default)]
-pub(super) struct OmniboxState {
+struct BrowserData {
     history: Option<History>,
     bookmarks: Option<Bookmarks>,
     search: SearchSettings,
     downloads: Vec<Download>,
     has_unseen_download: bool,
     web_uis: HashMap<u64, String>,
+}
+
+thread_local! {
+    // NB: Every window is made on the main thread, so they all get this one copy, which owns History.db and
+    //     Bookmarks.json for the app.
+    static BROWSER_DATA: Rc<RefCell<BrowserData>> = Rc::default();
+}
+
+/// The state of one window. Its `data` is the same for every window.
+pub(super) struct OmniboxState {
+    data: Rc<RefCell<BrowserData>>,
     editing: Option<Editing>,
     bookmark_editor: Option<BookmarkEditor>,
     /// A host that a single word that went to the search engine also names.
     host_offer: Option<String>,
     location_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Default for OmniboxState {
+    fn default() -> Self {
+        Self {
+            data: BROWSER_DATA.with(Rc::clone),
+            editing: None,
+            bookmark_editor: None,
+            host_offer: None,
+            location_bounds: Rc::default(),
+        }
+    }
 }
 
 impl Shell {
@@ -123,7 +147,8 @@ impl Shell {
     }
 
     pub(super) fn handle_omnibox_event(&mut self, event: OmniboxEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let state = &mut self.omnibox;
+        let data = self.omnibox.data.clone();
+        let mut state = data.borrow_mut();
         match event {
             OmniboxEvent::Initialized(profile) => {
                 let data = Path::new(std::str::from_utf8(&profile.data_directory.0).unwrap_or_default());
@@ -196,6 +221,7 @@ impl Shell {
                 }
             }
             OmniboxEvent::WebUiMessage { web_ui, name, data } => {
+                drop(state);
                 let data = serde_json::from_str(&data).unwrap_or(Value::Null);
                 self.handle_web_ui_message(web_ui, &name, &data);
             }
@@ -208,8 +234,9 @@ impl Shell {
                 }
                 let is_new = !state.downloads.iter().any(|known| known.id == download.id);
                 let message = if is_new { "downloadAdded" } else { "downloadUpdated" };
+                drop(state);
                 self.send_to_web_uis("downloads", message, &serialize_download(&download));
-                let state = &mut self.omnibox;
+                let mut state = data.borrow_mut();
                 if download.status == DownloadStatus::Completed {
                     state.has_unseen_download |= state
                         .downloads
@@ -224,21 +251,29 @@ impl Shell {
             }
             OmniboxEvent::DownloadRemoved(id) => {
                 state.downloads.retain(|download| download.id != id);
+                drop(state);
                 self.send_to_web_uis("downloads", "downloadRemoved", &json!(id));
             }
         }
-        cx.notify();
+        cx.refresh_windows();
     }
 
     fn send_to_web_uis(&self, host: &str, name: &str, data: &Value) {
-        for (&web_ui, _) in self.omnibox.web_uis.iter().filter(|(_, known)| *known == host) {
+        for (&web_ui, _) in self
+            .omnibox
+            .data
+            .borrow()
+            .web_uis
+            .iter()
+            .filter(|(_, known)| *known == host)
+        {
             self.hub.send_web_ui_message(web_ui, name, &data.to_string());
         }
     }
 
     /// Answers the pages as UI/Qt/HistoryPage.cpp, BookmarksPage.cpp and DownloadsPage.cpp do.
     fn handle_web_ui_message(&mut self, web_ui: u64, name: &str, data: &Value) {
-        let Some(host) = self.omnibox.web_uis.get(&web_ui).cloned() else {
+        let Some(host) = self.omnibox.data.borrow().web_uis.get(&web_ui).cloned() else {
             return;
         };
         let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -255,6 +290,8 @@ impl Shell {
                 let query = text("query");
                 let mut entries = self
                     .omnibox
+                    .data
+                    .borrow()
                     .history
                     .as_ref()
                     .map(|history| history.list(&query, offset, limit + 1))
@@ -287,13 +324,22 @@ impl Shell {
             }
             ("history", "removeHistoryEntry") => {
                 let url = text("url");
-                if let Some(Ok(true)) = self.omnibox.history.as_ref().map(|history| history.remove(&url)) {
+                if let Some(Ok(true)) = self
+                    .omnibox
+                    .data
+                    .borrow()
+                    .history
+                    .as_ref()
+                    .map(|history| history.remove(&url))
+                {
                     self.hub.history_pages_removed(false, &[url]);
                 }
             }
             ("history", "forgetHistorySite") => {
                 match self
                     .omnibox
+                    .data
+                    .borrow()
                     .history
                     .as_ref()
                     .map(|history| history.remove_site(&text("url")))
@@ -312,16 +358,24 @@ impl Shell {
                     .flatten()
                     .filter_map(|id| id.as_str().map(str::to_owned))
                     .collect();
-                if let Some(bookmarks) = &mut self.omnibox.bookmarks {
+                if let Some(bookmarks) = &mut self.omnibox.data.borrow_mut().bookmarks {
                     bookmarks.remove(&ids);
                 }
                 self.send_to_web_uis("bookmarks", "loadBookmarks", &self.bookmarks_json());
             }
             ("downloads", "loadDownloads") => {
-                self.omnibox.has_unseen_download = false;
+                self.omnibox.data.borrow_mut().has_unseen_download = false;
                 reply(
                     "loadDownloads",
-                    Value::Array(self.omnibox.downloads.iter().map(serialize_download).collect()),
+                    Value::Array(
+                        self.omnibox
+                            .data
+                            .borrow()
+                            .downloads
+                            .iter()
+                            .map(serialize_download)
+                            .collect(),
+                    ),
                 );
             }
             ("downloads", "pruneInactiveDownloads") => self.hub.prune_inactive_downloads(),
@@ -348,6 +402,8 @@ impl Shell {
 
     fn bookmarks_json(&self) -> Value {
         self.omnibox
+            .data
+            .borrow()
             .bookmarks
             .as_ref()
             .map_or(Value::Array(Vec::new()), Bookmarks::json)
@@ -408,7 +464,7 @@ impl Shell {
         if let Some(url) = input::url_from_text(text) {
             return self.navigate(&url, window, cx);
         }
-        let url = self.omnibox.search.search_url(text);
+        let url = self.omnibox.data.borrow().search.search_url(text);
         self.navigate(&url, window, cx);
         if !search::is_single_label_host(text) {
             return;
@@ -509,6 +565,8 @@ impl Shell {
         editing.search_suggestions.clear();
         let entries = self
             .omnibox
+            .data
+            .borrow()
             .history
             .as_ref()
             .map(|history| history.suggest(&text, HISTORY_SUGGESTIONS))
@@ -548,13 +606,15 @@ impl Shell {
             },
             None => Suggestion {
                 label: text.to_owned(),
-                detail: format!("Search {}", self.omnibox.search.engine_name()),
-                url: self.omnibox.search.search_url(text),
+                detail: format!("Search {}", self.omnibox.data.borrow().search.engine_name()),
+                url: self.omnibox.data.borrow().search.search_url(text),
             },
         }];
         let lowercase = text.to_lowercase();
         let bookmarks = self
             .omnibox
+            .data
+            .borrow()
             .bookmarks
             .as_ref()
             .map(Bookmarks::items)
@@ -592,7 +652,7 @@ impl Shell {
         if text.is_empty() || input::url_from_text(&text).is_some() {
             return None;
         }
-        let engine = self.omnibox.search.suggestions_engine()?.name.clone();
+        let engine = self.omnibox.data.borrow().search.suggestions_engine()?.name.clone();
         let hub = self.hub.clone();
         Some(cx.spawn(async move |shell, cx| {
             cx.background_executor().timer(SEARCH_SUGGESTIONS_DELAY).await;
@@ -626,8 +686,8 @@ impl Shell {
             if suggestions.iter().all(|known| &known.label != query) {
                 suggestions.push(Suggestion {
                     label: query.clone(),
-                    detail: format!("Search {}", self.omnibox.search.engine_name()),
-                    url: self.omnibox.search.search_url(query),
+                    detail: format!("Search {}", self.omnibox.data.borrow().search.engine_name()),
+                    url: self.omnibox.data.borrow().search.search_url(query),
                 });
             }
         }
@@ -673,6 +733,8 @@ impl Shell {
     pub(super) fn add_location_choices(&self, text: &str, choices: &mut Vec<(String, Choice)>) {
         let entries = self
             .omnibox
+            .data
+            .borrow()
             .history
             .as_ref()
             .map(|history| history.suggest(text, HISTORY_SUGGESTIONS))
@@ -708,11 +770,16 @@ impl Shell {
         if state.url.is_empty() || state.url == "about:blank" {
             return;
         }
-        let Some(bookmarks) = &self.omnibox.bookmarks else {
+        let Some((existing, items)) = self
+            .omnibox
+            .data
+            .borrow()
+            .bookmarks
+            .as_ref()
+            .map(|bookmarks| (bookmarks.find(&state.url), bookmarks.items()))
+        else {
             return;
         };
-        let existing = bookmarks.find(&state.url);
-        let items = bookmarks.items();
         let mut folders = vec![(None, "Bookmarks bar".to_owned())];
         folders.extend(items.iter().filter(|item| item.url.is_none()).map(|item| {
             let label = if item.path.is_empty() {
@@ -757,7 +824,7 @@ impl Shell {
         let Some(editor) = self.omnibox.bookmark_editor.take() else {
             return;
         };
-        if let Some(bookmarks) = &mut self.omnibox.bookmarks {
+        if let Some(bookmarks) = &mut self.omnibox.data.borrow_mut().bookmarks {
             let title = editor.field.read(cx).text.trim().to_owned();
             let folder = editor.folders[editor.folder].0.as_deref();
             match (&editor.existing, save, remove) {
@@ -769,6 +836,7 @@ impl Shell {
         }
         if save || remove {
             self.send_to_web_uis("bookmarks", "loadBookmarks", &self.bookmarks_json());
+            cx.refresh_windows();
         }
         self.focus_pane(self.active, window, cx);
     }
@@ -961,6 +1029,8 @@ impl Shell {
         let location_bounds = self.omnibox.location_bounds.clone();
         let is_bookmarked = self
             .omnibox
+            .data
+            .borrow()
             .bookmarks
             .as_ref()
             .is_some_and(|bookmarks| bookmarks.find(&state.url).is_some());
@@ -1018,14 +1088,14 @@ impl Shell {
 
     /// The progress of the downloads that run, or a mark for one that finished since about:downloads was last open.
     fn render_downloads_indicator(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let active: Vec<_> = self
-            .omnibox
+        let data = self.omnibox.data.borrow();
+        let active: Vec<_> = data
             .downloads
             .iter()
             .filter(|download| matches!(download.status, DownloadStatus::InProgress | DownloadStatus::Paused))
             .collect();
         let label = if active.is_empty() {
-            self.omnibox.has_unseen_download.then(|| "↓ Done".to_owned())?
+            data.has_unseen_download.then(|| "↓ Done".to_owned())?
         } else {
             let downloaded: u64 = active.iter().map(|download| download.downloaded_size).sum();
             match active.iter().map(|download| download.total_size).sum::<Option<u64>>() {
@@ -1045,7 +1115,8 @@ impl Shell {
                 .cursor_pointer()
                 .on_click(cx.listener(|shell, _, window, cx| {
                     cx.stop_propagation();
-                    shell.omnibox.has_unseen_download = false;
+                    shell.omnibox.data.borrow_mut().has_unseen_download = false;
+                    cx.refresh_windows();
                     shell.open_downloads(window, cx)
                 }))
                 .child(label)
