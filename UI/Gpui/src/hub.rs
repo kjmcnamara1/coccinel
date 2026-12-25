@@ -33,7 +33,9 @@ use libipc_rust::wire::{ABANDONED_REQUEST_MESSAGE_ID, Decoder, Encode, Encoder, 
 use crate::types::{GpuInfo, ViewId};
 use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
-pub use messages::{Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, TabsEvent, ViewEvent};
+pub use messages::{
+    Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, Opening, RoutedEvent, TabsEvent, ViewEvent,
+};
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
 
@@ -109,7 +111,7 @@ fn encode_ui_info(gpu: GpuInfo) -> String {
 }
 
 impl Hub {
-    pub fn spawn(config: HubConfig, events: UnboundedSender<HubEvent>) -> anyhow::Result<Self> {
+    pub fn spawn(config: HubConfig, events: UnboundedSender<RoutedEvent>) -> anyhow::Result<Self> {
         let (ours, theirs) = UnixStream::pair()?;
         let transport = Transport::new(ours.into())?;
 
@@ -160,11 +162,12 @@ impl Hub {
         Ok(hub)
     }
 
-    fn start(&self, events: UnboundedSender<HubEvent>) -> anyhow::Result<()> {
+    fn start(&self, events: UnboundedSender<RoutedEvent>) -> anyhow::Result<()> {
         let reader = Reader {
             inbox: Inbox {
                 hub: self.clone(),
                 events,
+                view: None,
             },
             areas: messages::areas(),
             traced: std::env::var("COCCINEL_TRACE")
@@ -257,7 +260,7 @@ impl Reader {
             self.take(message);
         }
         *lock(&self.inbox.hub.0.waiting) = None;
-        self.inbox.emit(HubEvent::Disconnected);
+        self.inbox.emit_for(None, HubEvent::Disconnected);
     }
 
     fn take(&mut self, message: ReceivedMessage) {
@@ -280,7 +283,13 @@ impl Reader {
         }
 
         let (bytes, attachments) = message.into_parts();
-        let mut decoder = Decoder::new(&bytes.bytes()[MessageHeader::SIZE..], attachments);
+        let payload = &bytes.bytes()[MessageHeader::SIZE..];
+        // NB: Each message about a view names the view first, which routes what it says to the window of the view.
+        self.inbox.view = hub_client::name(header.message_id)
+            .starts_with("view_")
+            .then(|| Some(ViewId::from_ne_bytes(payload.get(..8)?.try_into().ok()?)))
+            .flatten();
+        let mut decoder = Decoder::new(payload, attachments);
         let mut taken = Ok(false);
         for area in &mut self.areas {
             taken = area.take(&self.inbox, header.message_id, &mut decoder);

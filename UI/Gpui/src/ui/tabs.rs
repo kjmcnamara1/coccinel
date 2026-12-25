@@ -4,32 +4,481 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Tabs and windows. Nothing here yet: each pane shows one view, and pages that open others are refused in
-//! `hub::messages::tabs`.
+//! Tabs and windows. Each tab is one view of the Hub; the panes of a window show one tab each.
 
-use gpui::{AnyElement, App, Context, Div, Window};
+mod windows;
 
-use super::Shell;
+use gpui::prelude::*;
+use gpui::{
+    Action, AnyElement, App, Context, Div, KeyBinding, MouseButton, MouseDownEvent, Window, actions, div, px, rgb, rgba,
+};
+
 use super::palette::Command;
-use crate::hub::TabsEvent;
+use super::pane::Pane;
+use super::theme::{HOVER, ICON, MUTED, STRIP, TEXT, TOOLBAR};
+use super::{BLANK_PAGE, Shell};
+use crate::hub::{Opening, TabsEvent};
+use crate::types::ViewId;
+pub(super) use windows::{open_window, route_events};
 
-pub(super) fn bind_keys(_: &mut App) {}
+const TAB_STRIP_HEIGHT: f32 = 35.0;
+const TAB_HEIGHT: f32 = 30.0;
+const TAB_MAX_WIDTH: f32 = 232.0;
+const TAB_MIN_WIDTH: f32 = 56.0;
+const PINNED_TAB_WIDTH: f32 = 44.0;
+/// WebView::TabIndicator::PlayingAudio
+const PLAYING_AUDIO: u8 = 0;
+
+actions!(
+    tabs,
+    [
+        NewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        NewWindow,
+        ReopenClosedTab,
+        TogglePinned,
+        ToggleMuted
+    ]
+);
+
+/// Ctrl+1 to Ctrl+8 select that tab, and Ctrl+9 the last one.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = tabs, no_json)]
+struct SelectTab(usize);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-pagedown", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("ctrl-pageup", PreviousTab, None),
+        KeyBinding::new("ctrl-n", NewWindow, None),
+        KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
+    ]);
+    let numbers = [
+        "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
+    ];
+    cx.bind_keys(
+        (1..)
+            .zip(numbers)
+            .map(|(number, keys)| KeyBinding::new(keys, SelectTab(number), None)),
+    );
+}
+
+/// What a window keeps about its tabs besides the panes.
+#[derive(Default)]
+pub(super) struct TabState {
+    /// The tabs in the left and the right pane while the window is split, and the ones it showed last otherwise.
+    pub(super) split: [ViewId; 2],
+    /// shortcut: a closed tab reopens with its last URL only, without its history; use the session store of the
+    /// Hub (closed_tabs_changed, extension_restore_closed_tab) once the UI keeps sessions.
+    closed_urls: Vec<String>,
+}
+
+impl TabState {
+    pub(super) fn did_close(&mut self, pane: &Pane) {
+        if !pane.state.url.is_empty() {
+            self.closed_urls.push(pane.state.url.clone());
+        }
+    }
+}
+
+/// A tab that is being dragged to another place in the strip.
+#[derive(Clone)]
+struct DraggedTab {
+    view: ViewId,
+    title: String,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .max_w(px(TAB_MAX_WIDTH))
+            .truncate()
+            .rounded(px(8.0))
+            .bg(rgb(TOOLBAR))
+            .text_size(px(13.0))
+            .text_color(rgb(TEXT))
+            .child(self.title.clone())
+    }
+}
+
+fn title_of(pane: &Pane) -> String {
+    match (pane.state.title.as_str(), pane.state.url.as_str()) {
+        ("", "") => "New tab".to_owned(),
+        ("", url) => url.to_owned(),
+        (title, _) => title.to_owned(),
+    }
+}
 
 impl Shell {
-    pub(super) fn handle_tabs_event(&mut self, event: TabsEvent, _: &mut Window, _: &mut Context<Self>) {
-        match event {}
+    pub(super) fn handle_tabs_event(&mut self, event: TabsEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            TabsEvent::NewView { view, state } => match self.adopt_tab(view, *state, self.active + 1, cx) {
+                Ok(index) => self.select_tab(index, window, cx),
+                Err(error) => eprintln!("Could not open a tab for a new view: {error:#}"),
+            },
+            TabsEvent::AdoptView { view, activate } => {
+                let tab = self
+                    .hub
+                    .describe_view(view)
+                    .and_then(|state| self.adopt_tab(view, state, self.active + 1, cx));
+                match tab {
+                    Ok(index) if activate => self.select_tab(index, window, cx),
+                    Ok(_) => cx.notify(),
+                    Err(error) => eprintln!("Could not open a tab for a view: {error:#}"),
+                }
+            }
+            TabsEvent::Open {
+                urls,
+                activate,
+                in_new_window,
+            } => {
+                if in_new_window {
+                    self.open_new_window(urls, cx);
+                } else {
+                    self.open_tabs(urls, activate, window, cx);
+                }
+            }
+            TabsEvent::Activate { view, and_window } => {
+                if let Some(index) = self.pane_of(view) {
+                    self.select_tab(index, window, cx);
+                    if and_window {
+                        window.activate_window();
+                    }
+                }
+            }
+            TabsEvent::Close(view) => {
+                if let Some(index) = self.pane_of(view) {
+                    self.remove_tab(index, window, cx);
+                }
+            }
+            TabsEvent::Indicator {
+                view,
+                indicator,
+                is_visible,
+            } => {
+                if let Some(index) = self.pane_of(view)
+                    && indicator == PLAYING_AUDIO
+                {
+                    self.panes[index].is_playing_audio = is_visible;
+                    cx.notify();
+                }
+            }
+            TabsEvent::Redraw => cx.notify(),
+        }
     }
 
-    pub(super) fn on_tabs_actions(&self, root: Div, _: &Context<Self>) -> Div {
-        root
+    pub(super) fn on_tabs_actions(&self, root: Div, cx: &Context<Self>) -> Div {
+        root.on_action(cx.listener(|shell, _: &NewTab, window, cx| shell.new_tab(window, cx)))
+            .on_action(cx.listener(|shell, _: &CloseTab, window, cx| shell.close_tab(window, cx)))
+            .on_action(cx.listener(|shell, _: &NextTab, window, cx| shell.next_tab(window, cx)))
+            .on_action(cx.listener(|shell, _: &PreviousTab, window, cx| shell.previous_tab(window, cx)))
+            .on_action(cx.listener(|shell, _: &NewWindow, window, cx| shell.new_window(window, cx)))
+            .on_action(cx.listener(|shell, _: &ReopenClosedTab, window, cx| shell.reopen_closed_tab(window, cx)))
+            .on_action(cx.listener(|shell, _: &TogglePinned, window, cx| shell.toggle_pinned(window, cx)))
+            .on_action(cx.listener(|shell, _: &ToggleMuted, window, cx| shell.toggle_muted(window, cx)))
+            .on_action(cx.listener(|shell, SelectTab(number): &SelectTab, window, cx| {
+                let index = if *number == 9 {
+                    shell.panes.len() - 1
+                } else {
+                    number - 1
+                };
+                shell.select_tab(index, window, cx);
+            }))
     }
 
     pub(super) fn tabs_commands(&self) -> Vec<(&'static str, Command)> {
-        Vec::new()
+        let is_pinned = self.panes.get(self.active).is_some_and(|pane| pane.is_pinned);
+        let is_muted = self.panes.get(self.active).is_some_and(|pane| pane.is_muted);
+        vec![
+            ("New tab", Self::new_tab),
+            ("Close tab", Self::close_tab),
+            ("Next tab", Self::next_tab),
+            ("Previous tab", Self::previous_tab),
+            ("New window", Self::new_window),
+            ("Reopen closed tab", Self::reopen_closed_tab),
+            (if is_pinned { "Unpin tab" } else { "Pin tab" }, Self::toggle_pinned),
+            (if is_muted { "Unmute tab" } else { "Mute tab" }, Self::toggle_muted),
+        ]
     }
 
-    /// Above the toolbar.
-    pub(super) fn render_tab_strip(&self, _: &mut Window, _: &mut Context<Self>) -> Option<AnyElement> {
-        None
+    // Commands
+
+    pub(super) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tabs(Vec::new(), true, window, cx);
+    }
+
+    /// Opens tabs after the current one. No URL opens the start page, with the location field ready to type in.
+    fn open_tabs(&mut self, urls: Vec<Opening>, activate: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let is_start_page = urls.is_empty();
+        let urls = if is_start_page {
+            vec![Opening::Url(BLANK_PAGE.to_owned())]
+        } else {
+            urls
+        };
+        let mut first = None;
+        for (offset, opening) in urls.into_iter().enumerate() {
+            match self.create_tab(opening, self.active + 1 + offset, window, cx) {
+                Ok(index) => {
+                    first.get_or_insert(index);
+                }
+                Err(error) => eprintln!("Could not open a tab: {error:#}"),
+            }
+        }
+        match first {
+            Some(index) if activate => {
+                self.select_tab(index, window, cx);
+                if is_start_page {
+                    self.edit_location(window, cx);
+                }
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    /// The tabs that a new window starts with, and the split for two of them.
+    pub(super) fn open_first_tabs(
+        &mut self,
+        urls: Vec<Opening>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let is_start_page = urls.is_empty();
+        let urls = if is_start_page {
+            vec![Opening::Url(BLANK_PAGE.to_owned())]
+        } else {
+            urls
+        };
+        for opening in urls {
+            self.create_tab(opening, self.panes.len(), window, cx)?;
+        }
+        if let [left, right] = self.panes.as_slice() {
+            self.tabs.split = [left.view, right.view];
+            self.is_split = true;
+        }
+        window.focus(&self.panes[0].focus, cx);
+        if is_start_page {
+            self.edit_location(window, cx);
+        }
+        Ok(())
+    }
+
+    /// Asks the page of the current tab, which may run its beforeunload handlers, and closes the tab when the Hub
+    /// answers with view_close.
+    // NB: The Hub asks the UI with view_request_before_unload when a page wants the user to confirm; the dialogs
+    //     area answers that request.
+    pub(super) fn close_tab(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(pane) = self.panes.get(self.active) {
+            self.hub.request_close(pane.view);
+        }
+    }
+
+    fn close_tab_at(&mut self, index: usize) {
+        if let Some(pane) = self.panes.get(index) {
+            self.hub.request_close(pane.view);
+        }
+    }
+
+    fn next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.panes.is_empty() {
+            self.select_tab((self.active + 1) % self.panes.len(), window, cx);
+        }
+    }
+
+    fn previous_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.panes.is_empty() {
+            self.select_tab((self.active + self.panes.len() - 1) % self.panes.len(), window, cx);
+        }
+    }
+
+    fn new_window(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_window(Vec::new(), cx);
+    }
+
+    fn open_new_window(&self, urls: Vec<Opening>, cx: &mut App) {
+        let task = open_window(self.hub.clone(), self.uses_cpu_frames, true, urls, cx);
+        cx.spawn(async move |_| {
+            if let Err(error) = task.await {
+                eprintln!("Could not open a window: {error:#}");
+            }
+        })
+        .detach();
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(url) = self.tabs.closed_urls.pop() {
+            self.open_tabs(vec![Opening::Url(url)], true, window, cx);
+        }
+    }
+
+    /// Pinned tabs go first, in the order that they were pinned.
+    fn toggle_pinned(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get_mut(self.active) else {
+            return;
+        };
+        pane.is_pinned = !pane.is_pinned;
+        let (view, is_pinned) = (pane.view, pane.is_pinned);
+        self.hub.set_pinned(view, is_pinned);
+        let pinned_count = self.panes.iter().filter(|pane| pane.is_pinned).count();
+        let to = if is_pinned { pinned_count - 1 } else { pinned_count };
+        self.move_tab(view, to, cx);
+    }
+
+    fn toggle_muted(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self.panes.get_mut(self.active) {
+            pane.is_muted = !pane.is_muted;
+            self.hub.toggle_mute(pane.view);
+            cx.notify();
+        }
+    }
+
+    /// Closes every tab of the window without asking their pages, and the window. The last window quits.
+    // shortcut: pages are not asked before their window closes; run view_request_close_preflight for each tab first
+    //     once the dialogs area can show before-unload prompts.
+    pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The page surfaces are children of the window's, so they have to go first.
+        for pane in self.panes.drain(..) {
+            self.hub.close_view(pane.view);
+        }
+        self.compositor = None;
+        if cx.windows().len() > 1 {
+            window.remove_window();
+        } else {
+            cx.quit();
+        }
+    }
+
+    // Rendering
+
+    pub(super) fn render_tab_strip(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tabs = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| self.render_tab(index, pane, cx));
+        let new_tab = div()
+            .id("new-tab")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(26.0))
+            .ml(px(8.0))
+            .mb(px(2.0))
+            .rounded(px(6.0))
+            .text_size(px(16.0))
+            .text_color(rgb(ICON))
+            .hover(|style| style.bg(rgba(HOVER)))
+            .child("+")
+            .on_click(cx.listener(|shell, _, window, cx| shell.new_tab(window, cx)));
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_end()
+                .h(px(TAB_STRIP_HEIGHT))
+                .px(px(8.0))
+                .overflow_hidden()
+                .bg(rgb(STRIP))
+                .children(tabs)
+                .child(new_tab)
+                .into_any_element(),
+        )
+    }
+
+    fn render_tab(&self, index: usize, pane: &Pane, cx: &Context<Self>) -> impl IntoElement {
+        let is_active = index == self.active;
+        let title = title_of(pane);
+        let speaker = pane.is_playing_audio.then(|| {
+            div()
+                .id(("speaker", pane.view))
+                .flex_none()
+                .text_color(rgb(if pane.is_muted { MUTED } else { ICON }))
+                .child(if pane.is_muted { "\u{266a}\u{0338}" } else { "\u{266a}" })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        shell.select_tab(index, window, cx);
+                        shell.toggle_muted(window, cx);
+                    }),
+                )
+        });
+        let close = (!pane.is_pinned).then(|| {
+            div()
+                .id(("close-tab", pane.view))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(18.0))
+                .rounded(px(4.0))
+                .text_color(rgb(MUTED))
+                .when(!is_active, |close| close.opacity(0.55))
+                .group_hover("tab", |style| style.opacity(1.0))
+                .hover(|style| style.bg(rgba(HOVER)))
+                .child("\u{00d7}")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        shell.close_tab_at(index);
+                    }),
+                )
+        });
+        let dragged = DraggedTab {
+            view: pane.view,
+            title: title.clone(),
+        };
+        div()
+            .id(("tab", pane.view))
+            .group("tab")
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .h(px(TAB_HEIGHT))
+            .map(|tab| {
+                if pane.is_pinned {
+                    tab.flex_none().w(px(PINNED_TAB_WIDTH)).justify_center()
+                } else {
+                    tab.flex_1()
+                        .min_w(px(TAB_MIN_WIDTH))
+                        .max_w(px(TAB_MAX_WIDTH))
+                        .pl(px(10.0))
+                        .pr(px(6.0))
+                }
+            })
+            .rounded_t(px(8.0))
+            .when(is_active, |tab| tab.bg(rgb(TOOLBAR)))
+            .when(!is_active, |tab| tab.hover(|style| style.bg(rgba(HOVER))))
+            .text_color(rgb(if is_active { TEXT } else { MUTED }))
+            .map(|tab| {
+                if pane.is_pinned {
+                    let initial = title.chars().next().map(String::from).unwrap_or_default();
+                    tab.child(initial)
+                } else {
+                    tab.child(div().flex_1().min_w_0().truncate().child(title))
+                }
+            })
+            .children(speaker)
+            .children(close)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _: &MouseDownEvent, window, cx| shell.select_tab(index, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |shell, _: &MouseDownEvent, _, _| shell.close_tab_at(index)),
+            )
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .drag_over::<DraggedTab>(|style, _, _, _| style.bg(rgba(HOVER)))
+            .on_drop(cx.listener(move |shell, dragged: &DraggedTab, _, cx| shell.move_tab(dragged.view, index, cx)))
     }
 }

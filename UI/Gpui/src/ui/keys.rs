@@ -39,7 +39,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", TogglePalette, None),
         KeyBinding::new("ctrl-l", EditLocation, None),
         KeyBinding::new("ctrl-\\", ToggleSplit, None),
-        KeyBinding::new("ctrl-tab", FocusOtherPane, None),
+        KeyBinding::new("ctrl-`", FocusOtherPane, None),
         KeyBinding::new("alt-left", GoBack, None),
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-r", Reload, None),
