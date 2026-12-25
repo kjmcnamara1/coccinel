@@ -244,7 +244,8 @@ impl Shell {
         if self.palette.is_none()
             && let Some(pane) = self.panes.get(index)
         {
-            window.focus(&pane.focus, cx);
+            let focus = self.dialog_focus(pane.view, cx).unwrap_or_else(|| pane.focus.clone());
+            window.focus(&focus, cx);
         }
         self.sync_views(window);
         cx.notify();

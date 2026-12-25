@@ -138,6 +138,7 @@ struct Shell {
     grab: Option<usize>,
     buttons: u8,
     palette: Option<Palette>,
+    dialogs: dialogs::Dialogs,
 }
 
 impl Shell {
@@ -153,6 +154,7 @@ impl Shell {
             grab: None,
             buttons: 0,
             palette: None,
+            dialogs: Default::default(),
         }
     }
 

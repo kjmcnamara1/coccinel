@@ -23,3 +23,8 @@ pub const PALETTE: u32 = 0x333336cc;
 
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
 pub const PANE_GAP: f32 = 6.0;
+
+/// The `pop` token, opaque, under dialogs and menus.
+pub const POP: u32 = 0x333336;
+/// Over a page while a dialog of its own is open.
+pub const SCRIM: u32 = 0x00000038;
