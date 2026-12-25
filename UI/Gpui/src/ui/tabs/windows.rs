@@ -20,6 +20,7 @@ pub(in crate::ui) fn open_window(
     hub: Hub,
     uses_cpu_frames: bool,
     did_start: bool,
+    is_private: bool,
     urls: Vec<Opening>,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
@@ -31,7 +32,7 @@ pub(in crate::ui) fn open_window(
     };
     let window = cx.open_window(options, move |_, cx| {
         cx.new(|_| {
-            let mut shell = Shell::new(hub, uses_cpu_frames);
+            let mut shell = Shell::new(hub, uses_cpu_frames, is_private);
             shell.did_start = did_start;
             shell
         })

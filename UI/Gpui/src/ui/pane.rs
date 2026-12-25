@@ -96,6 +96,7 @@ pub(super) struct Pane {
     /// shortcut: the UI only knows the mute state that it set, as the state of the view is not decoded that far;
     /// decode Hub::ViewState::page_mute_state once its earlier fields are.
     pub(super) is_muted: bool,
+    pub(super) workspace_id: u64,
 }
 
 impl Shell {
@@ -109,9 +110,12 @@ impl Shell {
     ) -> anyhow::Result<usize> {
         let compositor = self.compositor.as_ref().context("the window is closing")?;
         let surface = compositor.create_page()?;
-        let (view, state) = self
-            .hub
-            .create_view(window.scale_factor().into(), frames_per_second(window, cx))?;
+        let (scale, fps) = (window.scale_factor().into(), frames_per_second(window, cx));
+        let (view, state) = if self.is_private {
+            self.hub.create_private_view(scale, fps)?
+        } else {
+            self.hub.create_view(scale, fps)?
+        };
         Ok(self.insert_tab(view, state, surface, opening, at, cx))
     }
 
@@ -180,6 +184,7 @@ impl Shell {
                 is_pinned: false,
                 is_playing_audio: false,
                 is_muted: false,
+                workspace_id: self.riptide.active_workspace_id,
             },
         );
         if let Some((size, scale)) = viewport {
@@ -212,7 +217,18 @@ impl Shell {
             self.hub.release_held_navigation(navigation_id);
         }
         self.hub.close_view(pane.view);
+        self.riptide.page_bridge.remove_view(pane.view);
+        self.riptide.favicon_cache.remove(&pane.view);
+        self.riptide.pane_rects.remove(&pane.view);
+        self.riptide.split_root = self
+            .riptide
+            .split_root
+            .take()
+            .and_then(|root| super::chrome::close_pane(root, pane.view));
         self.tabs.did_close(&pane);
+        let mut closed_fields = std::collections::BTreeMap::new();
+        closed_fields.insert("url".to_owned(), pane.state.url.clone());
+        self.emit_lua_event(crate::contract::LuaEvent::TabClosed, closed_fields, window, cx);
         if self.panes.is_empty() {
             self.close_window(window, cx);
             return;
@@ -264,6 +280,10 @@ impl Shell {
             self.tabs.split[slot] = view;
         }
         self.focus_pane(index, window, cx);
+        self.mark_tab_switching();
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("index".to_owned(), index.to_string());
+        self.emit_lua_event(crate::contract::LuaEvent::TabSelected, fields, window, cx);
     }
 
     /// The tabs in the left and the right pane, while the window is split.
@@ -277,13 +297,28 @@ impl Shell {
     /// Tells the Hub which views are on the screen and which one has the keyboard. A view without a size waits for
     /// place_pane().
     pub(super) fn sync_views(&mut self, window: &Window) {
-        let has_keyboard = window.is_window_active() && self.palette.is_none() && !self.omnibox_has_keyboard();
+        let has_keyboard = window.is_window_active()
+            && self.palette.is_none()
+            && !self.omnibox_has_keyboard()
+            && !self.overlay_has_keyboard();
+        let split_views: Vec<ViewId> = self
+            .riptide
+            .split_root
+            .as_ref()
+            .map(super::chrome::all_views)
+            .unwrap_or_else(|| {
+                if self.is_split {
+                    self.tabs.split.to_vec()
+                } else {
+                    Vec::new()
+                }
+            });
         for (index, pane) in self.panes.iter_mut().enumerate() {
             if pane.viewport.is_none() {
                 continue;
             }
             let is_active = index == self.active;
-            let is_visible = is_active || (self.is_split && self.tabs.split.contains(&pane.view));
+            let is_visible = is_active || split_views.contains(&pane.view);
             if replace(&mut pane.is_visible, is_visible) != is_visible {
                 pane.surface.set_visible(is_visible);
                 self.hub.set_visible(pane.view, is_visible);
@@ -310,8 +345,13 @@ impl Shell {
             return;
         }
         pane.origin = point(px(x), px(y));
+        let view_id = pane.view;
         pane.surface
             .set_placement(x as i32, y as i32, width as i32, height as i32, scale.into());
+        self.riptide.pane_rects.insert(
+            view_id,
+            super::chrome::LayoutRect::new(x as i32, y as i32, width as i32, height as i32),
+        );
 
         let size = Size {
             width: (width * scale).round() as i32,
@@ -362,15 +402,48 @@ impl Shell {
                 };
                 let pane = &mut self.panes[index];
                 let mut previous = replace(&mut pane.state, *state);
+                let ime_changed = previous.input_method.is_enabled != pane.state.input_method.is_enabled;
+                let ime_enabled = pane.state.input_method.is_enabled;
+                let url = pane.state.url.clone();
                 if previous.input_method != pane.state.input_method {
                     // This also runs a frame, which is when GPUI asks whether the input method is wanted.
                     window.invalidate_character_coordinates();
                     previous.input_method = pane.state.input_method.clone();
                 }
-                if previous != pane.state {
+                let state_changed = previous != pane.state;
+                self.check_import(index);
+                if ime_changed && index == self.active {
+                    let (auto_enter, auto_leave) = {
+                        let app = self.riptide.app.borrow();
+                        (
+                            crate::contract::ConfigAccess::get_for_url(
+                                &app.config,
+                                "input.insert_mode.auto_enter",
+                                &url,
+                            )
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                            crate::contract::ConfigAccess::get_for_url(
+                                &app.config,
+                                "input.insert_mode.auto_leave",
+                                &url,
+                            )
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        )
+                    };
+                    let mode = self.riptide.modal.mode();
+                    if ime_enabled && auto_enter && mode == crate::contract::Mode::Normal {
+                        let _ = self.riptide.modal.enter_mode(crate::contract::Mode::Insert);
+                        self.sync_views(window);
+                    } else if !ime_enabled && auto_leave && mode == crate::contract::Mode::Insert {
+                        let _ = self.riptide.modal.leave_mode();
+                        self.sync_views(window);
+                    }
+                }
+                if state_changed || ime_changed {
                     cx.notify();
                 }
-                self.check_import(index);
             }
         }
     }

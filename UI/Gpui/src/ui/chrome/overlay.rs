@@ -310,6 +310,7 @@ pub fn render_command_overlay<S: 'static>(
 
     let card = div()
         .id("command-overlay-card")
+        .key_context("CommandOverlay")
         .flex()
         .flex_col()
         .w(if position == OverlayPosition::Docked {

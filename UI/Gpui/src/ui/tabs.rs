@@ -21,10 +21,15 @@ use crate::hub::{Opening, TabsEvent};
 use crate::types::ViewId;
 pub(super) use windows::{open_window, route_events};
 
+#[allow(dead_code)]
 const TAB_STRIP_HEIGHT: f32 = 35.0;
+#[allow(dead_code)]
 const TAB_HEIGHT: f32 = 30.0;
+#[allow(dead_code)]
 const TAB_MAX_WIDTH: f32 = 232.0;
+#[allow(dead_code)]
 const TAB_MIN_WIDTH: f32 = 56.0;
+#[allow(dead_code)]
 const PINNED_TAB_WIDTH: f32 = 44.0;
 /// WebView::TabIndicator::PlayingAudio
 const PLAYING_AUDIO: u8 = 0;
@@ -49,15 +54,16 @@ actions!(
 struct SelectTab(usize);
 
 pub(super) fn bind_keys(cx: &mut App) {
+    let browser = Some("Browser");
     cx.bind_keys([
-        KeyBinding::new("ctrl-t", NewTab, None),
-        KeyBinding::new("ctrl-w", CloseTab, None),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-pagedown", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        KeyBinding::new("ctrl-pageup", PreviousTab, None),
-        KeyBinding::new("ctrl-n", NewWindow, None),
-        KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
+        KeyBinding::new("ctrl-t", NewTab, browser),
+        KeyBinding::new("ctrl-w", CloseTab, browser),
+        KeyBinding::new("ctrl-tab", NextTab, browser),
+        KeyBinding::new("ctrl-pagedown", NextTab, browser),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, browser),
+        KeyBinding::new("ctrl-pageup", PreviousTab, browser),
+        KeyBinding::new("ctrl-n", NewWindow, browser),
+        KeyBinding::new("ctrl-shift-t", ReopenClosedTab, browser),
     ]);
     let numbers = [
         "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
@@ -65,7 +71,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys(
         (1..)
             .zip(numbers)
-            .map(|(number, keys)| KeyBinding::new(keys, SelectTab(number), None)),
+            .map(|(number, keys)| KeyBinding::new(keys, SelectTab(number), browser)),
     );
 }
 
@@ -88,6 +94,7 @@ impl TabState {
 }
 
 /// A tab that is being dragged to another place in the strip.
+#[allow(dead_code)]
 #[derive(Clone)]
 struct DraggedTab {
     view: ViewId,
@@ -109,6 +116,7 @@ impl Render for DraggedTab {
     }
 }
 
+#[allow(dead_code)]
 fn title_of(pane: &Pane) -> String {
     match (pane.state.title.as_str(), pane.state.url.as_str()) {
         ("", "") => "New tab".to_owned(),
@@ -216,7 +224,13 @@ impl Shell {
     }
 
     /// Opens tabs after the current one. No URL opens the start page, with the location field ready to type in.
-    fn open_tabs(&mut self, urls: Vec<Opening>, activate: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_tabs(
+        &mut self,
+        urls: Vec<Opening>,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let is_start_page = urls.is_empty();
         let urls = if is_start_page {
             vec![Opening::Url(BLANK_PAGE.to_owned())]
@@ -280,19 +294,19 @@ impl Shell {
         }
     }
 
-    fn close_tab_at(&mut self, index: usize) {
+    pub(super) fn close_tab_at(&mut self, index: usize) {
         if let Some(pane) = self.panes.get(index) {
             self.hub.request_close(pane.view);
         }
     }
 
-    fn next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.panes.is_empty() {
             self.select_tab((self.active + 1) % self.panes.len(), window, cx);
         }
     }
 
-    fn previous_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn previous_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.panes.is_empty() {
             self.select_tab((self.active + self.panes.len() - 1) % self.panes.len(), window, cx);
         }
@@ -303,7 +317,11 @@ impl Shell {
     }
 
     fn open_new_window(&self, urls: Vec<Opening>, cx: &mut App) {
-        let task = open_window(self.hub.clone(), self.uses_cpu_frames, true, urls, cx);
+        self.open_new_window_with_privacy(urls, false, cx);
+    }
+
+    pub(super) fn open_new_window_with_privacy(&self, urls: Vec<Opening>, is_private: bool, cx: &mut App) {
+        let task = open_window(self.hub.clone(), self.uses_cpu_frames, true, is_private, urls, cx);
         cx.spawn(async move |_| {
             if let Err(error) = task.await {
                 eprintln!("Could not open a window: {error:#}");
@@ -312,14 +330,14 @@ impl Shell {
         .detach();
     }
 
-    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(url) = self.tabs.closed_urls.pop() {
             self.open_tabs(vec![Opening::Url(url)], true, window, cx);
         }
     }
 
     /// Pinned tabs go first, in the order that they were pinned.
-    fn toggle_pinned(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_pinned(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.panes.get_mut(self.active) else {
             return;
         };
@@ -331,7 +349,7 @@ impl Shell {
         self.move_tab(view, to, cx);
     }
 
-    fn toggle_muted(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_muted(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(pane) = self.panes.get_mut(self.active) {
             pane.is_muted = !pane.is_muted;
             self.hub.toggle_mute(pane.view);
@@ -357,6 +375,7 @@ impl Shell {
 
     // Rendering
 
+    #[allow(dead_code)]
     pub(super) fn render_tab_strip(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tabs = self
             .panes
@@ -393,6 +412,7 @@ impl Shell {
         )
     }
 
+    #[allow(dead_code)]
     fn render_tab(&self, index: usize, pane: &Pane, cx: &Context<Self>) -> impl IntoElement {
         let is_active = index == self.active;
         let title = title_of(pane);

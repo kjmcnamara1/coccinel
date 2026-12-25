@@ -52,12 +52,13 @@ const SEARCH_SUGGESTIONS: usize = 4;
 const SEARCH_SUGGESTIONS_DELAY: Duration = Duration::from_millis(100);
 
 pub(super) fn bind_keys(cx: &mut App) {
+    let browser = Some("Browser");
     cx.bind_keys([
-        KeyBinding::new("ctrl-d", BookmarkPage, None),
-        KeyBinding::new("ctrl-h", ShowHistory, None),
-        KeyBinding::new("ctrl-j", ShowDownloads, None),
-        KeyBinding::new("ctrl-shift-o", ShowBookmarks, None),
-        KeyBinding::new("ctrl-,", ShowSettings, None),
+        KeyBinding::new("ctrl-shift-d", BookmarkPage, browser),
+        KeyBinding::new("ctrl-shift-h", ShowHistory, browser),
+        KeyBinding::new("ctrl-shift-j", ShowDownloads, browser),
+        KeyBinding::new("ctrl-shift-o", ShowBookmarks, browser),
+        KeyBinding::new("ctrl-,", ShowSettings, browser),
     ]);
 }
 
@@ -125,7 +126,7 @@ pub(super) struct OmniboxState {
     bookmark_editor: Option<BookmarkEditor>,
     /// A host that a single word that went to the search engine also names.
     host_offer: Option<String>,
-    location_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(super) location_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl Default for OmniboxState {
@@ -146,7 +147,159 @@ impl Shell {
         self.omnibox.editing.is_some() || self.omnibox.bookmark_editor.is_some()
     }
 
-    pub(super) fn handle_omnibox_event(&mut self, event: OmniboxEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn omnibox_location_field(&self) -> Option<Entity<TextField>> {
+        self.omnibox.editing.as_ref().map(|editing| editing.field.clone())
+    }
+
+    pub(super) fn history_entries_for_completion(&self, limit: usize) -> Vec<crate::modal::HistoryEntry> {
+        self.omnibox
+            .data
+            .borrow()
+            .history
+            .as_ref()
+            .map(|history| {
+                history
+                    .list("", 0, limit)
+                    .into_iter()
+                    .map(|entry| crate::modal::HistoryEntry {
+                        url: entry.url,
+                        title: entry.title,
+                        timestamp: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn bookmarks_for_completion(&self) -> Vec<crate::modal::BookmarkEntry> {
+        self.omnibox
+            .data
+            .borrow()
+            .bookmarks
+            .as_ref()
+            .map(|bookmarks| {
+                bookmarks
+                    .items()
+                    .into_iter()
+                    .filter_map(|item| {
+                        Some(crate::modal::BookmarkEntry {
+                            url: item.url?,
+                            title: item.title,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn downloads_summary(&self) -> Option<String> {
+        let data = self.omnibox.data.borrow();
+        let active = data
+            .downloads
+            .iter()
+            .filter(|download| matches!(download.status, DownloadStatus::InProgress | DownloadStatus::Paused))
+            .count();
+        if active > 0 {
+            Some(format!("{active} dl"))
+        } else if data.has_unseen_download {
+            Some("dl done".to_owned())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn download_ids(&self) -> Vec<u64> {
+        self.omnibox
+            .data
+            .borrow()
+            .downloads
+            .iter()
+            .map(|download| download.id)
+            .collect()
+    }
+
+    pub(super) fn cancel_all_downloads(&self) {
+        let ids: Vec<u64> = self
+            .omnibox
+            .data
+            .borrow()
+            .downloads
+            .iter()
+            .filter(|download| matches!(download.status, DownloadStatus::InProgress | DownloadStatus::Paused))
+            .map(|download| download.id)
+            .collect();
+        for id in ids {
+            self.hub.cancel_download(id);
+        }
+    }
+
+    pub(super) fn clear_inactive_downloads(&self) {
+        self.hub.prune_inactive_downloads();
+    }
+
+    pub(super) fn query_history_for_lua(&self, pattern: &str) -> Vec<(String, String, i64)> {
+        self.omnibox
+            .data
+            .borrow()
+            .history
+            .as_ref()
+            .map(|history| {
+                history
+                    .list(pattern, 0, 200)
+                    .into_iter()
+                    .map(|entry| (entry.url, entry.title, entry.last_visited_time))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn query_bookmarks_for_lua(&self) -> Vec<(String, String)> {
+        self.bookmarks_for_completion()
+            .into_iter()
+            .map(|item| (item.url, item.title))
+            .collect()
+    }
+
+    pub(super) fn add_bookmark_direct(&mut self, url: &str, title: &str) {
+        let data = self.omnibox.data.clone();
+        let mut state = data.borrow_mut();
+        if let Some(bookmarks) = &mut state.bookmarks
+            && bookmarks.find(url).is_none()
+        {
+            bookmarks.add(url, title, None);
+        }
+    }
+
+    pub(super) fn remove_bookmark_direct(&mut self, url: &str) {
+        let data = self.omnibox.data.clone();
+        let mut state = data.borrow_mut();
+        if let Some(bookmarks) = &mut state.bookmarks
+            && let Some(item) = bookmarks.find(url)
+        {
+            bookmarks.remove(&[item.id]);
+        }
+    }
+
+    pub(super) fn replace_bookmarks_from_lua(&mut self, items: &[(String, String)]) {
+        let data = self.omnibox.data.clone();
+        let mut state = data.borrow_mut();
+        if let Some(bookmarks) = &mut state.bookmarks {
+            let existing_ids: Vec<String> = bookmarks
+                .items()
+                .into_iter()
+                .filter(|item| item.url.is_some())
+                .map(|item| item.id)
+                .collect();
+            if !existing_ids.is_empty() {
+                bookmarks.remove(&existing_ids);
+            }
+            for (url, title) in items {
+                bookmarks.add(url, title, None);
+            }
+        }
+    }
+
+    pub(super) fn handle_omnibox_event(&mut self, event: OmniboxEvent, window: &mut Window, cx: &mut Context<Self>) {
         let data = self.omnibox.data.clone();
         let mut state = data.borrow_mut();
         match event {
@@ -172,6 +325,11 @@ impl Shell {
                 ] {
                     self.hub.add_web_ui_page(host, title);
                 }
+                drop(state);
+                self.sync_engine_settings();
+                self.run_pending_startup_commands(window, cx);
+                cx.refresh_windows();
+                return;
             }
             OmniboxEvent::SettingsChanged(json) => state.search = SearchSettings::from_settings_json(&json),
             OmniboxEvent::VisitedPage { url, title, transition } => {
@@ -244,9 +402,22 @@ impl Shell {
                         .find(|known| known.id == download.id)
                         .is_none_or(|known| known.status != DownloadStatus::Completed);
                 }
+                let completed = download.status == DownloadStatus::Completed;
+                let download_url = download.url.clone();
                 match state.downloads.iter_mut().find(|known| known.id == download.id) {
                     Some(known) => *known = *download,
                     None => state.downloads.push(*download),
+                }
+                drop(state);
+                if is_new {
+                    let mut fields = std::collections::BTreeMap::new();
+                    fields.insert("url".to_owned(), download_url.clone());
+                    self.emit_lua_event(crate::contract::LuaEvent::DownloadStarted, fields, window, cx);
+                }
+                if completed {
+                    let mut fields = std::collections::BTreeMap::new();
+                    fields.insert("url".to_owned(), download_url);
+                    self.emit_lua_event(crate::contract::LuaEvent::DownloadFinished, fields, window, cx);
                 }
             }
             OmniboxEvent::DownloadRemoved(id) => {
@@ -539,7 +710,7 @@ impl Shell {
     }
 
     /// Escape, and every navigation: the field shows the URL of the page again, and the page has the keyboard.
-    fn stop_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn stop_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.omnibox.editing.take().is_some() {
             self.focus_pane(self.active, window, cx);
         }
@@ -694,7 +865,7 @@ impl Shell {
         suggestions
     }
 
-    fn move_suggestion(&mut self, distance: isize, cx: &mut Context<Self>) {
+    pub(super) fn move_suggestion(&mut self, distance: isize, cx: &mut Context<Self>) {
         let count = self.shown_suggestions().len() as isize;
         let Some(editing) = &mut self.omnibox.editing else {
             return;
@@ -712,7 +883,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn confirm_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.omnibox.editing else {
             return;
         };
@@ -1025,6 +1196,7 @@ impl Shell {
             )
     }
 
+    #[allow(dead_code)]
     pub(super) fn render_location(&self, state: &ViewState, cx: &Context<Self>) -> Stateful<Div> {
         let location_bounds = self.omnibox.location_bounds.clone();
         let is_bookmarked = self

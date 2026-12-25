@@ -476,6 +476,7 @@ pub fn render_input_overlay<S: 'static>(
 
     let card = div()
         .id(("input-overlay-card", input_id))
+        .key_context("InputOverlay")
         .flex()
         .flex_col()
         .gap(px(10.0))

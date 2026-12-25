@@ -1,0 +1,4684 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Integration layer wiring Riptide modal input, config, persistence, Lua runtime, page bridge, and chrome into Shell.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gpui::prelude::*;
+use gpui::{ClipboardItem, Context, Div, Entity, KeyDownEvent, KeyUpEvent, RenderImage, Subscription, Window};
+
+use crate::config::{
+    CliOptions, Config, ConfigPaths, ConfigWatcher, PlainBookmarks, Quickmarks, Session, SessionSaveOutcome,
+    SessionStore, SessionTab, SessionWindow, SettingType, WatchKind, all_settings, setting_names,
+};
+use crate::contract::{
+    ConfigAccess, FilePickerOverlay, FloatOverlay, HintGroup, HintTarget, InputOverlay, LuaAction, LuaEvent,
+    LuaHostSnapshot, LuaTabInfo, MessageLevel, Mode, OpenTarget, PanelOverlay, SelectOverlay, SettingValue,
+    SplitDirection, SplitNode, StatusMessage, TabShow, TabSummary, WorkspaceInfo,
+};
+use crate::hub::{Opening, PageBridgeEvent, TRANSITION_OMNIBOX};
+use crate::input;
+use crate::lua_rt::{self, LuaRuntime, LuaRuntimeConfig};
+use crate::modal::{
+    BindingOrigin, BrowserCommand, CaretCommand, CommandHistory, CompletionData, CompletionState, FocusDirection,
+    HintKeyAction, ModalEngine, ModalOutcome, PromptKeyAction, QuickmarkEntry, ScrollDirection as ModalScrollDir,
+    SearchEngineEntry, SettingEntry as ModalSettingEntry, TabEntry, TabFocusTarget, TabMoveTarget, YankTarget,
+    generate_completions, parse_key,
+};
+use crate::page_bridge::{
+    AccessibilityActionValue, CaretMotion, DeltaApplyResult, HintKeyOutcome, HintResolution, HintsConfig, HintsSession,
+    PageBridgeState, ScrollConfig, ScrollDirection as BridgeScrollDir, ScrollKey, ScrollPlan, find_paging_link,
+    nth_editable_input, scroll_direction, scroll_key, scroll_page, scroll_px, scroll_to_perc, strip_ignored_params,
+};
+use crate::types::{MouseEvent, MouseEventType, ViewId};
+use crate::ui::Shell;
+use crate::ui::chrome::{
+    self, BuiltinView, BuiltinViewState, ChromeAction, ChromeConfig, ChromeModel, CommandOverlayState,
+    HelpCommandEntry, KeyBindingEntry, LayoutRect, LogMessageEntry, PluginEntry, SettingEntry as ChromeSettingEntry,
+    StatusbarData, convert_favicon_to_render_image,
+};
+use crate::ui::keys::{
+    CommandConfirm, CommandDismiss, CommandHistoryNext, CommandHistoryPrev, CommandNext, CommandPrev,
+    CommandToggleMark, Confirm, Dismiss, InputConfirm, InputDismiss, Next, Previous, ToggleCompact,
+};
+use crate::ui::text_field::TextField;
+
+const DEFAULT_WORKSPACE_ID: u64 = 1;
+const DEFAULT_WORKSPACE_ACCENT: u32 = 0x7aa2_f7ff;
+const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_MESSAGES: usize = 250;
+
+thread_local! {
+    static APP_RUNTIME: RefCell<Option<Rc<RefCell<AppRuntime>>>> = const { RefCell::new(None) };
+}
+
+type LuaBindingEntry = (Mode, String, String, Option<String>, Option<String>);
+
+/// Application-wide state shared by all windows on the main UI thread.
+pub(super) struct AppRuntime {
+    pub(super) config: Config,
+    pub(super) quickmarks: Quickmarks,
+    pub(super) plain_bookmarks: PlainBookmarks,
+    pub(super) sessions: SessionStore,
+    pub(super) lua: LuaRuntime,
+    pub(super) watcher: ConfigWatcher,
+    pub(super) startup_commands: Vec<String>,
+    pub(super) lua_bindings: Vec<LuaBindingEntry>,
+    pub(super) lua_commands: Vec<(String, String)>,
+    pub(super) messages: Vec<LogMessageEntry>,
+    pub(super) did_emit_startup: bool,
+    pub(super) did_run_cli_commands: bool,
+}
+
+impl AppRuntime {
+    fn push_log(&mut self, level: MessageLevel, source: impl Into<String>, text: impl Into<String>) {
+        let timestamp = unix_secs().to_string();
+        self.messages.push(LogMessageEntry {
+            level,
+            timestamp,
+            source: source.into(),
+            text: text.into(),
+        });
+        if self.messages.len() > MAX_MESSAGES {
+            let overflow = self.messages.len() - MAX_MESSAGES;
+            self.messages.drain(0..overflow);
+        }
+    }
+
+    fn sync_lua_settings(&mut self) {
+        let names: Vec<&str> = setting_names().collect();
+        self.lua.sync_from_config(&self.config, &names);
+    }
+
+    fn sync_modal(&self, modal: &mut ModalEngine) {
+        for (mode_name, bindings) in self.config.all_bindings() {
+            let Some(mode) = Mode::from_name(mode_name) else {
+                continue;
+            };
+            let mut active = BTreeMap::new();
+            for (keys, cmd) in bindings {
+                match cmd {
+                    Some(command) => {
+                        active.insert(keys.clone(), command.clone());
+                    }
+                    None => {
+                        let _ = modal.keymap_mut().unbind(mode, keys, None);
+                    }
+                }
+            }
+            if !active.is_empty() {
+                modal
+                    .keymap_mut()
+                    .apply_config_bindings(mode, &active, BindingOrigin::Config);
+            }
+        }
+        for (mode, keys, command, desc, pattern) in &self.lua_bindings {
+            let _ = modal
+                .keymap_mut()
+                .bind(*mode, keys, command, desc.clone(), pattern.clone(), BindingOrigin::Lua);
+        }
+        for (name, desc) in &self.lua_commands {
+            modal.commands_mut().register_lua_command(name.clone(), desc.clone());
+        }
+    }
+
+    fn apply_startup_lua_actions(&mut self, actions: Vec<LuaAction>) {
+        for action in actions {
+            match action {
+                LuaAction::SetSetting { name, value, pattern } => {
+                    let result = match pattern.as_deref() {
+                        Some(pat) => self.config.set_for_pattern(&name, value.clone(), pat),
+                        None => self.config.set(&name, value.clone(), None),
+                    };
+                    if let Err(error) = result {
+                        self.push_log(MessageLevel::Warning, "lua", format!("Setting {name}: {error}"));
+                    } else {
+                        self.lua.set_cached_setting(name, value);
+                    }
+                }
+                LuaAction::DefineTheme { name, spec } => {
+                    self.config.define_theme(name, spec);
+                }
+                LuaAction::BindKey {
+                    mode,
+                    keys,
+                    command,
+                    desc,
+                    pattern,
+                } => {
+                    self.lua_bindings.push((mode, keys, command, desc, pattern));
+                }
+                LuaAction::UnbindKey { mode, keys } => {
+                    self.lua_bindings.retain(|(existing_mode, existing_keys, _, _, _)| {
+                        !(*existing_mode == mode && existing_keys == &keys)
+                    });
+                    self.config.unbind(mode, keys);
+                }
+                LuaAction::RegisterCommand { name, desc } => {
+                    self.lua_commands.retain(|(existing, _)| existing != &name);
+                    self.lua_commands.push((name, desc));
+                }
+                LuaAction::RunCommand(command) => {
+                    self.startup_commands.push(command);
+                }
+                LuaAction::Notify { text, level } => {
+                    self.push_log(level, "lua", text);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Generates `lua-language-server` type definitions covering all registered settings and `rt.*` APIs.
+pub(super) fn generate_lua_types_for_cli() -> String {
+    let settings: Vec<(String, String, String)> = all_settings()
+        .iter()
+        .map(|meta| {
+            let lua_type = match meta.setting_type {
+                SettingType::Bool => "boolean".to_owned(),
+                SettingType::Int => "integer".to_owned(),
+                SettingType::Float => "number".to_owned(),
+                SettingType::String | SettingType::Color => "string".to_owned(),
+                SettingType::TriState => "'ask'|'true'|'false'".to_owned(),
+                SettingType::Enum(values) => values
+                    .iter()
+                    .map(|value| format!("'{value}'"))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                SettingType::StringList => "string[]".to_owned(),
+                SettingType::EnumList(values) => {
+                    let union = values
+                        .iter()
+                        .map(|value| format!("'{value}'"))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    format!("({union})[]")
+                }
+                SettingType::StringMap => "table<string, string>".to_owned(),
+            };
+            (meta.name.to_owned(), lua_type, meta.description.to_owned())
+        })
+        .collect();
+    lua_rt::generate_lua_types(&settings)
+}
+
+/// Initializes the shared `AppRuntime` from CLI options, loading TOML config, Lua config, and eager plugins.
+pub(super) fn init_app_runtime(cli: &CliOptions) -> anyhow::Result<Rc<RefCell<AppRuntime>>> {
+    let paths = cli.config_paths();
+    let config = Config::load(paths.clone())?;
+    let quickmarks = Quickmarks::load(&paths.quickmarks_file).unwrap_or_else(|error| {
+        eprintln!("Could not load quickmarks: {error}");
+        Quickmarks::load(paths.quickmarks_file.clone()).unwrap_or_else(|_| {
+            // Fallback only if path cannot be created.
+            Quickmarks::load(std::env::temp_dir().join("coccinel-quickmarks-fallback")).expect("fallback quickmarks")
+        })
+    });
+    let plain_bookmarks = PlainBookmarks::load(&paths.bookmarks_urls_file).unwrap_or_else(|error| {
+        eprintln!("Could not load plain bookmarks: {error}");
+        PlainBookmarks::load(std::env::temp_dir().join("coccinel-bookmarks-fallback")).expect("fallback bookmarks")
+    });
+    let sessions = SessionStore::new(&paths.sessions_dir);
+    let watcher = ConfigWatcher::new(&paths);
+    let mut lua = LuaRuntime::new(LuaRuntimeConfig::new(paths.config_dir.clone(), paths.data_dir.clone()))?;
+    let names: Vec<&str> = setting_names().collect();
+    lua.sync_from_config(&config, &names);
+
+    let mut runtime = AppRuntime {
+        config,
+        quickmarks,
+        plain_bookmarks,
+        sessions,
+        lua,
+        watcher,
+        startup_commands: Vec::new(),
+        lua_bindings: Vec::new(),
+        lua_commands: Vec::new(),
+        messages: Vec::new(),
+        did_emit_startup: false,
+        did_run_cli_commands: false,
+    };
+
+    for warning in runtime.config.load_warnings().to_vec() {
+        runtime.push_log(MessageLevel::Warning, "config", warning);
+    }
+
+    match runtime.lua.load_config_lua(&paths.config_lua) {
+        Ok(actions) => runtime.apply_startup_lua_actions(actions),
+        Err(error) => {
+            runtime.push_log(MessageLevel::Warning, "lua", format!("{error}"));
+            let partial = runtime.lua.drain_actions();
+            runtime.apply_startup_lua_actions(partial);
+        }
+    }
+
+    for (name, desc) in runtime.lua.list_commands() {
+        if !runtime.lua_commands.iter().any(|(existing, _)| existing == &name) {
+            runtime.lua_commands.push((name, desc));
+        }
+    }
+    runtime.startup_commands.extend(cli.commands.iter().cloned());
+
+    let shared = Rc::new(RefCell::new(runtime));
+    APP_RUNTIME.with(|slot| *slot.borrow_mut() = Some(shared.clone()));
+    Ok(shared)
+}
+
+/// Returns the shared `AppRuntime`, initializing a default one if needed.
+pub(super) fn app_runtime() -> Rc<RefCell<AppRuntime>> {
+    if let Some(existing) = APP_RUNTIME.with(|slot| slot.borrow().clone()) {
+        return existing;
+    }
+    let paths = ConfigPaths::resolve(None);
+    let cli = CliOptions {
+        basedir: Some(paths.config_dir.parent().map(PathBuf::from).unwrap_or(paths.config_dir)),
+        ..CliOptions::default()
+    };
+    init_app_runtime(&cli).expect("default app runtime initializes")
+}
+
+/// Resolves startup URLs from CLI arguments, saved session, start pages, or default page.
+pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptions) -> Vec<String> {
+    let runtime = app.borrow();
+    if !cli.urls.is_empty() {
+        return cli
+            .urls
+            .iter()
+            .map(|raw| resolve_open_url(&runtime.config, raw))
+            .collect();
+    }
+    if runtime.config.auto_save_session() {
+        let name = runtime.config.session_default_name();
+        if runtime.sessions.exists(name)
+            && let Ok(session) = runtime.sessions.load(name)
+        {
+            let urls: Vec<String> = session
+                .windows
+                .into_iter()
+                .flat_map(|window| window.tabs.into_iter())
+                .map(|tab| tab.url)
+                .filter(|url| !url.is_empty())
+                .collect();
+            if !urls.is_empty() {
+                return urls;
+            }
+        }
+    }
+    let start_pages = runtime.config.start_pages();
+    if !start_pages.is_empty() {
+        return start_pages.to_vec();
+    }
+    let default_page = runtime.config.default_page();
+    if !default_page.is_empty() {
+        return vec![default_page.to_owned()];
+    }
+    vec![super::BLANK_PAGE.to_owned()]
+}
+
+/// Resolves a user-supplied open target using configured search engines, `url.auto_search`, and `input`.
+pub(super) fn resolve_open_url(config: &Config, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let default_page = config.default_page();
+        return if default_page.is_empty() {
+            super::BLANK_PAGE.to_owned()
+        } else {
+            default_page.to_owned()
+        };
+    }
+    if let Some((prefix, query)) = trimmed.split_once(char::is_whitespace)
+        && let Some(engines) = config.search_engines()
+        && let Some(template) = engines.get(prefix)
+    {
+        return format_search_template(template, query.trim());
+    }
+    if let Some(url) = input::url_from_text(trimmed) {
+        return url;
+    }
+    let auto_search = config
+        .get("url.auto_search")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "naive".to_owned());
+    if auto_search == "none" {
+        return format!("https://{trimmed}");
+    }
+    if let Some(engines) = config.search_engines()
+        && let Some(template) = engines.get("DEFAULT")
+    {
+        return format_search_template(template, trimmed);
+    }
+    input::search_url(trimmed)
+}
+
+fn format_search_template(template: &str, query: &str) -> String {
+    let encoded = percent_encode_query(query);
+    if template.contains("{}") {
+        template.replace("{}", &encoded)
+    } else if template.contains("%s") {
+        template.replace("%s", &encoded)
+    } else {
+        format!("{template}{encoded}")
+    }
+}
+
+fn percent_encode_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for byte in query.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else if byte == b' ' {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+#[derive(Clone, Debug)]
+enum PendingA11y {
+    Hint {
+        group: HintGroup,
+        target: HintTarget,
+        rapid: bool,
+        request_id: Option<u64>,
+    },
+    Caret {
+        line: bool,
+    },
+    FocusInput {
+        count: u32,
+    },
+    PagingLink {
+        next: bool,
+    },
+}
+
+/// Per-window Riptide modal, page-bridge, overlay, workspace, and chrome state.
+pub(super) struct RiptideState {
+    pub(super) app: Rc<RefCell<AppRuntime>>,
+    pub(super) modal: ModalEngine,
+    pub(super) page_bridge: PageBridgeState,
+    pub(super) favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
+    pub(super) split_root: Option<SplitNode>,
+    pub(super) pane_rects: BTreeMap<ViewId, LayoutRect>,
+    pub(super) workspaces: Vec<WorkspaceInfo>,
+    pub(super) active_workspace_id: u64,
+    pub(super) compact: bool,
+    pub(super) sidebar_collapsed: bool,
+    pub(super) is_switching_tabs: bool,
+    pub(super) switching_until: Option<Instant>,
+    last_watch_poll: Instant,
+    last_autosave: Instant,
+
+    command_field: Option<Entity<TextField>>,
+    command_prefix: String,
+    command_is_search: bool,
+    command_search_backward: bool,
+    completion_state: CompletionState,
+    suppress_completion_refresh: bool,
+    _command_sub: Option<Subscription>,
+
+    status_message: Option<(StatusMessage, Option<Instant>)>,
+    floats: Vec<FloatOverlay>,
+    panels: Vec<PanelOverlay>,
+    select_overlay: Option<SelectOverlay>,
+    input_overlay: Option<InputOverlay>,
+    input_field: Option<Entity<TextField>>,
+    file_picker: Option<FilePickerOverlay>,
+    builtin_view: Option<BuiltinViewState>,
+
+    active_scroll_steps: Vec<(Instant, ViewId, MouseEvent)>,
+    forwarded_keys: HashSet<String>,
+    last_url: String,
+    active_hint_request_id: Option<u64>,
+    pending_a11y: Option<PendingA11y>,
+}
+
+impl RiptideState {
+    pub(super) fn new() -> Self {
+        let app = app_runtime();
+        let mut modal = ModalEngine::new();
+        app.borrow().sync_modal(&mut modal);
+        let now = Instant::now();
+        Self {
+            app,
+            modal,
+            page_bridge: PageBridgeState::new(),
+            favicon_cache: BTreeMap::new(),
+            split_root: None,
+            pane_rects: BTreeMap::new(),
+            workspaces: vec![WorkspaceInfo {
+                id: DEFAULT_WORKSPACE_ID,
+                name: "Default".to_owned(),
+                icon: "1".to_owned(),
+                accent: DEFAULT_WORKSPACE_ACCENT,
+            }],
+            active_workspace_id: DEFAULT_WORKSPACE_ID,
+            compact: false,
+            sidebar_collapsed: false,
+            is_switching_tabs: false,
+            switching_until: None,
+            last_watch_poll: now,
+            last_autosave: now,
+            command_field: None,
+            command_prefix: ":".to_owned(),
+            command_is_search: false,
+            command_search_backward: false,
+            completion_state: CompletionState::default(),
+            suppress_completion_refresh: false,
+            _command_sub: None,
+            status_message: None,
+            floats: Vec::new(),
+            panels: Vec::new(),
+            select_overlay: None,
+            input_overlay: None,
+            input_field: None,
+            file_picker: None,
+            builtin_view: None,
+            active_scroll_steps: Vec::new(),
+            forwarded_keys: HashSet::new(),
+            last_url: String::new(),
+            active_hint_request_id: None,
+            pending_a11y: None,
+        }
+    }
+}
+
+fn riptide_key_to_hub_event(key_name: &str) -> Option<crate::types::KeyEvent> {
+    let key = parse_key(key_name).ok()?;
+    let mut modifiers = 0u8;
+    if key.modifiers.alt {
+        modifiers |= input::MOD_ALT;
+    }
+    if key.modifiers.ctrl {
+        modifiers |= input::MOD_CTRL;
+    }
+    if key.modifiers.shift {
+        modifiers |= input::MOD_SHIFT;
+    }
+    if key.modifiers.meta {
+        modifiers |= input::MOD_SUPER;
+    }
+    let (code, code_point, should_insert_text) = match key.code {
+        crate::modal::KeyCode::Char(ch) => (0u8, ch as u32, !key.modifiers.ctrl && !key.modifiers.alt),
+        crate::modal::KeyCode::Return => (0x01, b'\n' as u32, true),
+        crate::modal::KeyCode::Tab => (0x02, b'\t' as u32, false),
+        crate::modal::KeyCode::BackTab => (0x02, b'\t' as u32, false),
+        crate::modal::KeyCode::BackSpace => (0x03, 0, false),
+        crate::modal::KeyCode::Delete => (0x04, 0, false),
+        crate::modal::KeyCode::Escape => (0x1b, 0, false),
+        crate::modal::KeyCode::PageUp => (0x21, 0, false),
+        crate::modal::KeyCode::PageDown => (0x22, 0, false),
+        crate::modal::KeyCode::End => (0x23, 0, false),
+        crate::modal::KeyCode::Home => (0x24, 0, false),
+        crate::modal::KeyCode::Left => (0x25, 0, false),
+        crate::modal::KeyCode::Up => (0x26, 0, false),
+        crate::modal::KeyCode::Right => (0x27, 0, false),
+        crate::modal::KeyCode::Down => (0x28, 0, false),
+        crate::modal::KeyCode::Space => (0x20, b' ' as u32, !key.modifiers.ctrl && !key.modifiers.alt),
+        crate::modal::KeyCode::Insert => (0x2d, 0, false),
+        crate::modal::KeyCode::Function(n) => (0x70u8.saturating_add(n.saturating_sub(1)), 0, false),
+        crate::modal::KeyCode::Named(_) => return None,
+    };
+    Some(crate::types::KeyEvent {
+        is_down: true,
+        key: code,
+        modifiers,
+        code_point,
+        repeat: false,
+        should_insert_text,
+    })
+}
+
+fn format_gpui_key_spec(event: &KeyDownEvent) -> String {
+    let mut parts = Vec::new();
+    let mods = event.keystroke.modifiers;
+    if mods.control {
+        parts.push("Ctrl");
+    }
+    if mods.alt {
+        parts.push("Alt");
+    }
+    if mods.shift {
+        parts.push("Shift");
+    }
+    if mods.platform {
+        parts.push("Meta");
+    }
+    let key = event.keystroke.key.as_str();
+    if parts.is_empty() {
+        key.to_owned()
+    } else {
+        parts.push(key);
+        format!("<{}>", parts.join("-"))
+    }
+}
+
+fn navigate_up_url(url: &str, count: u32) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let idx = rest.find('/')?;
+    let (authority, path_and_more) = (&rest[..idx], &rest[idx..]);
+    let path = path_and_more.split(['?', '#']).next().unwrap_or(path_and_more);
+    let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let pop_count = (count.max(1) as usize).min(segments.len());
+    segments.truncate(segments.len() - pop_count);
+    if segments.is_empty() {
+        Some(format!("{scheme}://{authority}/"))
+    } else {
+        Some(format!("{scheme}://{authority}/{}/", segments.join("/")))
+    }
+}
+
+fn navigate_root_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    Some(format!("{scheme}://{authority}/"))
+}
+
+fn incdec_url(url: &str, delta: i64) -> Option<String> {
+    let mut last_span: Option<(usize, usize)> = None;
+    let bytes = url.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            last_span = Some((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    let (start, end) = last_span?;
+    let value: i64 = url[start..end].parse().ok()?;
+    let next = (value + delta).max(0);
+    let width = end - start;
+    let formatted = if url[start..end].starts_with('0') && width > 1 {
+        format!("{next:0width$}")
+    } else {
+        next.to_string()
+    };
+    Some(format!("{}{formatted}{}", &url[..start], &url[end..]))
+}
+
+impl Shell {
+    pub(super) fn on_riptide_actions(&self, root: Div, cx: &Context<Self>) -> Div {
+        root.on_action(cx.listener(|shell, _: &ToggleCompact, window, cx| {
+            shell.riptide.compact = !shell.riptide.compact;
+            shell.sync_views(window);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|shell, _: &CommandConfirm, window, cx| shell.submit_command_overlay(window, cx)))
+        .on_action(cx.listener(|shell, _: &CommandDismiss, window, cx| shell.dismiss_command_overlay(window, cx)))
+        .on_action(cx.listener(|shell, _: &CommandNext, _, cx| shell.move_command_completion(true, false, cx)))
+        .on_action(cx.listener(|shell, _: &CommandPrev, _, cx| shell.move_command_completion(false, false, cx)))
+        .on_action(cx.listener(|shell, _: &CommandToggleMark, _, cx| shell.toggle_command_completion_mark(cx)))
+        .on_action(cx.listener(|shell, _: &CommandHistoryPrev, _, cx| shell.step_command_history(true, cx)))
+        .on_action(cx.listener(|shell, _: &CommandHistoryNext, _, cx| shell.step_command_history(false, cx)))
+        .on_action(cx.listener(|shell, _: &InputConfirm, window, cx| shell.submit_input_overlay(window, cx)))
+        .on_action(cx.listener(|shell, _: &InputDismiss, window, cx| shell.dismiss_prompt_overlay(window, cx)))
+        .on_action(cx.listener(|shell, _: &Previous, _, cx| {
+            if shell.omnibox_has_keyboard() {
+                shell.move_suggestion(-1, cx);
+            }
+        }))
+        .on_action(cx.listener(|shell, _: &Next, _, cx| {
+            if shell.omnibox_has_keyboard() {
+                shell.move_suggestion(1, cx);
+            }
+        }))
+        .on_action(cx.listener(|shell, _: &Confirm, window, cx| {
+            if shell.omnibox_has_keyboard() {
+                shell.confirm_location(window, cx);
+            }
+        }))
+        .on_action(cx.listener(|shell, _: &Dismiss, window, cx| {
+            if shell.omnibox_has_keyboard() {
+                shell.stop_editing(window, cx);
+            }
+        }))
+    }
+
+    pub(super) fn overlay_has_keyboard(&self) -> bool {
+        self.riptide.command_field.is_some()
+            || self.riptide.input_overlay.is_some()
+            || self.riptide.select_overlay.is_some()
+            || self.riptide.file_picker.is_some()
+            || self.riptide.builtin_view.is_some()
+            || !self.riptide.floats.is_empty()
+    }
+
+    pub(super) fn active_url(&self) -> String {
+        self.panes
+            .get(self.active)
+            .map(|pane| pane.state.url.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn active_title(&self) -> String {
+        self.panes
+            .get(self.active)
+            .map(|pane| pane.state.title.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn push_status_message(&mut self, level: MessageLevel, source: &str, text: impl Into<String>) {
+        let text = text.into();
+        let timeout_ms = self.riptide.app.borrow().config.messages_timeout_ms();
+        let expires = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+        self.riptide.status_message = Some((
+            StatusMessage {
+                level,
+                text: text.clone(),
+            },
+            expires,
+        ));
+        self.riptide.app.borrow_mut().push_log(level, source, text);
+    }
+
+    pub(super) fn emit_lua_event(
+        &mut self,
+        event: LuaEvent,
+        fields: BTreeMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let snapshot = self.build_lua_snapshot();
+        let (cancelled, actions) = {
+            let mut app = self.riptide.app.borrow_mut();
+            app.lua.update_snapshot(snapshot);
+            app.lua.emit_event(event, fields)
+        };
+        if !actions.is_empty() {
+            self.apply_lua_actions(actions, window, cx);
+        }
+        cancelled
+    }
+
+    fn build_lua_snapshot(&self) -> LuaHostSnapshot {
+        LuaHostSnapshot {
+            url: self.active_url(),
+            title: self.active_title(),
+            mode: self.riptide.modal.mode(),
+            count: None,
+            tabs: self
+                .panes
+                .iter()
+                .enumerate()
+                .map(|(index, pane)| LuaTabInfo {
+                    index,
+                    title: pane.state.title.clone(),
+                    url: pane.state.url.clone(),
+                    current: index == self.active,
+                    pinned: pane.is_pinned,
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn run_startup_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let should_emit_startup = {
+            let mut app = self.riptide.app.borrow_mut();
+            if app.did_emit_startup {
+                false
+            } else {
+                app.did_emit_startup = true;
+                true
+            }
+        };
+        if should_emit_startup {
+            self.emit_lua_event(LuaEvent::Startup, BTreeMap::new(), window, cx);
+        }
+        self.emit_lua_event(LuaEvent::WindowOpened, BTreeMap::new(), window, cx);
+    }
+
+    pub(super) fn run_pending_startup_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = {
+            let mut app = self.riptide.app.borrow_mut();
+            if app.did_run_cli_commands {
+                Vec::new()
+            } else {
+                app.did_run_cli_commands = true;
+                std::mem::take(&mut app.startup_commands)
+            }
+        };
+        for command in commands {
+            self.run_command_line(&command, window, cx);
+        }
+    }
+
+    pub(super) fn mark_tab_switching(&mut self) {
+        let delay_ms = self
+            .riptide
+            .app
+            .borrow()
+            .config
+            .get_int("tabs.show_switching_delay")
+            .max(0) as u64;
+        if delay_ms > 0 {
+            self.riptide.is_switching_tabs = true;
+            self.riptide.switching_until = Some(Instant::now() + Duration::from_millis(delay_ms));
+        }
+    }
+
+    pub(super) fn ensure_split_sync(&mut self) -> SplitNode {
+        let live: Vec<ViewId> = self.panes.iter().map(|pane| pane.view).collect();
+        let active_view = self
+            .panes
+            .get(self.active)
+            .map(|pane| pane.view)
+            .or_else(|| live.first().copied())
+            .unwrap_or(0);
+
+        if let Some(existing) = self.riptide.split_root.take() {
+            let mut pruned = Some(existing);
+            let existing_views = pruned.as_ref().map(chrome::all_views).unwrap_or_default();
+            for view in existing_views {
+                if !live.contains(&view)
+                    && let Some(root) = pruned.take()
+                {
+                    pruned = chrome::close_pane(root, view);
+                }
+            }
+            if let Some(root) = pruned {
+                self.is_split = chrome::leaf_count(&root) > 1;
+                self.riptide.split_root = Some(root.clone());
+                return root;
+            }
+        }
+
+        let root = if self.is_split
+            && live.contains(&self.tabs.split[0])
+            && live.contains(&self.tabs.split[1])
+            && self.tabs.split[0] != self.tabs.split[1]
+        {
+            SplitNode::Split {
+                direction: SplitDirection::Horizontal,
+                ratio: 0.5,
+                first: Box::new(SplitNode::Leaf(self.tabs.split[0])),
+                second: Box::new(SplitNode::Leaf(self.tabs.split[1])),
+            }
+        } else {
+            SplitNode::Leaf(active_view)
+        };
+        self.riptide.split_root = Some(root.clone());
+        root
+    }
+
+    pub(super) fn sync_engine_settings(&mut self) {
+        let patch = {
+            let app = self.riptide.app.borrow();
+            let empty = BTreeMap::new();
+            self.riptide
+                .page_bridge
+                .settings_sync
+                .build_full_patch(&app.config, &empty)
+        };
+        if !patch.is_empty() {
+            self.riptide.page_bridge.settings_sync.apply_to_hub(&self.hub, &patch);
+        }
+    }
+
+    pub(super) fn auto_save_session_if_enabled(&mut self, force: bool) {
+        let (enabled, name) = {
+            let app = self.riptide.app.borrow();
+            (
+                app.config.auto_save_session(),
+                app.config.session_default_name().to_owned(),
+            )
+        };
+        if !enabled && !force {
+            return;
+        }
+        let session = self.capture_session(&name);
+        let result = self
+            .riptide
+            .app
+            .borrow()
+            .sessions
+            .save_with_options(&name, &session, force);
+        if let Err(error) = result {
+            self.push_status_message(MessageLevel::Warning, "session", format!("Save failed: {error}"));
+        }
+        self.riptide.last_autosave = Instant::now();
+    }
+
+    fn capture_session(&self, name: &str) -> Session {
+        let tabs = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| SessionTab {
+                url: pane.state.url.clone(),
+                title: pane.state.title.clone(),
+                pinned: pane.is_pinned,
+                active: index == self.active,
+                workspace_id: pane.workspace_id,
+                scroll_y: 0.0,
+                view_id: pane.view,
+                private: self.is_private,
+            })
+            .collect();
+        Session {
+            version: 1,
+            name: name.to_owned(),
+            windows: vec![SessionWindow {
+                active_workspace_id: self.riptide.active_workspace_id,
+                private: self.is_private,
+                tabs,
+                workspaces: self.riptide.workspaces.clone(),
+                split_layout: self.riptide.split_root.clone(),
+            }],
+        }
+    }
+
+    /// Periodic 50 ms pump driving smooth scroll steps, modal/hint timeouts, Lua timers/async, watcher, and autosave.
+    pub(super) fn pump_riptide_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let now_ms = unix_ms();
+        let mut dirty = false;
+
+        // Flush scheduled smooth-scroll wheel steps.
+        if !self.riptide.active_scroll_steps.is_empty() {
+            let mut due = Vec::new();
+            let mut remaining = Vec::new();
+            for step in self.riptide.active_scroll_steps.drain(..) {
+                if step.0 <= now {
+                    due.push(step);
+                } else {
+                    remaining.push(step);
+                }
+            }
+            self.riptide.active_scroll_steps = remaining;
+            for (_, view, event) in due {
+                self.hub.mouse_event(view, &event);
+            }
+        }
+
+        // Tick modal partial-key / keyhint timeout.
+        let url = self.active_url();
+        let modal_changed = {
+            let app = self.riptide.app.borrow();
+            self.riptide.modal.tick_timeout(now, &app.config, &url)
+        };
+        dirty |= modal_changed;
+
+        // Tick hint auto-follow timeout.
+        if let Some(outcome) = self.riptide.page_bridge.hints.poll_timeout(now_ms) {
+            self.handle_hint_outcome(outcome, window, cx);
+            dirty = true;
+        }
+
+        // Poll Lua timers and async completions.
+        let lua_actions = {
+            let mut app = self.riptide.app.borrow_mut();
+            let mut actions = app.lua.poll_timers(now);
+            actions.extend(app.lua.poll_async());
+            actions
+        };
+        if !lua_actions.is_empty() {
+            self.apply_lua_actions(lua_actions, window, cx);
+            dirty = true;
+        }
+
+        // Poll config watcher roughly once per second.
+        if now.duration_since(self.riptide.last_watch_poll) >= WATCH_POLL_INTERVAL {
+            self.riptide.last_watch_poll = now;
+            let should_watch = self.riptide.app.borrow().config.config_watch();
+            if should_watch {
+                let events = self.riptide.app.borrow_mut().watcher.poll();
+                if !events.is_empty() {
+                    let reload_lua = events
+                        .iter()
+                        .any(|ev| matches!(ev.kind, WatchKind::ConfigLua | WatchKind::LuaModule));
+                    self.reload_configuration(reload_lua, window, cx);
+                    dirty = true;
+                }
+            }
+        }
+
+        // Expire transient status message.
+        if let Some((_, Some(deadline))) = &self.riptide.status_message
+            && *deadline <= now
+        {
+            self.riptide.status_message = None;
+            dirty = true;
+        }
+
+        // Expire tabs.show = "switching" visibility window.
+        if let Some(deadline) = self.riptide.switching_until
+            && deadline <= now
+        {
+            self.riptide.switching_until = None;
+            self.riptide.is_switching_tabs = false;
+            dirty = true;
+        }
+
+        // Periodic session autosave.
+        let (autosave_enabled, interval_ms) = {
+            let app = self.riptide.app.borrow();
+            (app.config.auto_save_session(), app.config.auto_save_interval_ms())
+        };
+        if autosave_enabled
+            && interval_ms > 0
+            && now.duration_since(self.riptide.last_autosave) >= Duration::from_millis(interval_ms as u64)
+        {
+            self.auto_save_session_if_enabled(false);
+        }
+
+        if dirty {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reload_configuration(&mut self, reload_lua: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let lua_actions = {
+            let mut app = self.riptide.app.borrow_mut();
+            if let Err(error) = app.config.reload() {
+                app.push_log(MessageLevel::Warning, "config", format!("Reload failed: {error}"));
+            }
+            app.sync_lua_settings();
+            if reload_lua {
+                let path = app.config.paths().config_lua.clone();
+                app.lua_bindings.clear();
+                app.lua_commands.clear();
+                match app.lua.load_config_lua(&path) {
+                    Ok(actions) => actions,
+                    Err(error) => {
+                        app.push_log(MessageLevel::Warning, "lua", format!("Reload failed: {error}"));
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        if !lua_actions.is_empty() {
+            self.apply_lua_actions(lua_actions, window, cx);
+        }
+        let mut next_modal = ModalEngine::new();
+        self.riptide.app.borrow().sync_modal(&mut next_modal);
+        self.riptide.modal = next_modal;
+        self.sync_engine_settings();
+        self.emit_lua_event(LuaEvent::ThemeChanged, BTreeMap::new(), window, cx);
+        self.push_status_message(MessageLevel::Info, "config", "Configuration reloaded");
+        cx.notify();
+    }
+
+    pub(super) fn should_forward_key_up(&mut self, event: &KeyUpEvent) -> bool {
+        let mode = self.riptide.modal.mode();
+        matches!(mode, Mode::Insert | Mode::Passthrough) || self.riptide.forwarded_keys.remove(&event.keystroke.key)
+    }
+
+    /// Routes pane key-down events through active overlays, Lua hooks, and `ModalEngine`.
+    /// Returns `true` when the keystroke should be forwarded to the page.
+    pub(super) fn handle_modal_key_down(
+        &mut self,
+        index: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.handle_non_text_overlay_key(event, window, cx) {
+            return false;
+        }
+        if index != self.active {
+            return false;
+        }
+
+        let key_spec = format_gpui_key_spec(event);
+        let mode = self.riptide.modal.mode();
+        let lazy_actions = {
+            let mut app = self.riptide.app.borrow_mut();
+            if app.lua.has_lazy_key(mode, &key_spec) {
+                app.lua.trigger_lazy_key(mode, &key_spec).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        if !lazy_actions.is_empty() {
+            self.apply_lua_actions(lazy_actions, window, cx);
+            return false;
+        }
+
+        if mode != Mode::Passthrough {
+            let mut fields = BTreeMap::new();
+            fields.insert("key".to_owned(), key_spec);
+            fields.insert("mode".to_owned(), mode.as_str().to_owned());
+            if self.emit_lua_event(LuaEvent::Key, fields, window, cx) {
+                return false;
+            }
+        }
+
+        let url = self.active_url();
+        let outcome = {
+            let app = self.riptide.app.borrow();
+            self.riptide
+                .modal
+                .handle_gpui_keystroke(&event.keystroke, window.modifiers().shift, &url, &app.config)
+        };
+        self.handle_modal_outcome(outcome, event.keystroke.key.as_str(), window, cx)
+    }
+
+    fn handle_non_text_overlay_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        if self.riptide.builtin_view.is_some() {
+            if key == "escape" || key == "q" {
+                self.riptide.builtin_view = None;
+                self.focus_pane(self.active, window, cx);
+            }
+            return true;
+        }
+        if let Some(select) = self.riptide.select_overlay.clone() {
+            if key == "escape" {
+                self.dismiss_prompt_overlay(window, cx);
+                return true;
+            }
+            let picked = if key.len() == 1 {
+                let ch = key.chars().next().unwrap_or_default();
+                if ('1'..='9').contains(&ch) {
+                    Some((ch as u8 - b'1') as usize)
+                } else if ch.is_ascii_lowercase() {
+                    Some(9 + (ch as u8 - b'a') as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(idx) = picked
+                && idx < select.items.len()
+            {
+                self.resolve_select_overlay(select.id, Some(idx), window, cx);
+            }
+            return true;
+        }
+        if let Some(picker) = self.riptide.file_picker.as_mut() {
+            let picker_id = picker.id;
+            match key {
+                "escape" => self.dismiss_prompt_overlay(window, cx),
+                "down" | "j" if !picker.entries.is_empty() => {
+                    picker.selected = (picker.selected + 1) % picker.entries.len();
+                    cx.notify();
+                }
+                "up" | "k" if !picker.entries.is_empty() => {
+                    picker.selected = (picker.selected + picker.entries.len() - 1) % picker.entries.len();
+                    cx.notify();
+                }
+                "space" if picker.multiple && !picker.entries.is_empty() => {
+                    let selected = picker.selected;
+                    if let Some(pos) = picker.marked.iter().position(|idx| *idx == selected) {
+                        picker.marked.remove(pos);
+                    } else {
+                        picker.marked.push(selected);
+                    }
+                    cx.notify();
+                }
+                "enter" => self.confirm_file_picker(picker_id, window, cx),
+                _ => {}
+            }
+            return true;
+        }
+        if let Some(float_id) = self.riptide.floats.last().map(|float| float.id) {
+            if key == "escape" || key == "q" {
+                self.riptide.floats.pop();
+                let actions = self
+                    .riptide
+                    .app
+                    .borrow_mut()
+                    .lua
+                    .close_float(float_id)
+                    .unwrap_or_default();
+                self.apply_lua_actions(actions, window, cx);
+                self.sync_views(window);
+                cx.notify();
+                return true;
+            }
+            let actions = {
+                let mut app = self.riptide.app.borrow_mut();
+                if app.lua.float_has_key(float_id, key) {
+                    app.lua.invoke_float_key(float_id, key).unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            if !actions.is_empty() {
+                self.apply_lua_actions(actions, window, cx);
+            }
+            return true;
+        }
+        if let Some(panel_idx) = self.riptide.panels.iter().position(|panel| panel.is_focused) {
+            let (panel_id, line_count, cursor_line) = {
+                let panel = &self.riptide.panels[panel_idx];
+                (panel.id, panel.lines.len(), panel.cursor_line)
+            };
+            if key == "escape" {
+                self.riptide.panels[panel_idx].is_focused = false;
+                self.sync_views(window);
+                cx.notify();
+                return true;
+            }
+            if key == "j" || key == "down" {
+                if line_count > 0 {
+                    self.riptide.panels[panel_idx].cursor_line = (cursor_line + 1).min(line_count - 1);
+                    cx.notify();
+                }
+                return true;
+            }
+            if key == "k" || key == "up" {
+                self.riptide.panels[panel_idx].cursor_line = cursor_line.saturating_sub(1);
+                cx.notify();
+                return true;
+            }
+            let actions = {
+                let mut app = self.riptide.app.borrow_mut();
+                if app.lua.panel_has_key(panel_id, key) {
+                    app.lua.invoke_panel_key(panel_id, key, cursor_line).unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            if !actions.is_empty() {
+                self.apply_lua_actions(actions, window, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn handle_modal_outcome(
+        &mut self,
+        outcome: ModalOutcome,
+        key_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match outcome {
+            ModalOutcome::ForwardToPage => {
+                self.riptide.forwarded_keys.insert(key_name.to_owned());
+                true
+            }
+            ModalOutcome::Swallow | ModalOutcome::Pending => {
+                cx.notify();
+                false
+            }
+            ModalOutcome::Run(commands) => {
+                for command in commands {
+                    self.execute_browser_command(command, window, cx);
+                }
+                cx.notify();
+                false
+            }
+            ModalOutcome::EnterCommand { prefix } => {
+                let (is_search, backward) = match prefix.as_str() {
+                    "/" => (true, false),
+                    "?" => (true, true),
+                    _ => (false, false),
+                };
+                self.open_command_overlay(&prefix, "", is_search, backward, window, cx);
+                false
+            }
+            ModalOutcome::CommandChanged { text, .. } => {
+                self.sync_command_field_text(&text, cx);
+                self.refresh_command_completions(&text);
+                cx.notify();
+                false
+            }
+            ModalOutcome::CommandSubmit { text } => {
+                self.dismiss_command_overlay(window, cx);
+                self.run_command_line(&text, window, cx);
+                false
+            }
+            ModalOutcome::HintInput(action) => {
+                self.handle_hint_key_action(action, window, cx);
+                cx.notify();
+                false
+            }
+            ModalOutcome::Caret(command) => {
+                self.handle_caret_command(command, window, cx);
+                cx.notify();
+                false
+            }
+            ModalOutcome::Prompt(action) => {
+                match action {
+                    PromptKeyAction::Cancel | PromptKeyAction::No => {
+                        self.dismiss_prompt_overlay(window, cx);
+                    }
+                    PromptKeyAction::Accept | PromptKeyAction::Yes => {
+                        if self.riptide.input_overlay.is_some() {
+                            self.submit_input_overlay(window, cx);
+                        } else {
+                            let _ = self.riptide.modal.leave_mode();
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+                false
+            }
+            ModalOutcome::MarkSet(reg) => {
+                if let Some(pane) = self.panes.get(self.active) {
+                    let url = pane.state.url.clone();
+                    let tab_id = pane.view;
+                    if let Err(error) = self.riptide.modal.marks_mut().set(tab_id, reg, url, 0.0, 0.0) {
+                        self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
+                    } else {
+                        self.push_status_message(MessageLevel::Info, "marks", format!("Mark '{reg}' set"));
+                    }
+                }
+                cx.notify();
+                false
+            }
+            ModalOutcome::MarkJump(reg) => {
+                if let Some(pane) = self.panes.get(self.active) {
+                    let tab_id = pane.view;
+                    let current_url = pane.state.url.clone();
+                    match self.riptide.modal.marks_mut().jump(tab_id, reg, &current_url, 0.0, 0.0) {
+                        Ok(crate::modal::MarkTarget::Local(mark)) => {
+                            let url = mark.url;
+                            self.hub.load(tab_id, &url);
+                        }
+                        Ok(crate::modal::MarkTarget::Global(mark)) => {
+                            let url = mark.url;
+                            if let Some(existing) = self.panes.iter().position(|p| p.state.url == url) {
+                                self.select_tab(existing, window, cx);
+                            } else {
+                                self.hub.load(tab_id, &url);
+                            }
+                        }
+                        Err(error) => {
+                            self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+                false
+            }
+            ModalOutcome::MacroStart(reg) => {
+                self.push_status_message(MessageLevel::Info, "macro", format!("Recording macro @{reg}"));
+                cx.notify();
+                false
+            }
+            ModalOutcome::MacroStop(reg) => {
+                self.push_status_message(MessageLevel::Info, "macro", format!("Stopped recording macro @{reg}"));
+                cx.notify();
+                false
+            }
+            ModalOutcome::MacroRun(reg) => {
+                let url = self.active_url();
+                let replayed = {
+                    let app = self.riptide.app.borrow();
+                    self.riptide.modal.replay_macro(reg, &url, &app.config)
+                };
+                match replayed {
+                    Ok(outcomes) => {
+                        for item in outcomes {
+                            self.handle_modal_outcome(item, "", window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        self.push_status_message(MessageLevel::Warning, "macro", error.to_string());
+                    }
+                }
+                cx.notify();
+                false
+            }
+            ModalOutcome::ModeChanged { from, to } => {
+                self.handle_mode_transition(from, to, window, cx);
+                false
+            }
+            ModalOutcome::Message { text } => {
+                self.push_status_message(MessageLevel::Info, "modal", text);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn handle_mode_transition(&mut self, from: Mode, to: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if from == Mode::Hint && to != Mode::Hint {
+            self.riptide.page_bridge.hints.cancel();
+            self.riptide.active_hint_request_id = None;
+        }
+        if from == Mode::Caret && to != Mode::Caret {
+            self.riptide.page_bridge.caret.exit();
+        }
+        if from == Mode::Command && to != Mode::Command {
+            self.riptide.command_field = None;
+            self.riptide._command_sub = None;
+            self.riptide.completion_state.set_items(Vec::new());
+            self.riptide.command_is_search = false;
+        }
+        if to == Mode::Caret && !self.riptide.page_bridge.caret.is_active() {
+            self.enter_caret_now(false, window, cx);
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert("from".to_owned(), from.as_str().to_owned());
+        fields.insert("to".to_owned(), to.as_str().to_owned());
+        self.emit_lua_event(LuaEvent::ModeChanged, fields, window, cx);
+        if to == Mode::Insert {
+            self.emit_lua_event(LuaEvent::InsertEntered, BTreeMap::new(), window, cx);
+        }
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    pub(super) fn run_command_line(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut before_fields = BTreeMap::new();
+        before_fields.insert("command".to_owned(), trimmed.to_owned());
+        if self.emit_lua_event(LuaEvent::CommandBefore, before_fields.clone(), window, cx) {
+            return;
+        }
+
+        let url = self.active_url();
+        let count = self.riptide.modal.take_count();
+        let max_hist = {
+            let app = self.riptide.app.borrow();
+            CommandHistory::max_items_from_config(&app.config, &url)
+        };
+        self.riptide.modal.command_history_mut().push(trimmed, max_hist);
+
+        let parsed = {
+            let app = self.riptide.app.borrow();
+            self.riptide.modal.parse_command_line(trimmed, count, &url, &app.config)
+        };
+        match parsed {
+            Ok(commands) => {
+                for command in commands {
+                    self.execute_browser_command(command, window, cx);
+                }
+            }
+            Err(error) => {
+                self.push_status_message(MessageLevel::Error, "command", error.to_string());
+            }
+        }
+        self.emit_lua_event(LuaEvent::Command, before_fields, window, cx);
+        cx.notify();
+    }
+
+    fn open_command_overlay(
+        &mut self,
+        prefix: &str,
+        initial: &str,
+        is_search: bool,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_composition();
+        let initial_text = initial.to_owned();
+        let cursor_end = initial_text.len();
+        let field = cx.new(|cx| {
+            let mut field = TextField::new(initial_text.clone(), cx);
+            field.placeholder = if is_search { "Search in page" } else { "Enter command" };
+            field.set_text(initial_text, cursor_end..cursor_end, cx);
+            field
+        });
+        let focus = field.read(cx).focus.clone();
+        let sub = cx.observe(&field, |shell, field, cx| {
+            if shell.riptide.suppress_completion_refresh {
+                return;
+            }
+            let text = field.read(cx).text.clone();
+            if shell.riptide.command_is_search {
+                let url = shell.active_url();
+                let incremental = {
+                    let app = shell.riptide.app.borrow();
+                    crate::modal::SearchState::is_incremental(&app.config, &url)
+                };
+                if incremental && !text.is_empty() {
+                    let backward = shell.riptide.command_search_backward;
+                    let dir = if backward {
+                        crate::modal::SearchDirection::Backward
+                    } else {
+                        crate::modal::SearchDirection::Forward
+                    };
+                    let app = shell.riptide.app.borrow();
+                    let _ = shell
+                        .riptide
+                        .modal
+                        .search_mut()
+                        .incremental_preview(&text, dir, &app.config, &url);
+                    shell.with_active_view(|hub, view| hub.find_in_page(view, &text));
+                }
+            } else {
+                let cursor = text.len();
+                shell.riptide.modal.set_command_text(text.clone(), cursor);
+                shell.refresh_command_completions(&text);
+            }
+            cx.notify();
+        });
+        self.riptide.command_prefix = prefix.to_owned();
+        self.riptide.command_is_search = is_search;
+        self.riptide.command_search_backward = backward;
+        self.riptide.command_field = Some(field);
+        self.riptide._command_sub = Some(sub);
+        if self.riptide.modal.mode() != Mode::Command {
+            let _ = self.riptide.modal.enter_mode(Mode::Command);
+        }
+        if !is_search {
+            self.riptide.modal.set_command_text(initial, cursor_end);
+            self.refresh_command_completions(initial);
+        } else {
+            self.riptide.completion_state.set_items(Vec::new());
+        }
+        window.focus(&focus, cx);
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    fn sync_command_field_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(field) = self.riptide.command_field.clone() {
+            self.riptide.suppress_completion_refresh = true;
+            let len = text.len();
+            field.update(cx, |field, cx| field.set_text(text.to_owned(), len..len, cx));
+            self.riptide.suppress_completion_refresh = false;
+        }
+    }
+
+    fn dismiss_command_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.riptide.command_field = None;
+        self.riptide._command_sub = None;
+        self.riptide.command_is_search = false;
+        self.riptide.completion_state.set_items(Vec::new());
+        if self.riptide.modal.mode() == Mode::Command {
+            let _ = self.riptide.modal.leave_mode();
+        }
+        self.focus_pane(self.active, window, cx);
+    }
+
+    fn submit_command_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.riptide.command_field.clone() else {
+            return;
+        };
+        let text = field.read(cx).text.clone();
+        let is_search = self.riptide.command_is_search;
+        let backward = self.riptide.command_search_backward;
+        let selected_value = self
+            .riptide
+            .completion_state
+            .selected
+            .and_then(|idx| self.riptide.completion_state.items.get(idx))
+            .map(|item| item.value.clone());
+        self.dismiss_command_overlay(window, cx);
+        if is_search {
+            self.run_search(&text, backward);
+            return;
+        }
+        let line = if let Some(val) = selected_value {
+            if let Some((head, _)) = text.split_once(char::is_whitespace) {
+                format!("{head} {val}")
+            } else {
+                val
+            }
+        } else {
+            text
+        };
+        self.run_command_line(&line, window, cx);
+    }
+
+    fn move_command_completion(&mut self, next: bool, mark: bool, cx: &mut Context<Self>) {
+        let url = self.active_url();
+        let multi = self
+            .riptide
+            .app
+            .borrow()
+            .config
+            .get_bool_for_url("completion.multi_select", &url);
+        let picked_value = if next {
+            self.riptide
+                .completion_state
+                .focus_next(mark, multi)
+                .map(|item| item.value.clone())
+        } else {
+            self.riptide
+                .completion_state
+                .focus_prev(mark, multi)
+                .map(|item| item.value.clone())
+        };
+        if let Some(value) = picked_value {
+            let current = self
+                .riptide
+                .command_field
+                .as_ref()
+                .map(|f| f.read(cx).text.clone())
+                .unwrap_or_default();
+            let updated = if let Some((head, _)) = current.split_once(char::is_whitespace) {
+                format!("{head} {value}")
+            } else {
+                value
+            };
+            self.sync_command_field_text(&updated, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_command_completion_mark(&mut self, cx: &mut Context<Self>) {
+        let url = self.active_url();
+        let multi = self
+            .riptide
+            .app
+            .borrow()
+            .config
+            .get_bool_for_url("completion.multi_select", &url);
+        self.riptide.completion_state.toggle_mark(multi);
+        cx.notify();
+    }
+
+    fn step_command_history(&mut self, older: bool, cx: &mut Context<Self>) {
+        let current = self
+            .riptide
+            .command_field
+            .as_ref()
+            .map(|f| f.read(cx).text.clone())
+            .unwrap_or_default();
+        let replacement = if older {
+            self.riptide
+                .modal
+                .command_history_mut()
+                .prev(&current)
+                .map(str::to_owned)
+        } else {
+            self.riptide.modal.command_history_mut().next().map(str::to_owned)
+        };
+        if let Some(text) = replacement {
+            self.sync_command_field_text(&text, cx);
+            self.refresh_command_completions(&text);
+            cx.notify();
+        }
+    }
+
+    fn refresh_command_completions(&mut self, input: &str) {
+        let url = self.active_url();
+        let history = self.history_entries_for_completion(200);
+        let bookmarks = self.bookmarks_for_completion();
+        let tabs: Vec<TabEntry> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| TabEntry {
+                index,
+                title: pane.state.title.clone(),
+                url: pane.state.url.clone(),
+            })
+            .collect();
+        let commands = self.riptide.modal.commands().all_commands();
+        let items = {
+            let mut app = self.riptide.app.borrow_mut();
+            let settings: Vec<ModalSettingEntry> = all_settings()
+                .iter()
+                .map(|meta| ModalSettingEntry {
+                    name: meta.name.to_owned(),
+                    value: app
+                        .config
+                        .get(meta.name)
+                        .map(|val| val.to_display_string())
+                        .unwrap_or_default(),
+                    desc: meta.description.to_owned(),
+                })
+                .collect();
+            let themes = app.config.available_themes();
+            let quickmarks = app
+                .quickmarks
+                .list()
+                .into_iter()
+                .map(|(name, url)| QuickmarkEntry { name, url })
+                .collect();
+            let search_engines = app
+                .config
+                .search_engines()
+                .map(|engines| {
+                    engines
+                        .iter()
+                        .map(|(shortcut, url_template)| SearchEngineEntry {
+                            shortcut: shortcut.clone(),
+                            name: shortcut.clone(),
+                            url_template: url_template.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sessions = app.sessions.list().unwrap_or_default();
+            let lua_items = if let Some((name, arglead)) = input.split_once(char::is_whitespace)
+                && app.lua.has_command(name)
+            {
+                app.lua
+                    .complete_command(name, arglead.trim())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(value, desc)| crate::contract::CompletionItem {
+                        category: "Lua".to_owned(),
+                        label: value.clone(),
+                        detail: desc.unwrap_or_default(),
+                        value,
+                        timestamp: None,
+                        marked: false,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let data = CompletionData {
+                commands,
+                settings,
+                themes,
+                tabs,
+                search_engines,
+                quickmarks,
+                bookmarks,
+                history,
+                sessions,
+                filesystem: Vec::new(),
+                lua_items,
+            };
+            generate_completions(input, &data, &app.config, &url, true)
+        };
+        self.riptide.completion_state.set_items(items);
+    }
+
+    fn run_search(&mut self, pattern: &str, backward: bool) {
+        if pattern.is_empty() {
+            return;
+        }
+        let url = self.active_url();
+        let dir = if backward {
+            crate::modal::SearchDirection::Backward
+        } else {
+            crate::modal::SearchDirection::Forward
+        };
+        {
+            let app = self.riptide.app.borrow();
+            let _ = self.riptide.modal.search_mut().start(pattern, dir, &app.config, &url);
+        }
+        self.with_active_view(|hub, view| {
+            hub.find_in_page(view, pattern);
+            if backward {
+                hub.find_in_page_previous_match(view);
+            }
+        });
+    }
+
+    fn open_url_with_target(&mut self, url: &str, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            OpenTarget::Current => {
+                self.with_active_view(|hub, view| {
+                    hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
+                    hub.load(view, url);
+                });
+            }
+            OpenTarget::Tab => {
+                self.open_tabs(vec![Opening::Url(url.to_owned())], true, window, cx);
+            }
+            OpenTarget::TabBg => {
+                self.open_tabs(vec![Opening::Url(url.to_owned())], false, window, cx);
+            }
+            OpenTarget::Window => {
+                self.open_new_window_with_privacy(vec![Opening::Url(url.to_owned())], false, cx);
+            }
+            OpenTarget::Private => {
+                self.open_new_window_with_privacy(vec![Opening::Url(url.to_owned())], true, cx);
+            }
+        }
+    }
+
+    fn active_viewport_css(&self) -> crate::contract::CssRect {
+        let Some(pane) = self.panes.get(self.active) else {
+            return crate::contract::CssRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+            };
+        };
+        if let Some((size, scale)) = pane.viewport {
+            let s = scale.max(0.5);
+            crate::contract::CssRect {
+                x: 0.0,
+                y: 0.0,
+                width: size.width as f32 / s,
+                height: size.height as f32 / s,
+            }
+        } else {
+            crate::contract::CssRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+            }
+        }
+    }
+
+    fn start_hints_now(
+        &mut self,
+        group: HintGroup,
+        target: HintTarget,
+        rapid: bool,
+        request_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
+            self.riptide.pending_a11y = Some(PendingA11y::Hint {
+                group,
+                target,
+                rapid,
+                request_id,
+            });
+            self.hub.request_accessibility_tree(view);
+            return;
+        };
+        let url = self.active_url();
+        let config = {
+            let app = self.riptide.app.borrow();
+            HintsConfig::from_config(&app.config, Some(&url))
+        };
+        let viewport = self.active_viewport_css();
+        self.riptide.page_bridge.hints = HintsSession::start(&tree, viewport, group, target, rapid, config);
+        self.riptide.active_hint_request_id = request_id;
+        if self.riptide.page_bridge.hints.is_active() {
+            let _ = self.riptide.modal.enter_mode(Mode::Hint);
+            self.sync_views(window);
+        } else {
+            self.push_status_message(MessageLevel::Info, "hints", "No matching hints on page");
+        }
+        cx.notify();
+    }
+
+    fn handle_hint_key_action(&mut self, action: HintKeyAction, window: &mut Window, cx: &mut Context<Self>) {
+        let now_ms = unix_ms();
+        let outcome = match action {
+            HintKeyAction::PushChar(ch) => self.riptide.page_bridge.hints.handle_char(ch, now_ms),
+            HintKeyAction::PopChar => self.riptide.page_bridge.hints.handle_backspace(),
+            HintKeyAction::FollowActive => self.riptide.page_bridge.hints.confirm(),
+            HintKeyAction::Cancel => {
+                self.riptide.page_bridge.hints.cancel();
+                HintKeyOutcome::Cancelled
+            }
+        };
+        self.handle_hint_outcome(outcome, window, cx);
+    }
+
+    fn handle_hint_outcome(&mut self, outcome: HintKeyOutcome, window: &mut Window, cx: &mut Context<Self>) {
+        match outcome {
+            HintKeyOutcome::Updated | HintKeyOutcome::NoMatch => {}
+            HintKeyOutcome::Cancelled => {
+                let req_id = self.riptide.active_hint_request_id.take();
+                if let Some(request_id) = req_id {
+                    let actions = self
+                        .riptide
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .resolve_page_hint(request_id, None, None, Some("cancelled"))
+                        .unwrap_or_default();
+                    self.apply_lua_actions(actions, window, cx);
+                }
+                if self.riptide.modal.mode() == Mode::Hint {
+                    let _ = self.riptide.modal.leave_mode();
+                }
+            }
+            HintKeyOutcome::Resolved(resolution) => {
+                let is_rapid = self.riptide.page_bridge.hints.is_rapid();
+                self.apply_hint_resolution(resolution, window, cx);
+                if !is_rapid && self.riptide.modal.mode() == Mode::Hint {
+                    let _ = self.riptide.modal.leave_mode();
+                    self.riptide.page_bridge.hints.cancel();
+                    self.riptide.active_hint_request_id = None;
+                }
+            }
+        }
+    }
+
+    fn apply_hint_resolution(&mut self, resolution: HintResolution, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get(self.active) else {
+            return;
+        };
+        let view = pane.view;
+        let scale = window.scale_factor();
+        match resolution {
+            HintResolution::ClickAt(rect) => {
+                let x = ((rect.x + rect.width * 0.5) * scale).round() as i32;
+                let y = ((rect.y + rect.height * 0.5) * scale).round() as i32;
+                let down = MouseEvent {
+                    kind: MouseEventType::Down,
+                    x,
+                    y,
+                    button: input::BUTTON_PRIMARY,
+                    buttons: input::BUTTON_PRIMARY,
+                    modifiers: 0,
+                    wheel_delta_x: 0.0,
+                    wheel_delta_y: 0.0,
+                    wheel_tick_120ths_x: 0.0,
+                    wheel_tick_120ths_y: 0.0,
+                    is_precise: false,
+                    click_count: 1,
+                };
+                let up = MouseEvent {
+                    kind: MouseEventType::Up,
+                    button: input::BUTTON_PRIMARY,
+                    buttons: input::BUTTON_NONE,
+                    ..down
+                };
+                self.hub.mouse_event(view, &down);
+                self.hub.mouse_event(view, &up);
+            }
+            HintResolution::HoverAt(rect) => {
+                let x = ((rect.x + rect.width * 0.5) * scale).round() as i32;
+                let y = ((rect.y + rect.height * 0.5) * scale).round() as i32;
+                let mv = MouseEvent {
+                    kind: MouseEventType::Move,
+                    x,
+                    y,
+                    button: input::BUTTON_NONE,
+                    buttons: input::BUTTON_NONE,
+                    modifiers: 0,
+                    wheel_delta_x: 0.0,
+                    wheel_delta_y: 0.0,
+                    wheel_tick_120ths_x: 0.0,
+                    wheel_tick_120ths_y: 0.0,
+                    is_precise: false,
+                    click_count: 0,
+                };
+                self.hub.mouse_event(view, &mv);
+            }
+            HintResolution::RightClickAt(rect) => {
+                let x = ((rect.x + rect.width * 0.5) * scale).round() as i32;
+                let y = ((rect.y + rect.height * 0.5) * scale).round() as i32;
+                let down = MouseEvent {
+                    kind: MouseEventType::Down,
+                    x,
+                    y,
+                    button: input::BUTTON_SECONDARY,
+                    buttons: input::BUTTON_SECONDARY,
+                    modifiers: 0,
+                    wheel_delta_x: 0.0,
+                    wheel_delta_y: 0.0,
+                    wheel_tick_120ths_x: 0.0,
+                    wheel_tick_120ths_y: 0.0,
+                    is_precise: false,
+                    click_count: 1,
+                };
+                let up = MouseEvent {
+                    kind: MouseEventType::Up,
+                    button: input::BUTTON_SECONDARY,
+                    buttons: input::BUTTON_NONE,
+                    ..down
+                };
+                self.hub.mouse_event(view, &down);
+                self.hub.mouse_event(view, &up);
+            }
+            HintResolution::FocusNode(node_id) => {
+                self.hub
+                    .perform_accessibility_action(view, node_id, "focus", AccessibilityActionValue::Empty);
+                let _ = self.riptide.modal.enter_mode(Mode::Insert);
+            }
+            HintResolution::OpenUrl(url, target) => self.open_url_with_target(&url, target, window, cx),
+            HintResolution::Yank(text, primary) => {
+                let cleaned = self.strip_yank_url(&text);
+                if primary {
+                    cx.write_to_primary(ClipboardItem::new_string(cleaned.clone()));
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cleaned.clone()));
+                }
+                self.push_status_message(MessageLevel::Info, "yank", format!("Yanked {cleaned}"));
+            }
+            HintResolution::Download(url) => {
+                self.open_url_with_target(&url, OpenTarget::TabBg, window, cx);
+                self.push_status_message(MessageLevel::Info, "download", format!("Opened {url}"));
+            }
+            HintResolution::DeleteNode(node_id) => {
+                self.hub
+                    .perform_accessibility_action(view, node_id, "delete", AccessibilityActionValue::Empty);
+            }
+            HintResolution::LuaPicked { request_id, url, text } => {
+                self.riptide.active_hint_request_id = None;
+                let actions = self
+                    .riptide
+                    .app
+                    .borrow_mut()
+                    .lua
+                    .resolve_page_hint(request_id, url.as_deref(), Some(&text), None)
+                    .unwrap_or_default();
+                self.apply_lua_actions(actions, window, cx);
+            }
+        }
+    }
+
+    fn enter_caret_now(&mut self, line: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
+            self.riptide.pending_a11y = Some(PendingA11y::Caret { line });
+            self.hub.request_accessibility_tree(view);
+            return;
+        };
+        let viewport = self.active_viewport_css();
+        if self.riptide.page_bridge.caret.enter(&tree, viewport).is_some() {
+            if line {
+                self.riptide.page_bridge.caret.toggle_line_selection();
+            }
+            let _ = self.riptide.modal.enter_mode(Mode::Caret);
+            self.sync_views(window);
+        } else {
+            self.push_status_message(MessageLevel::Info, "caret", "No selectable text found");
+        }
+        cx.notify();
+    }
+
+    fn handle_caret_command(&mut self, cmd: CaretCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
+            return;
+        };
+        let move_motion = |motion, count| Some((motion, count));
+        let motion = match cmd {
+            CaretCommand::MoveLeft { count } => move_motion(CaretMotion::Left, count),
+            CaretCommand::MoveDown { count } => move_motion(CaretMotion::Down, count),
+            CaretCommand::MoveUp { count } => move_motion(CaretMotion::Up, count),
+            CaretCommand::MoveRight { count } => move_motion(CaretMotion::Right, count),
+            CaretCommand::MoveWordNext { count } => move_motion(CaretMotion::WordForward, count),
+            CaretCommand::MoveWordPrev { count } => move_motion(CaretMotion::WordBackward, count),
+            CaretCommand::MoveWordEnd { count } => move_motion(CaretMotion::WordEnd, count),
+            CaretCommand::MoveLineStart => move_motion(CaretMotion::LineStart, 1),
+            CaretCommand::MoveLineEnd => move_motion(CaretMotion::LineEnd, 1),
+            CaretCommand::MoveDocStart => move_motion(CaretMotion::DocumentStart, 1),
+            CaretCommand::MoveDocEnd => move_motion(CaretMotion::DocumentEnd, 1),
+            CaretCommand::ToggleSelection { line } => {
+                if line {
+                    self.riptide.page_bridge.caret.toggle_line_selection();
+                } else {
+                    self.riptide.page_bridge.caret.toggle_selection();
+                }
+                return;
+            }
+            CaretCommand::YankSelection => {
+                let text = self.riptide.page_bridge.caret.selected_text(&tree);
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    self.push_status_message(
+                        MessageLevel::Info,
+                        "caret",
+                        format!("Yanked {} chars", text.chars().count()),
+                    );
+                }
+                self.riptide.page_bridge.caret.exit();
+                let _ = self.riptide.modal.leave_mode();
+                return;
+            }
+            CaretCommand::FollowLink => {
+                if let Some(url) = self.riptide.page_bridge.caret.enclosing_link_url(&tree) {
+                    self.riptide.page_bridge.caret.exit();
+                    let _ = self.riptide.modal.leave_mode();
+                    self.open_url_with_target(&url, OpenTarget::Current, window, cx);
+                }
+                return;
+            }
+            CaretCommand::ClearSelectionOrLeave => {
+                if self.riptide.page_bridge.caret.is_selecting() {
+                    self.riptide.page_bridge.caret.toggle_selection();
+                } else {
+                    self.riptide.page_bridge.caret.exit();
+                    let _ = self.riptide.modal.leave_mode();
+                }
+                return;
+            }
+        };
+        if let Some((motion, count)) = motion {
+            let viewport = self.active_viewport_css();
+            if let Some(outcome) =
+                self.riptide
+                    .page_bridge
+                    .caret
+                    .move_caret(&tree, motion, count.max(1) as usize, viewport)
+                && let Some(node_id) = outcome.scroll_into_view
+            {
+                self.hub.perform_accessibility_action(
+                    view,
+                    node_id,
+                    "scroll_into_view",
+                    AccessibilityActionValue::Empty,
+                );
+            }
+        }
+    }
+
+    fn execute_scroll_plan(&mut self, plan: ScrollPlan) {
+        let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let now = Instant::now();
+        match plan {
+            ScrollPlan::Keys(keys) => {
+                for key in keys {
+                    self.hub.key_event(view, &key);
+                }
+            }
+            ScrollPlan::Wheel(steps) => {
+                for step in steps {
+                    if step.delay_ms == 0 {
+                        self.hub.mouse_event(view, &step.event);
+                    } else {
+                        self.riptide.active_scroll_steps.push((
+                            now + Duration::from_millis(step.delay_ms),
+                            view,
+                            step.event,
+                        ));
+                    }
+                }
+            }
+            ScrollPlan::KeysThenWheel { keys, wheel } => {
+                for key in keys {
+                    self.hub.key_event(view, &key);
+                }
+                for step in wheel {
+                    if step.delay_ms == 0 {
+                        self.hub.mouse_event(view, &step.event);
+                    } else {
+                        self.riptide.active_scroll_steps.push((
+                            now + Duration::from_millis(step.delay_ms),
+                            view,
+                            step.event,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn strip_yank_url(&self, url: &str) -> String {
+        let app = self.riptide.app.borrow();
+        let ignored = app.config.get_string_list("url.yank_ignored_parameters").to_vec();
+        strip_ignored_params(url, &ignored)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn execute_browser_command(&mut self, cmd: BrowserCommand, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            BrowserCommand::Open { url, target } => {
+                let resolved = {
+                    let app = self.riptide.app.borrow();
+                    resolve_open_url(&app.config, &url)
+                };
+                self.open_url_with_target(&resolved, target, window, cx);
+            }
+            BrowserCommand::Reload { force } => {
+                self.with_active_view(|hub, view| {
+                    if force {
+                        hub.reload_bypass_cache(view);
+                    } else {
+                        hub.reload(view);
+                    }
+                });
+            }
+            BrowserCommand::Back { count } => {
+                for _ in 0..count.max(1) {
+                    self.with_active_view(crate::hub::Hub::go_back);
+                }
+            }
+            BrowserCommand::Forward { count } => {
+                for _ in 0..count.max(1) {
+                    self.with_active_view(crate::hub::Hub::go_forward);
+                }
+            }
+            BrowserCommand::Stop => self.with_active_view(crate::hub::Hub::stop_loading),
+            BrowserCommand::NavigateUp { count, target } => {
+                let url = self.active_url();
+                if let Some(parent) = navigate_up_url(&url, count) {
+                    self.open_url_with_target(&parent, target, window, cx);
+                }
+            }
+            BrowserCommand::NavigateRoot { target } => {
+                let url = self.active_url();
+                if let Some(root) = navigate_root_url(&url) {
+                    self.open_url_with_target(&root, target, window, cx);
+                }
+            }
+            BrowserCommand::UrlIncDec { delta, target } => {
+                let url = self.active_url();
+                if let Some(next) = incdec_url(&url, delta) {
+                    self.open_url_with_target(&next, target, window, cx);
+                }
+            }
+            BrowserCommand::Scroll { direction, count } => {
+                let url = self.active_url();
+                let scroll_cfg = {
+                    let app = self.riptide.app.borrow();
+                    ScrollConfig::from_config(&app.config, Some(&url))
+                };
+                let vp = self.active_viewport_css();
+                let anchor = ((vp.width * 0.5) as i32, (vp.height * 0.5) as i32);
+                let dir = match direction {
+                    ModalScrollDir::Up => BridgeScrollDir::Up,
+                    ModalScrollDir::Down => BridgeScrollDir::Down,
+                    ModalScrollDir::Left => BridgeScrollDir::Left,
+                    ModalScrollDir::Right => BridgeScrollDir::Right,
+                    ModalScrollDir::Top => BridgeScrollDir::Top,
+                    ModalScrollDir::Bottom => BridgeScrollDir::Bottom,
+                    ModalScrollDir::PageUp => BridgeScrollDir::PageUp,
+                    ModalScrollDir::PageDown => BridgeScrollDir::PageDown,
+                };
+                self.execute_scroll_plan(scroll_direction(dir, count.max(1) as usize, anchor, scroll_cfg));
+            }
+            BrowserCommand::ScrollPage { dx, dy } => {
+                let url = self.active_url();
+                let scroll_cfg = {
+                    let app = self.riptide.app.borrow();
+                    ScrollConfig::from_config(&app.config, Some(&url))
+                };
+                let vp = self.active_viewport_css();
+                let anchor = ((vp.width * 0.5) as i32, (vp.height * 0.5) as i32);
+                self.execute_scroll_plan(scroll_page(
+                    dy,
+                    dx,
+                    f64::from(vp.width),
+                    f64::from(vp.height),
+                    anchor,
+                    scroll_cfg,
+                ));
+            }
+            BrowserCommand::ScrollToPerc { perc, horizontal } => {
+                let url = self.active_url();
+                let scroll_cfg = {
+                    let app = self.riptide.app.borrow();
+                    ScrollConfig::from_config(&app.config, Some(&url))
+                };
+                let vp = self.active_viewport_css();
+                let anchor = ((vp.width * 0.5) as i32, (vp.height * 0.5) as i32);
+                let axis_len = if horizontal { vp.width } else { vp.height };
+                let plan = scroll_to_perc(perc, f64::from(axis_len) * 4.0, f64::from(axis_len), anchor, scroll_cfg);
+                self.execute_scroll_plan(plan);
+            }
+            BrowserCommand::ScrollToPx { x, y } => {
+                let url = self.active_url();
+                let scroll_cfg = {
+                    let app = self.riptide.app.borrow();
+                    ScrollConfig::from_config(&app.config, Some(&url))
+                };
+                let vp = self.active_viewport_css();
+                let anchor = ((vp.width * 0.5) as i32, (vp.height * 0.5) as i32);
+                if x.is_none() && y == Some(0.0) {
+                    self.execute_scroll_plan(scroll_key(ScrollKey::Home, 0));
+                } else {
+                    self.execute_scroll_plan(scroll_px(x.unwrap_or(0.0), y.unwrap_or(0.0), anchor, scroll_cfg));
+                }
+            }
+            BrowserCommand::TabNew {
+                url,
+                background,
+                private,
+            } => {
+                if private {
+                    let openings = url
+                        .map(|raw| {
+                            let resolved = resolve_open_url(&self.riptide.app.borrow().config, &raw);
+                            vec![Opening::Url(resolved)]
+                        })
+                        .unwrap_or_default();
+                    self.open_new_window_with_privacy(openings, true, cx);
+                } else {
+                    let openings = url
+                        .map(|raw| {
+                            let resolved = resolve_open_url(&self.riptide.app.borrow().config, &raw);
+                            vec![Opening::Url(resolved)]
+                        })
+                        .unwrap_or_default();
+                    self.open_tabs(openings, !background, window, cx);
+                }
+            }
+            BrowserCommand::TabClose { all, force, index } => {
+                if all {
+                    let keep = self.active;
+                    let targets: Vec<usize> = (0..self.panes.len()).filter(|i| *i != keep).rev().collect();
+                    for idx in targets {
+                        if force || !self.panes[idx].is_pinned {
+                            self.remove_tab(idx, window, cx);
+                        }
+                    }
+                    return;
+                }
+                let target_idx = index.unwrap_or(self.active);
+                let Some(pane) = self.panes.get(target_idx) else {
+                    return;
+                };
+                let pinned_close = self.riptide.app.borrow().config.get_str("tabs.pinned.close").to_owned();
+                if pane.is_pinned && !force && pinned_close == "ignore" {
+                    self.push_status_message(MessageLevel::Info, "tabs", "Pinned tab ignored (use --force to close)");
+                    return;
+                }
+                if self.panes.len() == 1 {
+                    let last_close = self.riptide.app.borrow().config.get_str("tabs.last_close").to_owned();
+                    match last_close.as_str() {
+                        "ignore" => return,
+                        "blank" => {
+                            self.open_url_with_target(super::BLANK_PAGE, OpenTarget::Current, window, cx);
+                            return;
+                        }
+                        "startpage" | "default-page" => {
+                            let url = self.riptide.app.borrow().config.default_page().to_owned();
+                            let url = if url.is_empty() {
+                                super::BLANK_PAGE.to_owned()
+                            } else {
+                                url
+                            };
+                            self.open_url_with_target(&url, OpenTarget::Current, window, cx);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                self.close_tab_at(target_idx);
+            }
+            BrowserCommand::TabNext { count } => {
+                if !self.panes.is_empty() {
+                    let next = (self.active + count.max(1) as usize) % self.panes.len();
+                    self.select_tab(next, window, cx);
+                }
+            }
+            BrowserCommand::TabPrev { count } => {
+                if !self.panes.is_empty() {
+                    let len = self.panes.len();
+                    let step = count.max(1) as usize % len;
+                    self.select_tab((self.active + len - step) % len, window, cx);
+                }
+            }
+            BrowserCommand::TabFocus { target } => {
+                let len = self.panes.len();
+                if len == 0 {
+                    return;
+                }
+                let index = match target {
+                    TabFocusTarget::Index(idx) if idx < 0 => (len as isize + idx).clamp(0, len as isize - 1) as usize,
+                    TabFocusTarget::Index(idx) => idx.saturating_sub(1).clamp(0, len as isize - 1) as usize,
+                    TabFocusTarget::Last => len - 1,
+                    TabFocusTarget::Next => (self.active + 1) % len,
+                    TabFocusTarget::Prev => (self.active + len - 1) % len,
+                };
+                self.select_tab(index, window, cx);
+            }
+            BrowserCommand::TabMove { target } => {
+                let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
+                    return;
+                };
+                let len = self.panes.len();
+                let to = match target {
+                    TabMoveTarget::Relative(delta) => {
+                        (self.active as isize + delta).clamp(0, len as isize - 1) as usize
+                    }
+                    TabMoveTarget::Index(idx) => idx.min(len.saturating_sub(1)),
+                    TabMoveTarget::Start => 0,
+                    TabMoveTarget::End => len.saturating_sub(1),
+                };
+                let from = self.active;
+                self.move_tab(view, to, cx);
+                let mut fields = BTreeMap::new();
+                fields.insert("from".to_owned(), from.to_string());
+                fields.insert("to".to_owned(), to.to_string());
+                self.emit_lua_event(LuaEvent::TabMoved, fields, window, cx);
+            }
+            BrowserCommand::TabPin { force } => {
+                if let Some(pane) = self.panes.get(self.active)
+                    && force.is_none_or(|desired| desired != pane.is_pinned)
+                {
+                    self.toggle_pinned(window, cx);
+                }
+            }
+            BrowserCommand::TabMute { force } => {
+                if let Some(pane) = self.panes.get(self.active)
+                    && force.is_none_or(|desired| desired != pane.is_muted)
+                {
+                    self.toggle_muted(window, cx);
+                }
+            }
+            BrowserCommand::TabSelect { query } => {
+                let initial = match query {
+                    Some(q) => format!("tab-focus {q}"),
+                    None => "tab-focus ".to_owned(),
+                };
+                self.open_command_overlay(":", &initial, false, false, window, cx);
+            }
+            BrowserCommand::TabUndo { window: _, depth } => {
+                for _ in 0..depth.max(1) {
+                    self.reopen_closed_tab(window, cx);
+                }
+            }
+            BrowserCommand::TabClone { background } => {
+                let url = self.active_url();
+                let url = if url.is_empty() {
+                    super::BLANK_PAGE.to_owned()
+                } else {
+                    url
+                };
+                self.open_tabs(vec![Opening::Url(url)], !background, window, cx);
+            }
+            BrowserCommand::TabDetach => {
+                let url = self.active_url();
+                if self.panes.len() > 1 {
+                    self.close_tab_at(self.active);
+                }
+                self.open_new_window_with_privacy(vec![Opening::Url(url)], self.is_private, cx);
+            }
+            BrowserCommand::TabOnly => {
+                let keep = self.active;
+                let targets: Vec<usize> = (0..self.panes.len()).filter(|i| *i != keep).rev().collect();
+                for idx in targets {
+                    self.remove_tab(idx, window, cx);
+                }
+            }
+            BrowserCommand::Split { url, direction } => self.split_active_pane(url, direction, window, cx),
+            BrowserCommand::Vsplit { url } => self.split_active_pane(url, SplitDirection::Vertical, window, cx),
+            BrowserCommand::SplitClose => {
+                let Some(active_view) = self.panes.get(self.active).map(|pane| pane.view) else {
+                    return;
+                };
+                let root = self.ensure_split_sync();
+                if chrome::leaf_count(&root) <= 1 {
+                    return;
+                }
+                if let Some(next_root) = chrome::close_pane(root, active_view) {
+                    let focus_view = chrome::all_views(&next_root).first().copied();
+                    self.riptide.split_root = Some(next_root.clone());
+                    self.is_split = chrome::leaf_count(&next_root) > 1;
+                    if let Some(target) = focus_view.and_then(|v| self.pane_of(v)) {
+                        self.focus_pane(target, window, cx);
+                    }
+                    self.sync_views(window);
+                    cx.notify();
+                }
+            }
+            BrowserCommand::SplitOnly => {
+                if let Some(active_view) = self.panes.get(self.active).map(|pane| pane.view) {
+                    self.riptide.split_root = Some(SplitNode::Leaf(active_view));
+                    self.is_split = false;
+                    self.sync_views(window);
+                    cx.notify();
+                }
+            }
+            BrowserCommand::SplitFocus { direction } => self.focus_split_direction(direction, window, cx),
+            BrowserCommand::SplitMove { direction } => {
+                self.focus_split_direction(direction, window, cx);
+            }
+            BrowserCommand::WorkspaceSwitch { target } => {
+                let id = if let Ok(num) = target.parse::<u64>() {
+                    self.riptide.workspaces.iter().find(|ws| ws.id == num).map(|ws| ws.id)
+                } else {
+                    self.riptide
+                        .workspaces
+                        .iter()
+                        .find(|ws| ws.name.eq_ignore_ascii_case(&target))
+                        .map(|ws| ws.id)
+                };
+                if let Some(id) = id {
+                    self.riptide.active_workspace_id = id;
+                    if let Some(idx) = self.panes.iter().position(|pane| pane.workspace_id == id) {
+                        self.select_tab(idx, window, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            BrowserCommand::WorkspaceNew { name } => {
+                let next_id = self.riptide.workspaces.iter().map(|ws| ws.id).max().unwrap_or(0) + 1;
+                let ws_name = name.unwrap_or_else(|| format!("Workspace {next_id}"));
+                self.riptide.workspaces.push(WorkspaceInfo {
+                    id: next_id,
+                    name: ws_name,
+                    icon: next_id.to_string(),
+                    accent: DEFAULT_WORKSPACE_ACCENT,
+                });
+                self.riptide.active_workspace_id = next_id;
+                cx.notify();
+            }
+            BrowserCommand::ToggleCompact => {
+                self.riptide.compact = !self.riptide.compact;
+                self.sync_views(window);
+                cx.notify();
+            }
+            BrowserCommand::WindowNew { url, private } => {
+                let openings = url
+                    .map(|raw| {
+                        let resolved = resolve_open_url(&self.riptide.app.borrow().config, &raw);
+                        vec![Opening::Url(resolved)]
+                    })
+                    .unwrap_or_default();
+                self.open_new_window_with_privacy(openings, private, cx);
+            }
+            BrowserCommand::WindowClose => self.close_window(window, cx),
+            BrowserCommand::Quit { save, force: _ } => {
+                if save {
+                    self.auto_save_session_if_enabled(true);
+                }
+                self.quit(window, cx);
+            }
+            BrowserCommand::SaveAndQuit => {
+                self.auto_save_session_if_enabled(true);
+                self.quit(window, cx);
+            }
+            BrowserCommand::ModeEnter { mode, line } => match mode {
+                Mode::Command => self.open_command_overlay(":", "", false, false, window, cx),
+                Mode::Caret => self.enter_caret_now(line, window, cx),
+                Mode::Hint => self.start_hints_now(HintGroup::All, HintTarget::Normal, false, None, window, cx),
+                other => {
+                    let from = self.riptide.modal.mode();
+                    let _ = self.riptide.modal.enter_mode(other);
+                    self.handle_mode_transition(from, other, window, cx);
+                }
+            },
+            BrowserCommand::ModeLeave => {
+                let from = self.riptide.modal.mode();
+                let _ = self.riptide.modal.leave_mode();
+                let to = self.riptide.modal.mode();
+                self.handle_mode_transition(from, to, window, cx);
+            }
+            BrowserCommand::Hint { group, target, rapid } => {
+                self.start_hints_now(group, target, rapid, None, window, cx);
+            }
+            BrowserCommand::HintFollowNextPrev { next } => self.follow_paging_link(next, window, cx),
+            BrowserCommand::FocusInput { count } => self.focus_nth_input(count, window, cx),
+            BrowserCommand::CaretAction(caret_cmd) => self.handle_caret_command(caret_cmd, window, cx),
+            BrowserCommand::Search { pattern, backward } => self.run_search(&pattern, backward),
+            BrowserCommand::SearchNext { count } => {
+                let url = self.active_url();
+                let has_query = {
+                    let app = self.riptide.app.borrow();
+                    self.riptide.modal.search().next(&app.config, &url).is_some()
+                };
+                if has_query {
+                    for _ in 0..count.max(1) {
+                        self.with_active_view(crate::hub::Hub::find_in_page_next_match);
+                    }
+                }
+            }
+            BrowserCommand::SearchPrev { count } => {
+                let url = self.active_url();
+                let has_query = {
+                    let app = self.riptide.app.borrow();
+                    self.riptide.modal.search().prev(&app.config, &url).is_some()
+                };
+                if has_query {
+                    for _ in 0..count.max(1) {
+                        self.with_active_view(crate::hub::Hub::find_in_page_previous_match);
+                    }
+                }
+            }
+            BrowserCommand::SetMark { register } => {
+                if let Some(pane) = self.panes.get(self.active) {
+                    let (view, url) = (pane.view, pane.state.url.clone());
+                    if let Err(error) = self.riptide.modal.marks_mut().set(view, register, url, 0.0, 0.0) {
+                        self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
+                    }
+                }
+            }
+            BrowserCommand::JumpMark { register } => {
+                let outcome = ModalOutcome::MarkJump(register);
+                self.handle_modal_outcome(outcome, "", window, cx);
+            }
+            BrowserCommand::MacroRecord { register } => match register {
+                Some(reg) => {
+                    if let Err(error) = self.riptide.modal.macros_mut().start_recording(reg) {
+                        self.push_status_message(MessageLevel::Warning, "macro", error.to_string());
+                    } else {
+                        self.push_status_message(MessageLevel::Info, "macro", format!("Recording macro @{reg}"));
+                    }
+                }
+                None => {
+                    if let Some((reg, _)) = self.riptide.modal.macros_mut().stop_recording() {
+                        self.push_status_message(MessageLevel::Info, "macro", format!("Stopped macro @{reg}"));
+                    } else {
+                        let _ = self.riptide.modal.enter_mode(Mode::RecordMacro);
+                    }
+                }
+            },
+            BrowserCommand::MacroRun { register, count } => {
+                for _ in 0..count.max(1) {
+                    self.handle_modal_outcome(ModalOutcome::MacroRun(register), "", window, cx);
+                }
+            }
+            BrowserCommand::QuickmarkAdd { name, url } => {
+                let url = url.unwrap_or_else(|| self.active_url());
+                if let Some(name) = name {
+                    let res = self.riptide.app.borrow_mut().quickmarks.add(&name, &url);
+                    if let Err(error) = res {
+                        self.push_status_message(MessageLevel::Error, "quickmarks", error.to_string());
+                    } else {
+                        self.push_status_message(MessageLevel::Info, "quickmarks", format!("Added quickmark '{name}'"));
+                    }
+                } else {
+                    self.open_command_overlay(":", &format!("quickmark-add {url}"), false, false, window, cx);
+                }
+            }
+            BrowserCommand::QuickmarkDel { name, all } => {
+                let mut app = self.riptide.app.borrow_mut();
+                let res = if all {
+                    app.quickmarks.replace(Vec::new())
+                } else if let Some(name) = name {
+                    app.quickmarks.delete(&name).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = res {
+                    drop(app);
+                    self.push_status_message(MessageLevel::Error, "quickmarks", error.to_string());
+                }
+            }
+            BrowserCommand::QuickmarkLoad { name, target } => {
+                let url = self.riptide.app.borrow().quickmarks.get(&name).map(str::to_owned);
+                match url {
+                    Some(url) => self.open_url_with_target(&url, target, window, cx),
+                    None => self.push_status_message(
+                        MessageLevel::Warning,
+                        "quickmarks",
+                        format!("Quickmark '{name}' not found"),
+                    ),
+                }
+            }
+            BrowserCommand::BookmarkAdd { url, title } => {
+                let url = url.unwrap_or_else(|| self.active_url());
+                let title = title.unwrap_or_else(|| self.active_title());
+                let res = self.riptide.app.borrow_mut().plain_bookmarks.add(&url, &title);
+                self.add_bookmark_direct(&url, &title);
+                match res {
+                    Ok(()) => self.push_status_message(MessageLevel::Info, "bookmarks", format!("Bookmarked {url}")),
+                    Err(error) => self.push_status_message(MessageLevel::Error, "bookmarks", error.to_string()),
+                }
+            }
+            BrowserCommand::BookmarkDel { url, all } => {
+                let target_url = url.unwrap_or_else(|| self.active_url());
+                let res = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    if all {
+                        app.plain_bookmarks.replace(Vec::new())
+                    } else {
+                        app.plain_bookmarks.delete(&target_url).map(|_| ())
+                    }
+                };
+                if !all {
+                    self.remove_bookmark_direct(&target_url);
+                }
+                if let Err(error) = res {
+                    self.push_status_message(MessageLevel::Error, "bookmarks", error.to_string());
+                }
+            }
+            BrowserCommand::BookmarkLoad { url, target } => {
+                let resolved = {
+                    let app = self.riptide.app.borrow();
+                    resolve_open_url(&app.config, &url)
+                };
+                self.open_url_with_target(&resolved, target, window, cx);
+            }
+            BrowserCommand::Yank { target, primary } => {
+                let text = match target {
+                    YankTarget::Url => self.strip_yank_url(&self.active_url()),
+                    YankTarget::PrettyUrl => self.active_url(),
+                    YankTarget::Title => self.active_title(),
+                    YankTarget::Domain => chrome::extract_host(&self.active_url()).to_owned(),
+                    YankTarget::Markdown => {
+                        format!("[{}]({})", self.active_title(), self.strip_yank_url(&self.active_url()))
+                    }
+                    YankTarget::Selection => self
+                        .panes
+                        .get(self.active)
+                        .and_then(|pane| self.hub.request_selected_text(pane.view).ok())
+                        .unwrap_or_default(),
+                    YankTarget::Inline(text) => text,
+                };
+                if primary {
+                    cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }
+                self.push_status_message(MessageLevel::Info, "yank", format!("Yanked {text}"));
+            }
+            BrowserCommand::PasteOpen { target, primary } => {
+                let item = if primary {
+                    cx.read_from_primary()
+                } else {
+                    cx.read_from_clipboard()
+                };
+                if let Some(text) = item.and_then(|item| item.text()) {
+                    let resolved = {
+                        let app = self.riptide.app.borrow();
+                        resolve_open_url(&app.config, &text)
+                    };
+                    self.open_url_with_target(&resolved, target, window, cx);
+                }
+            }
+            BrowserCommand::SessionSave { name, force } => {
+                let session_name =
+                    name.unwrap_or_else(|| self.riptide.app.borrow().config.session_default_name().to_owned());
+                let session = self.capture_session(&session_name);
+                let save_res = self
+                    .riptide
+                    .app
+                    .borrow()
+                    .sessions
+                    .save_with_options(&session_name, &session, force);
+                match save_res {
+                    Ok(SessionSaveOutcome::Saved(path)) => {
+                        self.push_status_message(
+                            MessageLevel::Info,
+                            "session",
+                            format!("Saved session '{session_name}' to {}", path.display()),
+                        );
+                    }
+                    Ok(SessionSaveOutcome::SkippedEmptyOverwrite) => {
+                        self.push_status_message(
+                            MessageLevel::Warning,
+                            "session",
+                            "Skipped overwriting non-empty session",
+                        );
+                    }
+                    Err(error) => self.push_status_message(MessageLevel::Error, "session", error.to_string()),
+                }
+            }
+            BrowserCommand::SessionLoad { name, replace } => {
+                let loaded = self.riptide.app.borrow().sessions.load(&name);
+                match loaded {
+                    Ok(session) => {
+                        let urls: Vec<Opening> = session
+                            .windows
+                            .into_iter()
+                            .flat_map(|win| win.tabs.into_iter())
+                            .map(|tab| Opening::Url(tab.url))
+                            .collect();
+                        if !urls.is_empty() {
+                            if replace {
+                                let old_count = self.panes.len();
+                                self.open_tabs(urls, true, window, cx);
+                                for idx in (0..old_count).rev() {
+                                    self.remove_tab(idx, window, cx);
+                                }
+                            } else {
+                                self.open_tabs(urls, true, window, cx);
+                            }
+                        }
+                    }
+                    Err(error) => self.push_status_message(MessageLevel::Error, "session", error.to_string()),
+                }
+            }
+            BrowserCommand::SessionDelete { name } => {
+                let delete_res = self.riptide.app.borrow().sessions.delete(&name);
+                match delete_res {
+                    Ok(true) => {
+                        self.push_status_message(MessageLevel::Info, "session", format!("Deleted session '{name}'"))
+                    }
+                    Ok(false) => self.push_status_message(
+                        MessageLevel::Warning,
+                        "session",
+                        format!("Session '{name}' not found"),
+                    ),
+                    Err(error) => self.push_status_message(MessageLevel::Error, "session", error.to_string()),
+                }
+            }
+            BrowserCommand::DownloadOpen { .. } => {
+                self.open_url_with_target("about:downloads", OpenTarget::Tab, window, cx);
+            }
+            BrowserCommand::DownloadCancel { index, all } => {
+                if all {
+                    self.cancel_all_downloads();
+                } else if let Some(idx) = index {
+                    if let Some(id) = self.download_ids().get(idx).copied() {
+                        self.hub.cancel_download(id);
+                    }
+                } else if let Some(id) = self.download_ids().last().copied() {
+                    self.hub.cancel_download(id);
+                }
+            }
+            BrowserCommand::DownloadClear => self.clear_inactive_downloads(),
+            BrowserCommand::History { target } => {
+                self.open_url_with_target("about:history", target, window, cx);
+            }
+            BrowserCommand::Bookmarks { target } => {
+                self.open_url_with_target("about:bookmarks", target, window, cx);
+            }
+            BrowserCommand::Downloads { target } => {
+                self.open_url_with_target("about:downloads", target, window, cx);
+            }
+            BrowserCommand::Settings { target } => {
+                let _ = target;
+                self.open_builtin_view(BuiltinView::Settings, window, cx);
+            }
+            BrowserCommand::Messages { target } => {
+                let _ = target;
+                self.open_builtin_view(BuiltinView::Messages, window, cx);
+            }
+            BrowserCommand::ClearMessages => {
+                self.riptide.app.borrow_mut().messages.clear();
+                self.riptide.status_message = None;
+                if let Some(view) = &mut self.riptide.builtin_view {
+                    view.messages.clear();
+                }
+            }
+            BrowserCommand::Map { mode } => {
+                self.open_builtin_view(BuiltinView::KeyMap, window, cx);
+                if let Some(mode) = mode
+                    && let Some(view) = &mut self.riptide.builtin_view
+                {
+                    view.filter = mode.as_str().to_owned();
+                }
+            }
+            BrowserCommand::Help { topic, target } => {
+                let _ = target;
+                self.open_builtin_view(BuiltinView::Help, window, cx);
+                if let Some(topic) = topic
+                    && let Some(view) = &mut self.riptide.builtin_view
+                {
+                    view.filter = topic;
+                }
+            }
+            BrowserCommand::Plugins => self.open_builtin_view(BuiltinView::Plugins, window, cx),
+            BrowserCommand::PackAdd { spec } => {
+                let data_dir = self.riptide.app.borrow().config.paths().data_dir.clone();
+                let res = lua_rt::git_install_plugin(&spec, &data_dir.join("plugins"), None);
+                match res {
+                    Ok(commit) => {
+                        self.push_status_message(MessageLevel::Info, "pack", format!("Installed plugin at {commit}"));
+                    }
+                    Err(error) => self.push_status_message(MessageLevel::Error, "pack", error.to_string()),
+                }
+            }
+            BrowserCommand::PackUpdate { name } => {
+                let dir = self.riptide.app.borrow().config.paths().data_dir.join("plugins");
+                let targets: Vec<PathBuf> = match name {
+                    Some(name) => vec![dir.join(name)],
+                    None => fs::read_dir(&dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.is_dir())
+                        .collect(),
+                };
+                for target in targets {
+                    if let Err(error) = lua_rt::git_update_plugin(&target, None) {
+                        self.push_status_message(MessageLevel::Warning, "pack", error.to_string());
+                    }
+                }
+            }
+            BrowserCommand::PackRemove { name } => {
+                let path = self
+                    .riptide
+                    .app
+                    .borrow()
+                    .config
+                    .paths()
+                    .data_dir
+                    .join("plugins")
+                    .join(&name);
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => self.push_status_message(MessageLevel::Info, "pack", format!("Removed plugin '{name}'")),
+                    Err(error) => self.push_status_message(MessageLevel::Error, "pack", error.to_string()),
+                }
+            }
+            BrowserCommand::Set { option, value, pattern } => {
+                let Some(option) = option else {
+                    self.open_builtin_view(BuiltinView::Settings, window, cx);
+                    return;
+                };
+                let Some(value) = value else {
+                    let current = self
+                        .riptide
+                        .app
+                        .borrow()
+                        .config
+                        .get(&option)
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_else(|| "<unset>".to_owned());
+                    self.push_status_message(MessageLevel::Info, "config", format!("{option} = {current}"));
+                    return;
+                };
+                let result = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    let res = app.config.set_from_str(&option, &value, pattern.as_deref());
+                    if res.is_ok() {
+                        let _ = app.config.save_autoconfig();
+                        app.sync_lua_settings();
+                    }
+                    res
+                };
+                match result {
+                    Ok(val) => self.after_setting_changed(&option, &val, window, cx),
+                    Err(error) => self.push_status_message(MessageLevel::Error, "config", error.to_string()),
+                }
+            }
+            BrowserCommand::ConfigCycle {
+                option,
+                values,
+                pattern,
+            } => {
+                let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+                let result = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    let res = app.config.cycle_setting_strs(&option, &refs, pattern.as_deref());
+                    if res.is_ok() {
+                        let _ = app.config.save_autoconfig();
+                        app.sync_lua_settings();
+                    }
+                    res
+                };
+                match result {
+                    Ok(val) => {
+                        self.push_status_message(
+                            MessageLevel::Info,
+                            "config",
+                            format!("{option} = {}", val.to_display_string()),
+                        );
+                        self.after_setting_changed(&option, &val, window, cx);
+                    }
+                    Err(error) => self.push_status_message(MessageLevel::Error, "config", error.to_string()),
+                }
+            }
+            BrowserCommand::ConfigUnset { option, pattern } => {
+                let result = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    let res = app.config.unset_setting(&option, pattern.as_deref());
+                    if res.is_ok() {
+                        let _ = app.config.save_autoconfig();
+                        app.sync_lua_settings();
+                    }
+                    res
+                };
+                match result {
+                    Ok(()) => {
+                        self.sync_engine_settings();
+                        self.push_status_message(MessageLevel::Info, "config", format!("Unset {option}"));
+                    }
+                    Err(error) => self.push_status_message(MessageLevel::Error, "config", error.to_string()),
+                }
+            }
+            BrowserCommand::ConfigDictAdd {
+                option,
+                key,
+                value,
+                pattern,
+            } => {
+                let res = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    let r = app.config.dict_add(&option, &key, &value, pattern.as_deref());
+                    if r.is_ok() {
+                        let _ = app.config.save_autoconfig();
+                        app.sync_lua_settings();
+                    }
+                    r
+                };
+                if let Err(error) = res {
+                    self.push_status_message(MessageLevel::Error, "config", error.to_string());
+                } else {
+                    self.sync_engine_settings();
+                }
+            }
+            BrowserCommand::ConfigDictRemove { option, key, pattern } => {
+                let res = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    let r = app.config.dict_remove(&option, &key, pattern.as_deref());
+                    if r.is_ok() {
+                        let _ = app.config.save_autoconfig();
+                        app.sync_lua_settings();
+                    }
+                    r
+                };
+                if let Err(error) = res {
+                    self.push_status_message(MessageLevel::Error, "config", error.to_string());
+                } else {
+                    self.sync_engine_settings();
+                }
+            }
+            BrowserCommand::ConfigListAdd { option, value, pattern } => {
+                let res = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    let r = app.config.list_add(&option, &value, pattern.as_deref());
+                    if r.is_ok() {
+                        let _ = app.config.save_autoconfig();
+                        app.sync_lua_settings();
+                    }
+                    r
+                };
+                if let Err(error) = res {
+                    self.push_status_message(MessageLevel::Error, "config", error.to_string());
+                } else {
+                    self.sync_engine_settings();
+                }
+            }
+            BrowserCommand::ConfigListRemove { option, value, pattern } => {
+                let res = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    let r = app.config.list_remove(&option, &value, pattern.as_deref());
+                    if r.is_ok() {
+                        let _ = app.config.save_autoconfig();
+                        app.sync_lua_settings();
+                    }
+                    r
+                };
+                if let Err(error) = res {
+                    self.push_status_message(MessageLevel::Error, "config", error.to_string());
+                } else {
+                    self.sync_engine_settings();
+                }
+            }
+            BrowserCommand::ConfigWriteToml { path, force } => {
+                let _ = force;
+                let res = {
+                    let app = self.riptide.app.borrow();
+                    match path {
+                        Some(path) => {
+                            let target = PathBuf::from(&path);
+                            app.config.write_config_toml_to(&target).map(|()| target)
+                        }
+                        None => app.config.write_config_toml(),
+                    }
+                };
+                match res {
+                    Ok(written) => {
+                        self.push_status_message(MessageLevel::Info, "config", format!("Wrote {}", written.display()));
+                    }
+                    Err(error) => self.push_status_message(MessageLevel::Error, "config", error.to_string()),
+                }
+            }
+            BrowserCommand::ConfigSource { path } => {
+                if let Some(path) = path {
+                    let target = PathBuf::from(path);
+                    let actions = self
+                        .riptide
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .load_config_lua(&target)
+                        .unwrap_or_default();
+                    self.apply_lua_actions(actions, window, cx);
+                } else {
+                    self.reload_configuration(true, window, cx);
+                }
+            }
+            BrowserCommand::Bind {
+                keys,
+                command,
+                mode,
+                pattern,
+                desc,
+            } => {
+                if let Err(error) =
+                    self.riptide
+                        .modal
+                        .keymap_mut()
+                        .bind(mode, &keys, &command, desc, pattern, BindingOrigin::Config)
+                {
+                    self.push_status_message(MessageLevel::Error, "bind", error.to_string());
+                } else {
+                    let mut app = self.riptide.app.borrow_mut();
+                    app.config.bind(mode, keys, command);
+                    let _ = app.config.save_autoconfig();
+                }
+            }
+            BrowserCommand::Unbind { keys, mode, pattern } => {
+                let _ = self.riptide.modal.keymap_mut().unbind(mode, &keys, pattern.as_deref());
+                let mut app = self.riptide.app.borrow_mut();
+                app.config.unbind(mode, keys);
+                let _ = app.config.save_autoconfig();
+            }
+            BrowserCommand::Theme { name } => match name {
+                Some(name) => {
+                    let res = {
+                        let mut app = self.riptide.app.borrow_mut();
+                        let r = app.config.set("ui.theme", SettingValue::String(name.clone()), None);
+                        if r.is_ok() {
+                            let _ = app.config.save_autoconfig();
+                            app.sync_lua_settings();
+                        }
+                        r
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.emit_lua_event(LuaEvent::ThemeChanged, BTreeMap::new(), window, cx);
+                            self.push_status_message(MessageLevel::Info, "theme", format!("Theme set to '{name}'"));
+                        }
+                        Err(error) => self.push_status_message(MessageLevel::Error, "theme", error.to_string()),
+                    }
+                }
+                None => {
+                    self.open_command_overlay(":", "theme ", false, false, window, cx);
+                }
+            },
+            BrowserCommand::AdblockToggle { pattern } => {
+                self.toggle_bool_setting("content.blocking.enabled", pattern.as_deref(), window, cx)
+            }
+            BrowserCommand::AdblockUpdate => {
+                self.push_status_message(MessageLevel::Info, "adblock", "Content blocking lists managed by Hub");
+            }
+            BrowserCommand::DarkmodeToggle { pattern } => {
+                self.toggle_bool_setting("colors.webpage.darkmode.enabled", pattern.as_deref(), window, cx);
+            }
+            BrowserCommand::Zoom { level } => {
+                let _ = level;
+                self.with_active_view(crate::hub::Hub::reset_zoom);
+            }
+            BrowserCommand::ZoomIn { count } => {
+                for _ in 0..count.max(1) {
+                    self.with_active_view(crate::hub::Hub::zoom_in);
+                }
+            }
+            BrowserCommand::ZoomOut { count } => {
+                for _ in 0..count.max(1) {
+                    self.with_active_view(crate::hub::Hub::zoom_out);
+                }
+            }
+            BrowserCommand::ResetZoom => self.with_active_view(crate::hub::Hub::reset_zoom),
+            BrowserCommand::Fullscreen { force } => match force {
+                Some(want) => self.set_fullscreen(want, window, cx),
+                None => self.toggle_fullscreen(window, cx),
+            },
+            BrowserCommand::Devtools => {
+                self.hub.toggle_devtools_enabled();
+                self.hub.launch_devtools_client();
+            }
+            BrowserCommand::ViewSource { target } => {
+                let _ = target;
+                self.with_active_view(crate::hub::Hub::get_source);
+            }
+            BrowserCommand::Screenshot { path } => {
+                let full_page = path.as_deref() == Some("--full");
+                self.with_active_view(|hub, view| hub.take_and_save_screenshot(view, full_page));
+            }
+            BrowserCommand::OpenEditor => {
+                self.push_status_message(MessageLevel::Info, "editor", "External editor launch not yet wired");
+            }
+            BrowserCommand::Spawn { args, detached: _ } => {
+                if let Some((program, rest)) = args.split_first()
+                    && let Err(error) = ProcessCommand::new(program).args(rest).spawn()
+                {
+                    self.push_status_message(MessageLevel::Error, "spawn", format!("{program}: {error}"));
+                }
+            }
+            BrowserCommand::CallMute => {
+                self.toggle_muted(window, cx);
+            }
+            BrowserCommand::PipToggle => {
+                self.push_status_message(
+                    MessageLevel::Info,
+                    "pip",
+                    "Picture-in-picture is not exposed by Hub IPC",
+                );
+            }
+            BrowserCommand::Lua { code } => {
+                let res = self.riptide.app.borrow_mut().lua.eval_chunk("command", &code);
+                match res {
+                    Ok(actions) => self.apply_lua_actions(actions, window, cx),
+                    Err(error) => self.push_status_message(MessageLevel::Error, "lua", error.to_string()),
+                }
+            }
+            BrowserCommand::LuaCall { name, args } => {
+                let res = if let Ok(id) = name.parse::<u64>() {
+                    self.riptide.app.borrow_mut().lua.invoke_lua_call(id)
+                } else {
+                    self.riptide.app.borrow_mut().lua.invoke_command(&name, &args.join(" "))
+                };
+                match res {
+                    Ok(actions) => self.apply_lua_actions(actions, window, cx),
+                    Err(error) => self.push_status_message(MessageLevel::Error, "lua", error.to_string()),
+                }
+            }
+            BrowserCommand::CustomLua { name, args } => {
+                let res = self.riptide.app.borrow_mut().lua.invoke_command(&name, &args.join(" "));
+                match res {
+                    Ok(actions) => self.apply_lua_actions(actions, window, cx),
+                    Err(error) => self.push_status_message(MessageLevel::Error, "lua", error.to_string()),
+                }
+            }
+            BrowserCommand::Print { text } | BrowserCommand::MessageInfo { text } => {
+                self.push_status_message(MessageLevel::Info, "command", text);
+            }
+            BrowserCommand::CmdSetText { text, append_space } => {
+                let initial = if append_space && !text.ends_with(' ') {
+                    format!("{text} ")
+                } else {
+                    text
+                };
+                self.open_command_overlay(":", &initial, false, false, window, cx);
+            }
+            BrowserCommand::CompletionFocus { next, mark } => {
+                self.move_command_completion(next, mark, cx);
+            }
+        }
+    }
+
+    fn toggle_bool_setting(&mut self, name: &str, pattern: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let next = {
+            let mut app = self.riptide.app.borrow_mut();
+            let current = match pattern {
+                Some(pat) => app
+                    .config
+                    .get_for_url(name, pat)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                None => app.config.get_bool(name),
+            };
+            let next_val = SettingValue::Bool(!current);
+            let res = match pattern {
+                Some(pat) => app.config.set_for_pattern(name, next_val.clone(), pat),
+                None => app.config.set(name, next_val.clone(), None),
+            };
+            if res.is_ok() {
+                let _ = app.config.save_autoconfig();
+                app.sync_lua_settings();
+            }
+            res.map(|()| next_val)
+        };
+        match next {
+            Ok(val) => {
+                self.push_status_message(
+                    MessageLevel::Info,
+                    "config",
+                    format!("{name} = {}", val.to_display_string()),
+                );
+                self.after_setting_changed(name, &val, window, cx);
+            }
+            Err(error) => self.push_status_message(MessageLevel::Error, "config", error.to_string()),
+        }
+    }
+
+    fn after_setting_changed(&mut self, name: &str, value: &SettingValue, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_engine_settings();
+        let mut fields = BTreeMap::new();
+        fields.insert("name".to_owned(), name.to_owned());
+        fields.insert("value".to_owned(), value.to_display_string());
+        self.emit_lua_event(LuaEvent::SettingChanged, fields, window, cx);
+        if name == "ui.theme" || name.starts_with("colors.") {
+            self.emit_lua_event(LuaEvent::ThemeChanged, BTreeMap::new(), window, cx);
+        }
+    }
+
+    fn split_active_pane(
+        &mut self,
+        url: Option<String>,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let opening = match url {
+            Some(raw) => Opening::Url(resolve_open_url(&self.riptide.app.borrow().config, &raw)),
+            None => {
+                let current = self.active_url();
+                Opening::Url(if current.is_empty() {
+                    super::BLANK_PAGE.to_owned()
+                } else {
+                    current
+                })
+            }
+        };
+        let Ok(new_index) = self.create_tab(opening, self.active + 1, window, cx) else {
+            return;
+        };
+        let new_view = self.panes[new_index].view;
+        let root = self.ensure_split_sync();
+        let next_root = chrome::split_pane(root, active_view, new_view, direction);
+        self.riptide.split_root = Some(next_root);
+        self.tabs.split = [active_view, new_view];
+        self.is_split = true;
+        self.focus_pane(new_index, window, cx);
+    }
+
+    fn focus_split_direction(&mut self, direction: FocusDirection, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.ensure_split_sync();
+        let views = chrome::all_views(&root);
+        if views.len() <= 1 {
+            return;
+        }
+        let Some(active_view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let layout: Vec<(ViewId, LayoutRect)> = views
+            .iter()
+            .filter_map(|v| Some((*v, *self.riptide.pane_rects.get(v)?)))
+            .collect();
+        let target_view = match direction {
+            FocusDirection::Next => views
+                .iter()
+                .position(|v| *v == active_view)
+                .map(|i| views[(i + 1) % views.len()]),
+            FocusDirection::Prev => views
+                .iter()
+                .position(|v| *v == active_view)
+                .map(|i| views[(i + views.len() - 1) % views.len()]),
+            FocusDirection::Left => chrome::focus_direction(&layout, active_view, chrome::FocusDir::Left),
+            FocusDirection::Right => chrome::focus_direction(&layout, active_view, chrome::FocusDir::Right),
+            FocusDirection::Up => chrome::focus_direction(&layout, active_view, chrome::FocusDir::Up),
+            FocusDirection::Down => chrome::focus_direction(&layout, active_view, chrome::FocusDir::Down),
+        };
+        if let Some(target_idx) = target_view.and_then(|v| self.pane_of(v)) {
+            self.focus_pane(target_idx, window, cx);
+        }
+    }
+
+    fn follow_paging_link(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
+            self.riptide.pending_a11y = Some(PendingA11y::PagingLink { next });
+            self.hub.request_accessibility_tree(view);
+            return;
+        };
+        let regexes = {
+            let app = self.riptide.app.borrow();
+            let key = if next {
+                "hints.next_regexes"
+            } else {
+                "hints.prev_regexes"
+            };
+            app.config.get_string_list(key).to_vec()
+        };
+        if let Some(url) = find_paging_link(&tree, &regexes) {
+            self.open_url_with_target(&url, OpenTarget::Current, window, cx);
+        } else {
+            self.push_status_message(
+                MessageLevel::Info,
+                "hints",
+                if next {
+                    "No next link found"
+                } else {
+                    "No previous link found"
+                },
+            );
+        }
+    }
+
+    fn focus_nth_input(&mut self, count: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
+            self.riptide.pending_a11y = Some(PendingA11y::FocusInput { count });
+            self.hub.request_accessibility_tree(view);
+            return;
+        };
+        let viewport = self.active_viewport_css();
+        if let Some(node_id) = nth_editable_input(&tree, count.max(1) as usize, viewport) {
+            self.hub
+                .perform_accessibility_action(view, node_id, "focus", AccessibilityActionValue::Empty);
+            let _ = self.riptide.modal.enter_mode(Mode::Insert);
+            self.sync_views(window);
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn apply_lua_actions(&mut self, actions: Vec<LuaAction>, window: &mut Window, cx: &mut Context<Self>) {
+        for action in actions {
+            match action {
+                LuaAction::SetSetting { name, value, pattern } => {
+                    let res = {
+                        let mut app = self.riptide.app.borrow_mut();
+                        let r = match pattern.as_deref() {
+                            Some(pat) => app.config.set_for_pattern(&name, value.clone(), pat),
+                            None => app.config.set(&name, value.clone(), None),
+                        };
+                        if r.is_ok() {
+                            app.lua.set_cached_setting(name.clone(), value.clone());
+                        }
+                        r
+                    };
+                    if let Err(error) = res {
+                        self.push_status_message(MessageLevel::Warning, "lua", format!("{name}: {error}"));
+                    } else {
+                        self.after_setting_changed(&name, &value, window, cx);
+                    }
+                }
+                LuaAction::DefineTheme { name, spec } => {
+                    self.riptide.app.borrow_mut().config.define_theme(name, spec);
+                    cx.notify();
+                }
+                LuaAction::BindKey {
+                    mode,
+                    keys,
+                    command,
+                    desc,
+                    pattern,
+                } => {
+                    let _ = self.riptide.modal.keymap_mut().bind(
+                        mode,
+                        &keys,
+                        &command,
+                        desc.clone(),
+                        pattern.clone(),
+                        BindingOrigin::Lua,
+                    );
+                    self.riptide
+                        .app
+                        .borrow_mut()
+                        .lua_bindings
+                        .push((mode, keys, command, desc, pattern));
+                }
+                LuaAction::UnbindKey { mode, keys } => {
+                    let _ = self.riptide.modal.keymap_mut().unbind(mode, &keys, None);
+                    self.riptide
+                        .app
+                        .borrow_mut()
+                        .lua_bindings
+                        .retain(|(m, k, _, _, _)| !(*m == mode && k == &keys));
+                }
+                LuaAction::RegisterCommand { name, desc } => {
+                    self.riptide
+                        .modal
+                        .commands_mut()
+                        .register_lua_command(name.clone(), desc.clone());
+                    let mut app = self.riptide.app.borrow_mut();
+                    app.lua_commands.retain(|(existing, _)| existing != &name);
+                    app.lua_commands.push((name, desc));
+                }
+                LuaAction::RunCommand(command) => self.run_command_line(&command, window, cx),
+                LuaAction::OpenUrl { url, target } => {
+                    let resolved = {
+                        let app = self.riptide.app.borrow();
+                        resolve_open_url(&app.config, &url)
+                    };
+                    self.open_url_with_target(&resolved, target, window, cx);
+                }
+                LuaAction::EnterMode { mode, .. } => {
+                    let from = self.riptide.modal.mode();
+                    let _ = self.riptide.modal.enter_mode(mode);
+                    self.handle_mode_transition(from, mode, window, cx);
+                }
+                LuaAction::SelectTab(index) => self.select_tab(index, window, cx),
+                LuaAction::CloseTab(index) => self.close_tab_at(index),
+                LuaAction::MoveTab { from, to } => {
+                    if let Some(view) = self.panes.get(from).map(|pane| pane.view) {
+                        self.move_tab(view, to, cx);
+                    }
+                }
+                LuaAction::Notify { text, level } => self.push_status_message(level, "lua", text),
+                LuaAction::AnswerFileselect { .. } => {}
+                LuaAction::UiSelect { id, prompt, items } => {
+                    self.riptide.select_overlay = Some(SelectOverlay {
+                        id,
+                        prompt,
+                        items: items.into_iter().map(|label| (label, String::new())).collect(),
+                    });
+                    self.sync_views(window);
+                    cx.notify();
+                }
+                LuaAction::UiInput {
+                    id,
+                    prompt,
+                    default,
+                    secret,
+                } => {
+                    let field = cx.new(|cx| {
+                        let mut f = TextField::new(default.clone(), cx);
+                        f.is_masked = secret;
+                        f.placeholder = "";
+                        f
+                    });
+                    let focus = field.read(cx).focus.clone();
+                    self.riptide.input_overlay = Some(InputOverlay {
+                        id,
+                        prompt,
+                        text: default,
+                        secret,
+                    });
+                    self.riptide.input_field = Some(field);
+                    window.focus(&focus, cx);
+                    self.sync_views(window);
+                    cx.notify();
+                }
+                LuaAction::UiPickFiles {
+                    id,
+                    prompt,
+                    dir,
+                    multiple,
+                    folder,
+                    extensions: _,
+                } => {
+                    let dir_path = dir
+                        .map(PathBuf::from)
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let mut entries = Vec::new();
+                    if let Ok(read_dir) = fs::read_dir(&dir_path) {
+                        for entry in read_dir.flatten() {
+                            if folder && !entry.path().is_dir() {
+                                continue;
+                            }
+                            if let Some(name) = entry.file_name().to_str() {
+                                entries.push(name.to_owned());
+                            }
+                        }
+                    }
+                    entries.sort();
+                    self.riptide.file_picker = Some(FilePickerOverlay {
+                        id,
+                        prompt,
+                        dir: dir_path.to_string_lossy().into_owned(),
+                        multiple,
+                        folder,
+                        entries,
+                        marked: Vec::new(),
+                        selected: 0,
+                    });
+                    self.sync_views(window);
+                    cx.notify();
+                }
+                LuaAction::UiFloatOpen(float) => {
+                    self.riptide.floats.retain(|existing| existing.id != float.id);
+                    self.riptide.floats.push(float);
+                    self.sync_views(window);
+                    cx.notify();
+                }
+                LuaAction::UiFloatUpdate(float) => {
+                    if let Some(existing) = self.riptide.floats.iter_mut().find(|f| f.id == float.id) {
+                        *existing = float;
+                    } else {
+                        self.riptide.floats.push(float);
+                    }
+                    cx.notify();
+                }
+                LuaAction::UiFloatClose(id) => {
+                    self.riptide.floats.retain(|f| f.id != id);
+                    self.sync_views(window);
+                    cx.notify();
+                }
+                LuaAction::UiPanelOpen(panel) => {
+                    self.riptide.panels.retain(|existing| existing.id != panel.id);
+                    self.riptide.panels.push(panel);
+                    cx.notify();
+                }
+                LuaAction::UiPanelUpdate(panel) => {
+                    if let Some(existing) = self.riptide.panels.iter_mut().find(|p| p.id == panel.id) {
+                        *existing = panel;
+                    } else {
+                        self.riptide.panels.push(panel);
+                    }
+                    cx.notify();
+                }
+                LuaAction::UiPanelFocus(id) => {
+                    for panel in &mut self.riptide.panels {
+                        panel.is_focused = panel.id == id;
+                    }
+                    cx.notify();
+                }
+                LuaAction::UiPanelClose(id) => {
+                    self.riptide.panels.retain(|p| p.id != id);
+                    cx.notify();
+                }
+                LuaAction::UiPageOpen { .. }
+                | LuaAction::UiPageSend { .. }
+                | LuaAction::UiPageResize { .. }
+                | LuaAction::UiPageClose(_)
+                | LuaAction::UiCss { .. }
+                | LuaAction::PageCss(_) => {}
+                LuaAction::PageType(text) => {
+                    self.with_active_view(|hub, view| hub.commit_text(view, &text));
+                }
+                LuaAction::PageKey(key_name) => {
+                    if let Some(ev) = riptide_key_to_hub_event(&key_name) {
+                        self.with_active_view(|hub, view| {
+                            hub.key_event(view, &ev);
+                            hub.key_event(view, &crate::types::KeyEvent { is_down: false, ..ev });
+                        });
+                    }
+                }
+                LuaAction::PageFillLogin {
+                    host: _,
+                    username,
+                    password,
+                    submit,
+                } => {
+                    self.fill_login_via_a11y(username.as_deref(), password.as_deref(), submit);
+                }
+                LuaAction::PageEval { request_id, .. } => {
+                    let follow_up = self
+                        .riptide
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .resolve_page_eval(
+                            request_id,
+                            None,
+                            Some("page eval is not exposed by HubServer.ipc"),
+                            None,
+                        )
+                        .unwrap_or_default();
+                    self.apply_lua_actions(follow_up, window, cx);
+                }
+                LuaAction::PageSelection { request_id } => {
+                    let text = self
+                        .panes
+                        .get(self.active)
+                        .and_then(|pane| self.hub.request_selected_text(pane.view).ok())
+                        .unwrap_or_default();
+                    let follow_up = self
+                        .riptide
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .resolve_page_selection(request_id, Some(&text), None)
+                        .unwrap_or_default();
+                    self.apply_lua_actions(follow_up, window, cx);
+                }
+                LuaAction::PageHint { request_id, selector } => {
+                    self.start_hints_now(
+                        HintGroup::Custom(selector),
+                        HintTarget::LuaCallback(request_id),
+                        false,
+                        Some(request_id),
+                        window,
+                        cx,
+                    );
+                }
+                LuaAction::QueryHistory { request_id, pattern } => {
+                    let items = self.query_history_for_lua(&pattern);
+                    let follow_up = self
+                        .riptide
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .resolve_history(request_id, Some(items), None)
+                        .unwrap_or_default();
+                    self.apply_lua_actions(follow_up, window, cx);
+                }
+                LuaAction::QueryBookmarks { request_id } => {
+                    let items = self.query_bookmarks_for_lua();
+                    let follow_up = self
+                        .riptide
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .resolve_bookmarks(request_id, Some(items), None)
+                        .unwrap_or_default();
+                    self.apply_lua_actions(follow_up, window, cx);
+                }
+                LuaAction::QueryQuickmarks { request_id } => {
+                    let items = self.riptide.app.borrow().quickmarks.list();
+                    let follow_up = self
+                        .riptide
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .resolve_quickmarks(request_id, Some(items), None)
+                        .unwrap_or_default();
+                    self.apply_lua_actions(follow_up, window, cx);
+                }
+                LuaAction::SetBookmarks { request_id, items } => {
+                    self.replace_bookmarks_from_lua(&items);
+                    let res = self.riptide.app.borrow_mut().plain_bookmarks.replace(items);
+                    if let Some(req) = request_id {
+                        let (ok, err) = match res {
+                            Ok(()) => (true, None),
+                            Err(e) => (false, Some(e.to_string())),
+                        };
+                        let follow_up = self
+                            .riptide
+                            .app
+                            .borrow_mut()
+                            .lua
+                            .resolve_set_marks(req, ok, err.as_deref())
+                            .unwrap_or_default();
+                        self.apply_lua_actions(follow_up, window, cx);
+                    }
+                }
+                LuaAction::SetQuickmarks { request_id, items } => {
+                    let res = self.riptide.app.borrow_mut().quickmarks.replace(items);
+                    if let Some(req) = request_id {
+                        let (ok, err) = match res {
+                            Ok(()) => (true, None),
+                            Err(e) => (false, Some(e.to_string())),
+                        };
+                        let follow_up = self
+                            .riptide
+                            .app
+                            .borrow_mut()
+                            .lua
+                            .resolve_set_marks(req, ok, err.as_deref())
+                            .unwrap_or_default();
+                        self.apply_lua_actions(follow_up, window, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_login_via_a11y(&self, username: Option<&str>, password: Option<&str>, submit: bool) {
+        let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
+            return;
+        };
+        let Some(tree) = self.riptide.page_bridge.trees.tree(view) else {
+            return;
+        };
+        let inputs = tree.editable_inputs();
+        if let Some(user) = username
+            && let Some(el) = inputs.first()
+        {
+            self.hub.perform_accessibility_action(
+                view,
+                el.node_id,
+                "set_value",
+                AccessibilityActionValue::Text(user.to_owned()),
+            );
+        }
+        if let Some(pass) = password
+            && let Some(el) = inputs.get(1).or_else(|| inputs.first())
+        {
+            self.hub.perform_accessibility_action(
+                view,
+                el.node_id,
+                "set_value",
+                AccessibilityActionValue::Text(pass.to_owned()),
+            );
+        }
+        if submit && let Some(ev) = riptide_key_to_hub_event("<Enter>") {
+            self.hub.key_event(view, &ev);
+            self.hub
+                .key_event(view, &crate::types::KeyEvent { is_down: false, ..ev });
+        }
+    }
+
+    fn resolve_select_overlay(&mut self, id: u64, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.riptide.select_overlay = None;
+        let actions = self
+            .riptide
+            .app
+            .borrow_mut()
+            .lua
+            .resolve_ui_select(id, index)
+            .unwrap_or_default();
+        self.apply_lua_actions(actions, window, cx);
+        self.focus_pane(self.active, window, cx);
+    }
+
+    fn submit_input_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.riptide.input_overlay.take() else {
+            return;
+        };
+        let text = self
+            .riptide
+            .input_field
+            .take()
+            .map_or(input.text, |field| field.read(cx).text.clone());
+        let actions = self
+            .riptide
+            .app
+            .borrow_mut()
+            .lua
+            .resolve_ui_input(input.id, Some(text))
+            .unwrap_or_default();
+        self.apply_lua_actions(actions, window, cx);
+        self.focus_pane(self.active, window, cx);
+    }
+
+    fn confirm_file_picker(&mut self, picker_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.riptide.file_picker.take() else {
+            return;
+        };
+        if picker.id != picker_id {
+            self.riptide.file_picker = Some(picker);
+            return;
+        }
+        let dir = PathBuf::from(&picker.dir);
+        let paths: Vec<String> = if picker.multiple && !picker.marked.is_empty() {
+            picker
+                .marked
+                .into_iter()
+                .filter_map(|idx| picker.entries.get(idx))
+                .map(|name| dir.join(name).to_string_lossy().into_owned())
+                .collect()
+        } else if let Some(name) = picker.entries.get(picker.selected) {
+            vec![dir.join(name).to_string_lossy().into_owned()]
+        } else {
+            Vec::new()
+        };
+        let actions = self
+            .riptide
+            .app
+            .borrow_mut()
+            .lua
+            .resolve_ui_pick_files(picker_id, Some(paths))
+            .unwrap_or_default();
+        self.apply_lua_actions(actions, window, cx);
+        self.focus_pane(self.active, window, cx);
+    }
+
+    fn dismiss_prompt_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(select) = self.riptide.select_overlay.take() {
+            let actions = self
+                .riptide
+                .app
+                .borrow_mut()
+                .lua
+                .resolve_ui_select(select.id, None)
+                .unwrap_or_default();
+            self.apply_lua_actions(actions, window, cx);
+        }
+        if let Some(input) = self.riptide.input_overlay.take() {
+            self.riptide.input_field = None;
+            let actions = self
+                .riptide
+                .app
+                .borrow_mut()
+                .lua
+                .resolve_ui_input(input.id, None)
+                .unwrap_or_default();
+            self.apply_lua_actions(actions, window, cx);
+        }
+        if let Some(picker) = self.riptide.file_picker.take() {
+            let actions = self
+                .riptide
+                .app
+                .borrow_mut()
+                .lua
+                .resolve_ui_pick_files(picker.id, None)
+                .unwrap_or_default();
+            self.apply_lua_actions(actions, window, cx);
+        }
+        if self.riptide.modal.mode() == Mode::Prompt || self.riptide.modal.mode() == Mode::YesNo {
+            let _ = self.riptide.modal.leave_mode();
+        }
+        self.focus_pane(self.active, window, cx);
+    }
+
+    fn open_builtin_view(&mut self, active: BuiltinView, window: &mut Window, cx: &mut Context<Self>) {
+        let help_entries: Vec<HelpCommandEntry> = self
+            .riptide
+            .modal
+            .commands()
+            .all_commands()
+            .into_iter()
+            .map(|meta| HelpCommandEntry {
+                category: if meta.is_lua { "Lua" } else { "Command" }.to_owned(),
+                command: format!(":{}", meta.name),
+                desc: meta.desc,
+                shortcut: None,
+            })
+            .collect();
+        let keybindings: Vec<KeyBindingEntry> = self
+            .riptide
+            .modal
+            .keymap()
+            .list_bindings(None)
+            .into_iter()
+            .map(|binding| KeyBindingEntry {
+                mode: binding.mode,
+                keys: binding.keys_display,
+                command: binding.command,
+                desc: binding.desc,
+            })
+            .collect();
+        let (settings, plugins, messages) = {
+            let app = self.riptide.app.borrow();
+            let settings: Vec<ChromeSettingEntry> = all_settings()
+                .iter()
+                .map(|meta| {
+                    let value = app
+                        .config
+                        .get(meta.name)
+                        .map(|val| val.to_display_string())
+                        .unwrap_or_default();
+                    let default_value = format!("{:?}", meta.default);
+                    ChromeSettingEntry {
+                        group: meta.name.split('.').next().unwrap_or("general").to_owned(),
+                        name: meta.name.to_owned(),
+                        is_modified: value != default_value,
+                        value,
+                        default_value,
+                        description: meta.description.to_owned(),
+                    }
+                })
+                .collect();
+            let plugins: Vec<PluginEntry> = app
+                .lua
+                .list_plugins()
+                .into_iter()
+                .map(|info| PluginEntry {
+                    name: info.name,
+                    version: "local".to_owned(),
+                    status: format!("{:?}", info.status),
+                    enabled: true,
+                    description: info.description,
+                    approved_permissions: vec![format!("{:?}", info.approved_permissions)],
+                    requested_permissions: vec![format!("{:?}", info.requested_permissions)],
+                })
+                .collect();
+            let messages = app.messages.clone();
+            (settings, plugins, messages)
+        };
+        self.riptide.builtin_view = Some(BuiltinViewState {
+            active,
+            filter: String::new(),
+            help_entries,
+            keybindings,
+            settings,
+            plugins,
+            messages,
+        });
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    pub(super) fn handle_chrome_action(&mut self, action: ChromeAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            ChromeAction::GoBack => self.go_back(window, cx),
+            ChromeAction::GoForward => self.go_forward(window, cx),
+            ChromeAction::Reload => self.reload(window, cx),
+            ChromeAction::EditLocation => self.edit_location(window, cx),
+            ChromeAction::ToggleAdblock => self.toggle_bool_setting("content.blocking.enabled", None, window, cx),
+            ChromeAction::ToggleDarkMode => {
+                self.toggle_bool_setting("colors.webpage.darkmode.enabled", None, window, cx)
+            }
+            ChromeAction::ResetZoom => self.with_active_view(crate::hub::Hub::reset_zoom),
+            ChromeAction::ToggleSidebarCollapsed => {
+                self.riptide.sidebar_collapsed = !self.riptide.sidebar_collapsed;
+                cx.notify();
+            }
+            ChromeAction::ToggleCompact => {
+                self.riptide.compact = !self.riptide.compact;
+                self.sync_views(window);
+                cx.notify();
+            }
+            ChromeAction::NewTab => self.new_tab(window, cx),
+            ChromeAction::SelectTab(view) => {
+                if let Some(index) = self.pane_of(view) {
+                    self.select_tab(index, window, cx);
+                }
+            }
+            ChromeAction::CloseTab(view) => {
+                if let Some(index) = self.pane_of(view) {
+                    self.close_tab_at(index);
+                }
+            }
+            ChromeAction::MoveTab { from, to_index } => self.move_tab(from, to_index, cx),
+            ChromeAction::ToggleMute(view) => {
+                if let Some(index) = self.pane_of(view) {
+                    self.panes[index].is_muted = !self.panes[index].is_muted;
+                    self.hub.toggle_mute(view);
+                    cx.notify();
+                }
+            }
+            ChromeAction::SwitchWorkspace(id) => {
+                self.riptide.active_workspace_id = id;
+                if let Some(index) = self.panes.iter().position(|pane| pane.workspace_id == id) {
+                    self.select_tab(index, window, cx);
+                }
+                cx.notify();
+            }
+            ChromeAction::NewWorkspace => {
+                self.execute_browser_command(BrowserCommand::WorkspaceNew { name: None }, window, cx);
+            }
+            ChromeAction::FocusPane(view) => {
+                if let Some(index) = self.pane_of(view) {
+                    self.focus_pane(index, window, cx);
+                }
+            }
+            ChromeAction::SelectCompletion(index) => {
+                self.riptide.completion_state.selected = Some(index);
+                self.submit_command_overlay(window, cx);
+            }
+            ChromeAction::ToggleCompletionMark(index) => {
+                self.riptide.completion_state.selected = Some(index);
+                self.toggle_command_completion_mark(cx);
+            }
+            ChromeAction::DismissOverlay => self.dismiss_command_overlay(window, cx),
+            ChromeAction::TriggerKeyhint(suffix) => {
+                if let Ok(key) = parse_key(&suffix) {
+                    let url = self.active_url();
+                    let outcome = {
+                        let app = self.riptide.app.borrow();
+                        self.riptide.modal.handle_key(key, &url, &app.config)
+                    };
+                    self.handle_modal_outcome(outcome, &suffix, window, cx);
+                }
+            }
+            ChromeAction::ActivateHint(node_id) => {
+                if let Some(view) = self.panes.get(self.active).map(|pane| pane.view) {
+                    self.hub
+                        .perform_accessibility_action(view, node_id, "click", AccessibilityActionValue::Empty);
+                    self.riptide.page_bridge.hints.cancel();
+                    if self.riptide.modal.mode() == Mode::Hint {
+                        let _ = self.riptide.modal.leave_mode();
+                    }
+                    cx.notify();
+                }
+            }
+            ChromeAction::CloseFloat(id) => {
+                self.riptide.floats.retain(|float| float.id != id);
+                let actions = self.riptide.app.borrow_mut().lua.close_float(id).unwrap_or_default();
+                self.apply_lua_actions(actions, window, cx);
+                self.sync_views(window);
+                cx.notify();
+            }
+            ChromeAction::FocusPanel(id) => {
+                for panel in &mut self.riptide.panels {
+                    panel.is_focused = panel.id == id;
+                }
+                cx.notify();
+            }
+            ChromeAction::ClosePanel(id) => {
+                self.riptide.panels.retain(|panel| panel.id != id);
+                let actions = self.riptide.app.borrow_mut().lua.close_panel(id).unwrap_or_default();
+                self.apply_lua_actions(actions, window, cx);
+                cx.notify();
+            }
+            ChromeAction::SelectPanelLine { panel_id, line } => {
+                if let Some(panel) = self.riptide.panels.iter_mut().find(|p| p.id == panel_id) {
+                    panel.cursor_line = line;
+                }
+                let actions = self
+                    .riptide
+                    .app
+                    .borrow_mut()
+                    .lua
+                    .invoke_panel_key(panel_id, "<Enter>", line)
+                    .unwrap_or_default();
+                self.apply_lua_actions(actions, window, cx);
+                cx.notify();
+            }
+            ChromeAction::SelectOverlayItem { id, index } => self.resolve_select_overlay(id, Some(index), window, cx),
+            ChromeAction::SubmitInputOverlay { id, text } => {
+                self.riptide.input_overlay = None;
+                self.riptide.input_field = None;
+                let actions = self
+                    .riptide
+                    .app
+                    .borrow_mut()
+                    .lua
+                    .resolve_ui_input(id, Some(text))
+                    .unwrap_or_default();
+                self.apply_lua_actions(actions, window, cx);
+                self.focus_pane(self.active, window, cx);
+            }
+            ChromeAction::ToggleFilePickerMark { id, index } => {
+                if let Some(picker) = &mut self.riptide.file_picker
+                    && picker.id == id
+                {
+                    if let Some(pos) = picker.marked.iter().position(|m| *m == index) {
+                        picker.marked.remove(pos);
+                    } else {
+                        picker.marked.push(index);
+                    }
+                    cx.notify();
+                }
+            }
+            ChromeAction::ConfirmFilePicker { id } => self.confirm_file_picker(id, window, cx),
+            ChromeAction::DismissPrompt => self.dismiss_prompt_overlay(window, cx),
+            ChromeAction::OpenBuiltinView(view) => self.open_builtin_view(view, window, cx),
+            ChromeAction::CloseBuiltinView => {
+                self.riptide.builtin_view = None;
+                self.focus_pane(self.active, window, cx);
+            }
+            ChromeAction::TogglePlugin(name) => {
+                let res = self.riptide.app.borrow_mut().lua.reload_plugin(&name);
+                match res {
+                    Ok(actions) => self.apply_lua_actions(actions, window, cx),
+                    Err(error) => self.push_status_message(MessageLevel::Error, "plugins", error.to_string()),
+                }
+                self.open_builtin_view(BuiltinView::Plugins, window, cx);
+            }
+            ChromeAction::ClearMessages => {
+                self.execute_browser_command(BrowserCommand::ClearMessages, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn handle_page_bridge_event(
+        &mut self,
+        event: PageBridgeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PageBridgeEvent::AccessibilityTreeReceived { view, sequence, nodes } => {
+                self.riptide.page_bridge.trees.update_tree(view, nodes, sequence);
+                if self.panes.get(self.active).is_some_and(|pane| pane.view == view)
+                    && let Some(pending) = self.riptide.pending_a11y.take()
+                {
+                    match pending {
+                        PendingA11y::Hint {
+                            group,
+                            target,
+                            rapid,
+                            request_id,
+                        } => self.start_hints_now(group, target, rapid, request_id, window, cx),
+                        PendingA11y::Caret { line } => self.enter_caret_now(line, window, cx),
+                        PendingA11y::FocusInput { count } => self.focus_nth_input(count, window, cx),
+                        PendingA11y::PagingLink { next } => self.follow_paging_link(next, window, cx),
+                    }
+                }
+                cx.notify();
+            }
+            PageBridgeEvent::AccessibilityTreeChanged {
+                view,
+                base_sequence,
+                sequence,
+                delta,
+            } => {
+                if matches!(
+                    self.riptide
+                        .page_bridge
+                        .trees
+                        .apply_delta(view, delta, base_sequence, sequence),
+                    DeltaApplyResult::NeedsFullTree
+                ) {
+                    self.hub.request_accessibility_tree(view);
+                }
+                cx.notify();
+            }
+            PageBridgeEvent::AccessibilityFocusChanged { view: _, node_id: _ } => {}
+            PageBridgeEvent::FaviconChanged { view, favicon } => {
+                if let Some(bitmap) = &favicon
+                    && let Some(image) = convert_favicon_to_render_image(bitmap)
+                {
+                    self.riptide.favicon_cache.insert(view, image);
+                } else {
+                    self.riptide.favicon_cache.remove(&view);
+                }
+                self.riptide.page_bridge.favicons.insert(view, favicon);
+                cx.notify();
+            }
+            PageBridgeEvent::ContentBlockingChanged { view, snapshot } => {
+                self.riptide.page_bridge.content_blocking.insert(view, snapshot);
+                cx.notify();
+            }
+            PageBridgeEvent::LoadStart { view } => {
+                if let Some(index) = self.pane_of(view) {
+                    self.panes[index].state.is_loading = true;
+                }
+                self.emit_lua_event(LuaEvent::LoadStarted, BTreeMap::new(), window, cx);
+                cx.notify();
+            }
+            PageBridgeEvent::LoadFinish { view, url } => {
+                if let Some(index) = self.pane_of(view) {
+                    self.panes[index].state.is_loading = false;
+                }
+                if self.panes.get(self.active).is_some_and(|pane| pane.view == view) {
+                    let (leave_insert, leave_hints, mode_override) = {
+                        let app = self.riptide.app.borrow();
+                        (
+                            app.config.get_bool_for_url("input.insert_mode.leave_on_load", &url),
+                            app.config.get_bool_for_url("hints.leave_on_load", &url),
+                            app.config
+                                .get_for_url("input.mode_override", &url)
+                                .and_then(|v| v.as_str().and_then(Mode::from_name)),
+                        )
+                    };
+                    let mode = self.riptide.modal.mode();
+                    if mode == Mode::Insert && leave_insert {
+                        let _ = self.riptide.modal.leave_mode();
+                        self.handle_mode_transition(Mode::Insert, Mode::Normal, window, cx);
+                    } else if mode == Mode::Hint && leave_hints {
+                        self.riptide.page_bridge.hints.cancel();
+                        let _ = self.riptide.modal.leave_mode();
+                        self.handle_mode_transition(Mode::Hint, Mode::Normal, window, cx);
+                    }
+                    if let Some(override_mode) = mode_override {
+                        let from = self.riptide.modal.mode();
+                        if from != override_mode {
+                            let _ = self.riptide.modal.enter_mode(override_mode);
+                            self.handle_mode_transition(from, override_mode, window, cx);
+                        }
+                    }
+                }
+                let mut fields = BTreeMap::new();
+                fields.insert("url".to_owned(), url);
+                self.emit_lua_event(LuaEvent::LoadFinished, fields, window, cx);
+                cx.notify();
+            }
+            PageBridgeEvent::UrlChanged { view, url } => {
+                if self.panes.get(self.active).is_some_and(|pane| pane.view == view) && self.riptide.last_url != url {
+                    self.riptide.last_url = url.clone();
+                    let mut fields = BTreeMap::new();
+                    fields.insert("url".to_owned(), url);
+                    self.emit_lua_event(LuaEvent::UrlChanged, fields, window, cx);
+                }
+                cx.notify();
+            }
+            PageBridgeEvent::TitleChanged { view: _, title } => {
+                let mut fields = BTreeMap::new();
+                fields.insert("title".to_owned(), title);
+                self.emit_lua_event(LuaEvent::TitleChanged, fields, window, cx);
+                cx.notify();
+            }
+            PageBridgeEvent::NavigationLoadStart { view: _, url: _ }
+            | PageBridgeEvent::NavigationLoadFinish { view: _, url: _ }
+            | PageBridgeEvent::FinishHandlingKeyEvent { .. } => {}
+        }
+    }
+
+    pub(super) fn build_chrome_model(&mut self, _window: &Window, cx: &Context<Self>) -> ChromeModel {
+        let split_root = self.ensure_split_sync();
+        let active_view = self.panes.get(self.active).map(|pane| pane.view).unwrap_or(0);
+        let active_url = self.active_url();
+        let active_title = self.active_title();
+        let active_state = self.panes.get(self.active).map(|pane| pane.state.clone());
+
+        let (config, adblock_enabled, force_dark, lua_widgets) = {
+            let mut app = self.riptide.app.borrow_mut();
+            let cfg = &app.config;
+            let theme = cfg.theme();
+            let tab_show = if self.riptide.is_switching_tabs && cfg.tab_show() == TabShow::Switching {
+                TabShow::Switching
+            } else {
+                cfg.tab_show()
+            };
+            let title_format = cfg.get_str("tabs.title.format").to_owned();
+            let widgets = cfg.statusbar_widgets().to_vec();
+            let chrome_cfg = ChromeConfig {
+                theme,
+                tab_position: cfg.tab_position(),
+                tab_show,
+                tab_title_format: title_format,
+                sidebar_width: cfg.tab_width() as f32,
+                sidebar_collapsed: self.riptide.sidebar_collapsed,
+                compact: self.riptide.compact,
+                is_fullscreen: self.is_fullscreen(),
+                is_switching_tabs: self.riptide.is_switching_tabs,
+                split_gap: crate::ui::theme::PANE_GAP,
+                statusbar_position: cfg.statusbar_position(),
+                statusbar_show: cfg.statusbar_show(),
+                statusbar_widgets: widgets.clone(),
+                overlay_position: cfg.overlay_position(),
+                overlay_width: cfg.overlay_width() as f32,
+                prompt_position: cfg.prompt_position(),
+            };
+            let adblock = cfg.get_bool_for_url("content.blocking.enabled", &active_url);
+            let dark = cfg.get_bool_for_url("colors.webpage.darkmode.enabled", &active_url);
+            let mut lua_widgets = BTreeMap::new();
+            for spec in &widgets {
+                if let Some(name) = spec.strip_prefix("lua:")
+                    && let Some(rendered) = app.lua.eval_statusbar_widget(name)
+                {
+                    lua_widgets.insert(name.to_owned(), rendered);
+                }
+            }
+            (chrome_cfg, adblock, dark, lua_widgets)
+        };
+
+        let tabs: Vec<TabSummary> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| TabSummary {
+                index,
+                view: pane.view,
+                title: pane.state.title.clone(),
+                url: pane.state.url.clone(),
+                is_active: index == self.active,
+                is_pinned: pane.is_pinned,
+                is_loading: pane.state.is_loading,
+                is_muted: pane.is_muted,
+                is_playing_audio: pane.is_playing_audio,
+                is_private: self.is_private,
+                has_error: false,
+                is_asking: false,
+                blocked_count: self.riptide.page_bridge.blocked_count(pane.view),
+                zoom_percent: (pane.state.zoom_level * 100.0).round() as u32,
+                workspace_id: pane.workspace_id,
+                favicon: self.riptide.page_bridge.favicon(pane.view).cloned(),
+            })
+            .collect();
+
+        let statusbar = StatusbarData {
+            status_message: self.riptide.status_message.as_ref().map(|(msg, _)| msg.clone()),
+            hovered_url: self.hovered_link_for(active_view).map(str::to_owned),
+            active_url: active_url.clone(),
+            active_title,
+            has_error: false,
+            recording_macro: self.riptide.modal.recording_register(),
+            count: None,
+            partial_keys: self.riptide.modal.pending_keypress_display(),
+            downloads_text: self.downloads_summary(),
+            blocked_count: self.riptide.page_bridge.blocked_count(active_view),
+            is_muted: self.panes.get(self.active).is_some_and(|pane| pane.is_muted),
+            is_playing_audio: self.panes.get(self.active).is_some_and(|pane| pane.is_playing_audio),
+            is_sharing: false,
+            zoom_percent: active_state
+                .as_ref()
+                .map_or(100, |state| (state.zoom_level * 100.0).round() as u32),
+            search_match: self.find_match_summary(active_view),
+            scroll_percent: None,
+            can_go_back: active_state.as_ref().is_some_and(|state| state.can_navigate_back),
+            can_go_forward: active_state.as_ref().is_some_and(|state| state.can_navigate_forward),
+            active_tab_index: self.active,
+            total_tabs: self.panes.len(),
+            load_progress: None,
+            is_loading: active_state.as_ref().is_some_and(|state| state.is_loading),
+            clock_override: None,
+            tz_offset_secs: 0,
+            lua_widgets,
+        };
+
+        let command_overlay = self.riptide.command_field.as_ref().map(|field| CommandOverlayState {
+            prefix: self.riptide.command_prefix.clone(),
+            prompt_hint: if self.riptide.command_is_search {
+                Some("Incremental search".to_owned())
+            } else {
+                None
+            },
+            field: field.clone(),
+            query: field.read(cx).text.clone(),
+            items: self.riptide.completion_state.items.clone(),
+            selected: self.riptide.completion_state.selected.unwrap_or(0),
+            multi_select: false,
+            max_visible_rows: 12,
+        });
+
+        let hint_badges = if self.riptide.page_bridge.hints.is_active() {
+            self.riptide.page_bridge.hints.badges()
+        } else {
+            Vec::new()
+        };
+        let caret = if self.riptide.page_bridge.caret.is_active() {
+            self.riptide
+                .page_bridge
+                .trees
+                .tree(active_view)
+                .map(|tree| self.riptide.page_bridge.caret.overlay(tree))
+        } else {
+            None
+        };
+
+        ChromeModel {
+            config,
+            mode: self.riptide.modal.mode(),
+            is_private: self.is_private,
+            can_go_back: active_state.as_ref().is_some_and(|state| state.can_navigate_back),
+            can_go_forward: active_state.as_ref().is_some_and(|state| state.can_navigate_forward),
+            adblock_enabled,
+            force_dark,
+            workspaces: self.riptide.workspaces.clone(),
+            active_workspace_id: Some(self.riptide.active_workspace_id),
+            tabs,
+            favicon_cache: self.riptide.favicon_cache.clone(),
+            location_field: self.omnibox_location_field(),
+            location_bounds: Some(self.omnibox.location_bounds.clone()),
+            split_root,
+            active_view,
+            page_bounds: None,
+            statusbar,
+            command_overlay,
+            keyhint_prefix: self.riptide.modal.pending_keypress_display(),
+            keyhints: self.riptide.modal.keyhint_entries().to_vec(),
+            hint_badges,
+            caret,
+            floats: self.riptide.floats.clone(),
+            panels: self.riptide.panels.clone(),
+            select_overlay: self.riptide.select_overlay.clone(),
+            input_overlay: self.riptide.input_overlay.clone(),
+            input_field: self.riptide.input_field.clone(),
+            file_picker: self.riptide.file_picker.clone(),
+            builtin_view: self.riptide.builtin_view.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::CssRect;
+    use crate::modal::RiptideKey;
+    use crate::page_bridge::a11y::{
+        A11yTree, AccessibilityNodeData, AccessibilityNodeDetails, AccessibilityTextGeometry,
+    };
+
+    fn temp_basedir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("coccinel-riptide-int-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("config")).unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loads_riptide_config_precedence_lua_and_plugin() {
+        let basedir = temp_basedir("config-lua");
+        let plugin_dir = basedir.join("plugins").join("demo");
+        fs::create_dir_all(plugin_dir.join("lua/demo")).unwrap();
+        fs::write(
+            plugin_dir.join("riptide-plugin.toml"),
+            "name = \"demo\"\ndescription = \"Demo plugin\"\n",
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("lua/demo/init.lua"),
+            "local M = {}\nfunction M.setup()\n  rt.command('demo-hello', function() rt.notify('hi') end, { desc = 'Say hello' })\nend\nreturn M\n",
+        )
+        .unwrap();
+
+        fs::write(
+            basedir.join("config/autoconfig.toml"),
+            "\"tabs.width\" = 180\n\"ui.theme\" = \"nord\"\n",
+        )
+        .unwrap();
+        fs::write(basedir.join("config/config.toml"), "\"tabs.width\" = 240\n").unwrap();
+        fs::write(
+            basedir.join("config/config.lua"),
+            "c.ui.theme = 'catppuccin'\nrt.bind('ge', 'demo-hello', 'normal')\n",
+        )
+        .unwrap();
+        fs::write(
+            basedir.join("config/plugins.toml"),
+            format!("[[plugin]]\nname = \"demo\"\ndir = \"{}\"\n", plugin_dir.display()),
+        )
+        .unwrap();
+
+        let cli = CliOptions {
+            basedir: Some(basedir.clone()),
+            ..CliOptions::default()
+        };
+        let app = init_app_runtime(&cli).expect("init_app_runtime succeeds");
+        let runtime = app.borrow();
+        // config.toml overrides autoconfig.toml; config.lua overrides both.
+        assert_eq!(runtime.config.tab_width(), 240);
+        assert_eq!(runtime.config.theme_name(), "catppuccin");
+        assert!(runtime.lua.has_command("demo-hello"));
+        assert!(
+            runtime
+                .lua_bindings
+                .iter()
+                .any(|(mode, keys, cmd, _, _)| *mode == Mode::Normal && keys == "ge" && cmd == "demo-hello")
+        );
+
+        let mut modal = ModalEngine::new();
+        runtime.sync_modal(&mut modal);
+        assert!(modal.commands().get_meta("demo-hello").is_some());
+        drop(runtime);
+        let _ = fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn modal_transitions_including_passthrough_and_macros() {
+        let basedir = temp_basedir("modal");
+        let cli = CliOptions {
+            basedir: Some(basedir.clone()),
+            ..CliOptions::default()
+        };
+        let app = init_app_runtime(&cli).expect("init runtime");
+        let cfg = &app.borrow().config;
+        let mut modal = ModalEngine::new();
+
+        // Enter Insert and leave with Escape.
+        assert!(matches!(
+            modal.handle_key(RiptideKey::from_char('i'), "https://example.com", cfg),
+            ModalOutcome::ModeChanged {
+                from: Mode::Normal,
+                to: Mode::Insert
+            }
+        ));
+        assert_eq!(
+            modal.handle_key(RiptideKey::from_char('a'), "https://example.com", cfg),
+            ModalOutcome::ForwardToPage
+        );
+        assert!(matches!(
+            modal.handle_key(parse_key("<Escape>").unwrap(), "https://example.com", cfg),
+            ModalOutcome::ModeChanged {
+                from: Mode::Insert,
+                to: Mode::Normal
+            }
+        ));
+
+        // Passthrough forwards ordinary keys AND Ctrl shortcuts; only Shift-Escape exits.
+        assert!(matches!(
+            modal.handle_key(parse_key("<Ctrl-v>").unwrap(), "https://example.com", cfg),
+            ModalOutcome::ModeChanged {
+                from: Mode::Normal,
+                to: Mode::Passthrough
+            }
+        ));
+        assert_eq!(
+            modal.handle_key(parse_key("<Ctrl-w>").unwrap(), "https://example.com", cfg),
+            ModalOutcome::ForwardToPage
+        );
+        assert_eq!(
+            modal.handle_key(parse_key("<Escape>").unwrap(), "https://example.com", cfg),
+            ModalOutcome::ForwardToPage
+        );
+        assert!(matches!(
+            modal.handle_key(parse_key("<Shift-Escape>").unwrap(), "https://example.com", cfg),
+            ModalOutcome::ModeChanged {
+                from: Mode::Passthrough,
+                to: Mode::Normal
+            }
+        ));
+
+        // Enter Command mode with ':'.
+        assert!(matches!(
+            modal.handle_key(RiptideKey::from_char(':'), "https://example.com", cfg),
+            ModalOutcome::EnterCommand { .. }
+        ));
+        let _ = modal.leave_mode();
+
+        // Enter Caret mode with 'v' and leave.
+        assert!(matches!(
+            modal.handle_key(RiptideKey::from_char('v'), "https://example.com", cfg),
+            ModalOutcome::ModeChanged {
+                from: Mode::Normal,
+                to: Mode::Caret
+            }
+        ));
+        let _ = modal.leave_mode();
+
+        // Enter Hint mode with 'f'.
+        assert!(matches!(
+            modal.handle_key(RiptideKey::from_char('f'), "https://example.com", cfg),
+            ModalOutcome::Run(_)
+        ));
+        let _ = modal.leave_mode();
+
+        // SetMark / JumpMark flow.
+        assert!(matches!(
+            modal.handle_key(RiptideKey::from_char('`'), "https://example.com", cfg),
+            ModalOutcome::ModeChanged { to: Mode::SetMark, .. }
+        ));
+        assert_eq!(
+            modal.handle_key(RiptideKey::from_char('a'), "https://example.com", cfg),
+            ModalOutcome::MarkSet('a')
+        );
+        assert!(matches!(
+            modal.handle_key(RiptideKey::from_char('\''), "https://example.com", cfg),
+            ModalOutcome::ModeChanged { to: Mode::JumpMark, .. }
+        ));
+        assert_eq!(
+            modal.handle_key(RiptideKey::from_char('a'), "https://example.com", cfg),
+            ModalOutcome::MarkJump('a')
+        );
+
+        // Macro record / stop / replay.
+        assert!(matches!(
+            modal.handle_key(RiptideKey::from_char('q'), "https://example.com", cfg),
+            ModalOutcome::ModeChanged {
+                to: Mode::RecordMacro,
+                ..
+            }
+        ));
+        assert_eq!(
+            modal.handle_key(RiptideKey::from_char('r'), "https://example.com", cfg),
+            ModalOutcome::MacroStart('r')
+        );
+        let _ = modal.handle_key(RiptideKey::from_char('j'), "https://example.com", cfg);
+        assert_eq!(
+            modal.handle_key(RiptideKey::from_char('q'), "https://example.com", cfg),
+            ModalOutcome::MacroStop('r')
+        );
+        let replayed = modal
+            .replay_macro('r', "https://example.com", cfg)
+            .expect("macro replays");
+        assert!(!replayed.is_empty());
+
+        let _ = fs::remove_dir_all(&basedir);
+    }
+
+    #[test]
+    fn hints_and_caret_integrate_over_a11y_tree_and_settings_sync() {
+        let mut tree = A11yTree::default();
+        tree.update_tree(
+            vec![
+                AccessibilityNodeData {
+                    id: 1,
+                    parent_id: -1,
+                    child_ids: vec![2, 3],
+                    role: "document".to_owned(),
+                    name: "Doc".to_owned(),
+                    bounds: crate::types::Rect {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    },
+                    ..AccessibilityNodeData::default()
+                },
+                AccessibilityNodeData {
+                    id: 2,
+                    parent_id: 1,
+                    role: "link".to_owned(),
+                    name: "Example".to_owned(),
+                    bounds: crate::types::Rect {
+                        x: 10,
+                        y: 10,
+                        width: 100,
+                        height: 20,
+                    },
+                    details: Some(AccessibilityNodeDetails {
+                        url: "https://example.com/?utm_source=test&id=42".to_owned(),
+                        ..AccessibilityNodeDetails::default()
+                    }),
+                    ..AccessibilityNodeData::default()
+                },
+                AccessibilityNodeData {
+                    id: 3,
+                    parent_id: 1,
+                    role: "text leaf".to_owned(),
+                    name: "hello world".to_owned(),
+                    bounds: crate::types::Rect {
+                        x: 10,
+                        y: 40,
+                        width: 200,
+                        height: 20,
+                    },
+                    text_geometry: Some(AccessibilityTextGeometry::from_lines(
+                        &[0],
+                        &[0],
+                        &[16],
+                        &[200],
+                        &[
+                            (0, 0),
+                            (10, 0),
+                            (20, 0),
+                            (30, 0),
+                            (40, 0),
+                            (50, 0),
+                            (60, 0),
+                            (70, 0),
+                            (80, 0),
+                            (90, 0),
+                            (100, 0),
+                            (110, 0),
+                        ],
+                    )),
+                    ..AccessibilityNodeData::default()
+                },
+            ],
+            1,
+        );
+
+        let viewport = CssRect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut session = HintsSession::start(
+            &tree,
+            viewport,
+            HintGroup::Links,
+            HintTarget::Yank,
+            false,
+            HintsConfig::default(),
+        );
+        assert!(session.is_active());
+        let label = session.badges()[0].label.clone();
+        let mut last = HintKeyOutcome::Updated;
+        for ch in label.chars() {
+            last = session.handle_char(ch, 100);
+        }
+        match last {
+            HintKeyOutcome::Resolved(HintResolution::Yank(url, _)) => {
+                assert_eq!(
+                    strip_ignored_params(&url, &["utm_*".to_owned()]),
+                    "https://example.com/?id=42"
+                );
+            }
+            other => panic!("expected yank resolution, got {other:?}"),
+        }
+
+        // Caret mode motion & visual selection yank.
+        let mut bridge = PageBridgeState::new();
+        assert!(bridge.caret.enter(&tree, viewport).is_some());
+        bridge.caret.toggle_selection();
+        let _ = bridge.caret.move_caret(&tree, CaretMotion::WordForward, 1, viewport);
+        assert!(!bridge.caret.selected_text(&tree).is_empty());
+
+        // EngineSettingsSync reacts to adblock and darkmode toggles.
+        let basedir = temp_basedir("sync");
+        let mut config = Config::new(ConfigPaths::resolve(Some(&basedir)));
+        let empty = BTreeMap::new();
+        let _ = bridge.settings_sync.build_full_patch(&config, &empty);
+        config
+            .set("content.blocking.enabled", SettingValue::Bool(false), None)
+            .unwrap();
+        config
+            .set("colors.webpage.darkmode.enabled", SettingValue::Bool(true), None)
+            .unwrap();
+        config
+            .set_for_pattern(
+                "colors.webpage.darkmode.enabled",
+                SettingValue::Bool(false),
+                "https://light.example/*",
+            )
+            .unwrap();
+        let patch = bridge.settings_sync.build_full_patch(&config, &empty);
+        let json = patch.settings_json_changes.unwrap_or_default();
+        assert!(json.contains("contentBlockers"));
+        assert!(json.contains("enableForceDark"));
+        let _ = fs::remove_dir_all(&basedir);
+    }
+}

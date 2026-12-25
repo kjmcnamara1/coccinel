@@ -14,11 +14,21 @@ actions!(
         TogglePalette,
         EditLocation,
         ToggleSplit,
+        ToggleCompact,
         FocusOtherPane,
         GoBack,
         GoForward,
         Reload,
-        Quit
+        Quit,
+        CommandConfirm,
+        CommandDismiss,
+        CommandNext,
+        CommandPrev,
+        CommandToggleMark,
+        CommandHistoryPrev,
+        CommandHistoryNext,
+        InputConfirm,
+        InputDismiss
     ]
 );
 
@@ -34,16 +44,23 @@ pub(super) fn bind_keys(cx: &mut App) {
     super::dialogs::bind_keys(cx);
     super::interaction::bind_keys(cx);
     super::omnibox::bind_keys(cx);
+    let browser = Some("Browser");
     let palette = Some("Palette");
+    let location = Some("LocationField");
+    let command = Some("CommandOverlay");
+    let input = Some("InputOverlay");
     cx.bind_keys([
-        KeyBinding::new("ctrl-k", TogglePalette, None),
-        KeyBinding::new("ctrl-l", EditLocation, None),
-        KeyBinding::new("ctrl-\\", ToggleSplit, None),
-        KeyBinding::new("ctrl-`", FocusOtherPane, None),
-        KeyBinding::new("alt-left", GoBack, None),
-        KeyBinding::new("alt-right", GoForward, None),
-        KeyBinding::new("ctrl-r", Reload, None),
-        KeyBinding::new("ctrl-q", Quit, None),
+        // Non-conflicting browser shortcuts disabled in Passthrough mode.
+        KeyBinding::new("ctrl-shift-p", TogglePalette, browser),
+        KeyBinding::new("ctrl-shift-l", EditLocation, browser),
+        KeyBinding::new("ctrl-\\", ToggleSplit, browser),
+        KeyBinding::new("ctrl-shift-b", ToggleCompact, browser),
+        KeyBinding::new("ctrl-`", FocusOtherPane, browser),
+        KeyBinding::new("alt-left", GoBack, browser),
+        KeyBinding::new("alt-right", GoForward, browser),
+        KeyBinding::new("ctrl-r", Reload, browser),
+        KeyBinding::new("ctrl-q", Quit, browser),
+        // Palette text editing and navigation.
         KeyBinding::new("backspace", Backspace, palette),
         KeyBinding::new("delete", Delete, palette),
         KeyBinding::new("left", Left, palette),
@@ -58,5 +75,57 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", Next, palette),
         KeyBinding::new("enter", Confirm, palette),
         KeyBinding::new("escape", Dismiss, palette),
+        // LocationField editing and suggestions.
+        KeyBinding::new("backspace", Backspace, location),
+        KeyBinding::new("delete", Delete, location),
+        KeyBinding::new("left", Left, location),
+        KeyBinding::new("right", Right, location),
+        KeyBinding::new("home", Home, location),
+        KeyBinding::new("end", End, location),
+        KeyBinding::new("ctrl-a", SelectAll, location),
+        KeyBinding::new("ctrl-c", Copy, location),
+        KeyBinding::new("ctrl-x", Cut, location),
+        KeyBinding::new("ctrl-v", Paste, location),
+        KeyBinding::new("up", Previous, location),
+        KeyBinding::new("down", Next, location),
+        KeyBinding::new("enter", Confirm, location),
+        KeyBinding::new("escape", Dismiss, location),
+        // CommandOverlay editing and completion navigation.
+        KeyBinding::new("backspace", Backspace, command),
+        KeyBinding::new("delete", Delete, command),
+        KeyBinding::new("left", Left, command),
+        KeyBinding::new("right", Right, command),
+        KeyBinding::new("home", Home, command),
+        KeyBinding::new("end", End, command),
+        KeyBinding::new("ctrl-a", SelectAll, command),
+        KeyBinding::new("ctrl-c", Copy, command),
+        KeyBinding::new("ctrl-x", Cut, command),
+        KeyBinding::new("ctrl-v", Paste, command),
+        KeyBinding::new("enter", CommandConfirm, command),
+        KeyBinding::new("escape", CommandDismiss, command),
+        KeyBinding::new("down", CommandNext, command),
+        KeyBinding::new("tab", CommandNext, command),
+        KeyBinding::new("ctrl-n", CommandNext, command),
+        KeyBinding::new("ctrl-j", CommandNext, command),
+        KeyBinding::new("up", CommandPrev, command),
+        KeyBinding::new("shift-tab", CommandPrev, command),
+        KeyBinding::new("ctrl-p", CommandPrev, command),
+        KeyBinding::new("ctrl-k", CommandPrev, command),
+        KeyBinding::new("ctrl-space", CommandToggleMark, command),
+        KeyBinding::new("alt-p", CommandHistoryPrev, command),
+        KeyBinding::new("alt-n", CommandHistoryNext, command),
+        // InputOverlay editing and submit/cancel.
+        KeyBinding::new("backspace", Backspace, input),
+        KeyBinding::new("delete", Delete, input),
+        KeyBinding::new("left", Left, input),
+        KeyBinding::new("right", Right, input),
+        KeyBinding::new("home", Home, input),
+        KeyBinding::new("end", End, input),
+        KeyBinding::new("ctrl-a", SelectAll, input),
+        KeyBinding::new("ctrl-c", Copy, input),
+        KeyBinding::new("ctrl-x", Cut, input),
+        KeyBinding::new("ctrl-v", Paste, input),
+        KeyBinding::new("enter", InputConfirm, input),
+        KeyBinding::new("escape", InputDismiss, input),
     ]);
 }

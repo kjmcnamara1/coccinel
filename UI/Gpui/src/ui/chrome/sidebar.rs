@@ -238,8 +238,11 @@ pub fn render_url_pill<S: 'static>(
     let radius = theme.tab_radius.max(6.0);
 
     if let Some(field) = &model.location_field {
+        let bounds_cell = model.location_bounds.clone();
         return div()
             .id("chrome-url-pill-editing")
+            .key_context("LocationField")
+            .relative()
             .flex()
             .flex_1()
             .min_w_0()
@@ -250,6 +253,11 @@ pub fn render_url_pill<S: 'static>(
             .bg(color(theme.field_bg))
             .border_1()
             .border_color(color(theme.field_focus_border))
+            .children(bounds_cell.map(|cell| {
+                gpui::canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| ())
+                    .absolute()
+                    .size_full()
+            }))
             .child(div().flex_1().min_w_0().child(field.clone()))
             .into_any_element();
     }

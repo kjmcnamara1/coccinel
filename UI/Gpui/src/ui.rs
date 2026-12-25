@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The window: a chrome bar, one or two panes that are holes for the pages underneath, and the command palette.
+//! The window: modern Zen/Riptide chrome, split panes for the pages underneath, modal input, and overlays.
 
 mod chrome;
 mod dialogs;
@@ -14,12 +14,15 @@ mod omnibox;
 mod page_input;
 mod palette;
 mod pane;
+mod riptide;
 mod tabs;
 mod text_field;
 mod theme;
+#[allow(dead_code)]
 mod toolbar;
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,8 +32,9 @@ use futures::channel::mpsc;
 use gpui::prelude::*;
 use gpui::{Context, Window, div, px, rgb};
 
+use crate::config::CliOptions;
+use crate::contract::{LuaEvent, Mode, OpenTarget};
 use crate::hub::{Hub, HubConfig, HubEvent, Opening};
-use crate::input;
 use crate::page_surface::{PageCompositor, probe_gpu};
 use keys::*;
 use palette::Palette;
@@ -39,54 +43,34 @@ use theme::*;
 
 const BLANK_PAGE: &str = "about:blank";
 
-struct Options {
-    hub: HubConfig,
-    uses_cpu_frames: bool,
-    urls: Vec<String>,
-}
-
-impl Options {
-    fn from_command_line() -> anyhow::Result<Self> {
-        let mut hub_path = std::env::var_os("COCCINEL_HUB").map(Into::into);
-        let mut profile = None;
-        let mut uses_cpu_frames = false;
-        let mut urls = Vec::new();
-        let mut extra_arguments = Vec::new();
-        let mut is_past_separator = false;
-
-        let mut arguments = std::env::args().skip(1);
-        while let Some(argument) = arguments.next() {
-            match argument.as_str() {
-                _ if is_past_separator && argument.starts_with('-') => extra_arguments.push(argument),
-                "--" => is_past_separator = true,
-                "--hub" => hub_path = Some(arguments.next().context("--hub needs a path")?.into()),
-                "--profile" => profile = Some(arguments.next().context("--profile needs a directory")?.into()),
-                "--cpu-frames" => uses_cpu_frames = true,
-                _ if argument.starts_with('-') => anyhow::bail!("unknown option {argument}"),
-                _ => urls.push(input::url_from_text(&argument).unwrap_or_else(|| input::search_url(&argument))),
-            }
-        }
-        anyhow::ensure!(urls.len() <= 2, "there are two panes at most");
-        if urls.is_empty() {
-            urls.push(BLANK_PAGE.to_owned());
-        }
-        Ok(Self {
-            hub: HubConfig {
-                hub_path: hub_path.context("pass --hub or set COCCINEL_HUB to the path of the Hub")?,
-                profile,
-                gpu: probe_gpu(),
-                extra_arguments,
-            },
-            uses_cpu_frames,
-            urls,
-        })
-    }
-}
-
 pub fn run() -> anyhow::Result<()> {
-    let options = Options::from_command_line()?;
+    let cli = CliOptions::from_env()?;
+    if cli.show_paths {
+        print!("{}", cli.config_paths().format_paths());
+        return Ok(());
+    }
+    if cli.show_lua_types {
+        print!("{}", riptide::generate_lua_types_for_cli());
+        return Ok(());
+    }
+
+    let app = riptide::init_app_runtime(&cli)?;
+    let startup_urls = riptide::resolve_startup_urls(&app, &cli);
+    let is_private = cli.target == Some(OpenTarget::Private);
+    let profile = cli
+        .profile
+        .or_else(|| cli.basedir.as_ref().map(|dir| dir.join("profile")));
+    let hub_config = HubConfig {
+        hub_path: cli
+            .hub_path
+            .context("pass --hub or set COCCINEL_HUB to the path of the Hub")?,
+        profile,
+        gpu: probe_gpu(),
+        extra_arguments: cli.extra_hub_args,
+    };
+
     let (sender, events) = mpsc::unbounded();
-    let hub = Hub::spawn(options.hub, sender)?;
+    let hub = Hub::spawn(hub_config, sender)?;
 
     let failure = Rc::new(Cell::new(None));
     gpui_platform::application().run({
@@ -94,8 +78,8 @@ pub fn run() -> anyhow::Result<()> {
         let hub = hub.clone();
         move |cx| {
             bind_keys(cx);
-            let urls = options.urls.into_iter().map(Opening::Url).collect();
-            let window = tabs::open_window(hub, options.uses_cpu_frames, false, urls, cx);
+            let urls = startup_urls.into_iter().map(Opening::Url).collect();
+            let window = tabs::open_window(hub, cli.uses_cpu_frames, false, is_private, urls, cx);
             cx.spawn(async move |cx| match window.await {
                 Ok(()) => tabs::route_events(events, cx).await,
                 Err(error) => {
@@ -115,6 +99,7 @@ pub fn run() -> anyhow::Result<()> {
 struct Shell {
     hub: Hub,
     uses_cpu_frames: bool,
+    pub(super) is_private: bool,
     compositor: Option<PageCompositor>,
     /// The tabs of the window, in the order of the strip. One shows, or two while the window is split.
     panes: Vec<Pane>,
@@ -130,13 +115,15 @@ struct Shell {
     interaction: interaction::Interaction,
     dialogs: dialogs::Dialogs,
     omnibox: omnibox::OmniboxState,
+    pub(super) riptide: riptide::RiptideState,
 }
 
 impl Shell {
-    fn new(hub: Hub, uses_cpu_frames: bool) -> Self {
+    fn new(hub: Hub, uses_cpu_frames: bool, is_private: bool) -> Self {
         Self {
             hub,
             uses_cpu_frames,
+            is_private,
             compositor: None,
             panes: Vec::new(),
             is_split: false,
@@ -149,6 +136,7 @@ impl Shell {
             interaction: Default::default(),
             dialogs: Default::default(),
             omnibox: Default::default(),
+            riptide: riptide::RiptideState::new(),
         }
     }
 
@@ -159,6 +147,10 @@ impl Shell {
 
         // The page surfaces are children of the window's, so they have to go first.
         cx.on_app_quit(|shell, _| {
+            shell.auto_save_session_if_enabled(false);
+            let mut app = shell.riptide.app.borrow_mut();
+            let _ = app.lua.emit_event(LuaEvent::Quit, BTreeMap::new());
+            drop(app);
             shell.panes.clear();
             shell.compositor = None;
             async {}
@@ -171,7 +163,24 @@ impl Shell {
         });
 
         self.open_first_tabs(urls, window, cx)?;
+        self.run_startup_hooks(window, cx);
         cx.observe_window_activation(window, |shell, window, _| shell.sync_views(window))
+            .detach();
+
+        // 50 ms ticker for smooth scrolling, modal/hint timeouts, Lua timers/async, config watch, and autosave.
+        let ticker_shell = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    let ok = cx
+                        .update(|window, cx| ticker_shell.update(cx, |shell, cx| shell.pump_riptide_tick(window, cx)))
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
             .detach();
 
         if std::env::var("COCCINEL_TRACE").is_ok_and(|value| value == "1") {
@@ -203,7 +212,7 @@ impl Shell {
             HubEvent::Dialogs(event) => self.handle_dialogs_event(event, window, cx),
             HubEvent::Interaction(event) => self.handle_interaction_event(event, window, cx),
             HubEvent::Omnibox(event) => self.handle_omnibox_event(event, window, cx),
-            HubEvent::PageBridge(_) => {}
+            HubEvent::PageBridge(event) => self.handle_page_bridge_event(event, window, cx),
             HubEvent::Disconnected => cx.quit(),
         }
     }
@@ -215,39 +224,50 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .text_size(px(13.0))
-            .text_color(rgb(TEXT));
-        let Some(active) = self.panes.get(self.active) else {
-            return root.bg(rgb(PAGE));
-        };
-        let state = active.state.clone();
-        window.set_window_title(if state.title.is_empty() {
-            &state.url
+        if let Some(active) = self.panes.get(self.active) {
+            let state = &active.state;
+            window.set_window_title(if state.title.is_empty() {
+                &state.url
+            } else {
+                &state.title
+            });
         } else {
-            &state.title
-        });
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(PAGE))
+                .text_size(px(13.0))
+                .text_color(rgb(TEXT));
+        }
 
-        // Whole pixels, so that no gap shows between the chrome and the page surfaces, which only have whole positions.
-        let left_width = ((window.viewport_size().width - px(PANE_GAP)) / 2.0).floor();
-        let panes = div().flex().flex_1().min_h_0();
-        let panes = if let Some([left, right]) = self.split_panes() {
-            panes
-                .child(self.render_pane(left, cx).flex_none().w(left_width))
-                .child(div().flex_none().w(px(PANE_GAP)).h_full().bg(rgb(STRIP)))
-                .child(self.render_pane(right, cx).flex_1())
+        let model = self.build_chrome_model(window, cx);
+        let root_context = if self.riptide.modal.mode() == Mode::Passthrough {
+            "Passthrough"
         } else {
-            panes.child(self.render_pane(self.active, cx).flex_1())
+            "Browser"
         };
+        let root = chrome::render_chrome_shell_with_state(
+            &model,
+            window,
+            cx,
+            |view, cx| {
+                if let Some(index) = self.pane_of(view) {
+                    self.render_pane(index, cx).into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            },
+            |shell, action, window, cx| shell.handle_chrome_action(action, window, cx),
+        )
+        .key_context(root_context);
 
         let root = self.on_tabs_actions(root, cx);
         let root = self.on_dialogs_actions(root, cx);
         let root = self.on_interaction_actions(root, cx);
         let root = self.on_omnibox_actions(root, cx);
+        let root = self.on_riptide_actions(root, cx);
         root.on_action(cx.listener(|shell, _: &TogglePalette, window, cx| shell.toggle_palette(window, cx)))
             .on_action(cx.listener(|shell, _: &EditLocation, window, cx| shell.edit_location(window, cx)))
             .on_action(cx.listener(|shell, _: &ToggleSplit, window, cx| shell.toggle_split(window, cx)))
@@ -256,11 +276,6 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &GoForward, window, cx| shell.go_forward(window, cx)))
             .on_action(cx.listener(|shell, _: &Reload, window, cx| shell.reload(window, cx)))
             .on_action(cx.listener(|shell, _: &Quit, window, cx| shell.quit(window, cx)))
-            .when(!self.hides_chrome(), |root| {
-                root.children(self.render_tab_strip(window, cx))
-                    .child(self.render_toolbar(&state, cx))
-            })
-            .child(panes)
             .children(self.render_dialogs(window, cx))
             .children(self.render_interaction_overlays(window, cx))
             .children(self.render_omnibox_overlays(window, cx))

@@ -20,6 +20,7 @@ mod splits;
 mod statusbar;
 mod topbar;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -129,6 +130,7 @@ pub struct ChromeModel {
     pub tabs: Vec<TabSummary>,
     pub favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub location_field: Option<Entity<TextField>>,
+    pub location_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     pub split_root: SplitNode,
     pub active_view: ViewId,
     pub page_bounds: Option<Bounds<Pixels>>,

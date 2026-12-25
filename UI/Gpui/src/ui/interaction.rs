@@ -42,17 +42,18 @@ actions!(
 );
 
 pub(super) fn bind_keys(cx: &mut App) {
+    let browser = Some("Browser");
     let find_bar = Some("FindBar");
     let menu = Some("ContextMenu");
     cx.bind_keys([
-        KeyBinding::new("ctrl-f", FindInPage, None),
-        KeyBinding::new("f3", FindNext, None),
-        KeyBinding::new("shift-f3", FindPrevious, None),
-        KeyBinding::new("ctrl-=", ZoomIn, None),
-        KeyBinding::new("ctrl-+", ZoomIn, None),
-        KeyBinding::new("ctrl--", ZoomOut, None),
-        KeyBinding::new("ctrl-0", ResetZoom, None),
-        KeyBinding::new("f11", ToggleFullscreen, None),
+        KeyBinding::new("ctrl-shift-f", FindInPage, browser),
+        KeyBinding::new("f3", FindNext, browser),
+        KeyBinding::new("shift-f3", FindPrevious, browser),
+        KeyBinding::new("ctrl-=", ZoomIn, browser),
+        KeyBinding::new("ctrl-+", ZoomIn, browser),
+        KeyBinding::new("ctrl--", ZoomOut, browser),
+        KeyBinding::new("ctrl-0", ResetZoom, browser),
+        KeyBinding::new("f11", ToggleFullscreen, browser),
         KeyBinding::new("enter", FindNext, find_bar),
         KeyBinding::new("shift-enter", FindPrevious, find_bar),
         KeyBinding::new("escape", EndFind, find_bar),
@@ -248,8 +249,35 @@ impl Shell {
     }
 
     /// Whether the tab strip and the toolbar are hidden.
+    #[allow(dead_code)]
     pub(super) fn hides_chrome(&self) -> bool {
         self.interaction.fullscreen.is_some()
+    }
+
+    pub(super) fn is_fullscreen(&self) -> bool {
+        self.interaction.fullscreen.is_some()
+    }
+
+    pub(super) fn hovered_link_for(&self, view: ViewId) -> Option<&str> {
+        self.interaction
+            .hovered_link
+            .as_ref()
+            .filter(|(v, _)| *v == view)
+            .map(|(_, url)| url.as_str())
+    }
+
+    pub(super) fn find_match_summary(&self, view: ViewId) -> Option<(usize, usize)> {
+        let find = self.interaction.find.as_ref().filter(|find| find.view == view)?;
+        let (current, total) = find.result?;
+        Some((current, total?))
+    }
+
+    pub(super) fn set_fullscreen(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if enable && self.interaction.fullscreen.is_none() {
+            self.toggle_fullscreen(window, cx);
+        } else if !enable && self.interaction.fullscreen.is_some() {
+            self.leave_fullscreen(true, window, cx);
+        }
     }
 
     /// Leaves fullscreen; a page that is fullscreen is told to leave it unless it is what asked to.
@@ -267,7 +295,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.interaction.fullscreen.is_some() {
             self.leave_fullscreen(true, window, cx);
         } else {
@@ -391,7 +419,7 @@ impl Shell {
         }
     }
 
-    fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
@@ -466,7 +494,10 @@ impl Shell {
 
     pub(super) fn on_interaction_actions(&self, root: Div, cx: &Context<Self>) -> Div {
         root.capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" && event.keystroke.modifiers.number_of_modifiers() == 0 {
+            if event.keystroke.key == "escape"
+                && event.keystroke.modifiers.number_of_modifiers() == 0
+                && shell.riptide.modal.mode() == crate::contract::Mode::Normal
+            {
                 shell.escape_in_page(window, cx);
             }
         }))
@@ -508,6 +539,7 @@ impl Shell {
         ]
     }
 
+    #[allow(dead_code)]
     pub(super) fn render_page_indicators(&self, state: &ViewState, cx: &Context<Self>) -> Vec<AnyElement> {
         if (state.zoom_level - 1.0).abs() < 0.005 {
             return Vec::new();

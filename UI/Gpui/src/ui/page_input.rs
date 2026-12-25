@@ -96,27 +96,36 @@ impl Shell {
     /// Text reaches the page once because every key press stops here: GPUI types the text of the key presses nobody
     /// stops into the input handler, which is left with what input methods and dead keys commit and compose. A commit
     /// of one byte comes as a made-up key press instead, and is typed as one, unless it ends a composition.
-    pub(super) fn key_down(&mut self, index: usize, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn key_down(&mut self, index: usize, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let pane = &mut self.panes[index];
-        let text = event.keystroke.key_char.as_deref();
-        // While composing, a key press without text is part of the composition. One with text is its result, which the
-        // engine puts in place of the marked text only when it is committed. A key event also holds just one character.
-        if !pane.marked_text.is_empty() || text.is_some_and(|text| text.chars().nth(1).is_some()) {
-            if let Some(text) = text {
-                pane.marked_text.clear();
-                self.hub.commit_text(pane.view, text);
+        let view = {
+            let pane = &mut self.panes[index];
+            let text = event.keystroke.key_char.as_deref();
+            // While composing, a key press without text is part of the composition. One with text is its result, which the
+            // engine puts in place of the marked text only when it is committed. A key event also holds just one character.
+            if !pane.marked_text.is_empty() || text.is_some_and(|text| text.chars().nth(1).is_some()) {
+                if let Some(text) = text {
+                    pane.marked_text.clear();
+                    self.hub.commit_text(pane.view, text);
+                }
+                return;
             }
+            pane.view
+        };
+        if !self.handle_modal_key_down(index, event, window, cx) {
             return;
         }
         let is_shift_held = window.modifiers().shift;
         if let Some(event) = input::key_event(&event.keystroke, is_shift_held, true, event.is_held) {
-            self.hub.key_event(pane.view, &event);
+            self.hub.key_event(view, &event);
         }
     }
 
     pub(super) fn key_up(&mut self, index: usize, event: &KeyUpEvent, window: &Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        if !self.should_forward_key_up(event) {
+            return;
+        }
         if let Some(event) = input::key_event(&event.keystroke, window.modifiers().shift, false, false) {
             self.hub.key_event(self.panes[index].view, &event);
         }

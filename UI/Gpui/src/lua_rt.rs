@@ -123,8 +123,9 @@ impl LuaRuntime {
             self.load_plugins_toml(&plugins_toml)?;
         }
 
-        let _ = self.load_eager_plugins()?;
-        Ok(self.drain_actions())
+        let mut actions = self.drain_actions();
+        actions.extend(self.load_eager_plugins()?);
+        Ok(actions)
     }
 
     fn extend_package_path(&self, config_dir: &Path) -> anyhow::Result<()> {

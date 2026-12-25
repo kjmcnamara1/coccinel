@@ -37,8 +37,8 @@ use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
 pub use messages::{
     Cursor, DialogsEvent, Download, DownloadStatus, HubEvent, InteractionEvent, OmniboxEvent, Opening, Origin,
-    PermissionRequest, Request, RoutedEvent, SelectItem, SelectMenu, SelectOption, SelectedFile, TRANSITION_OMNIBOX,
-    TabsEvent, ViewEvent, interaction,
+    PageBridgeEvent, PermissionRequest, Request, RoutedEvent, SelectItem, SelectMenu, SelectOption, SelectedFile,
+    TRANSITION_OMNIBOX, TabsEvent, ViewEvent, interaction,
 };
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
