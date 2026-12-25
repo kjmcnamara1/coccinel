@@ -771,9 +771,10 @@ impl Shell {
             .as_ref()
             .map(|focus| button(dialog.cancel_label.into(), focus, false, cx));
         let accept = button(dialog.accept_label.clone(), &dialog.accept, true, cx);
-        let swatch = (dialog.kind == Kind::Color)
-            .then(|| dialog.field.as_ref())
-            .flatten()
+        let swatch = dialog
+            .field
+            .as_ref()
+            .filter(|_| dialog.kind == Kind::Color)
             .and_then(|field| parse_color(&field.read(cx).text))
             .map(|color| {
                 div()
