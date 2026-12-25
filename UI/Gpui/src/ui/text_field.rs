@@ -76,6 +76,18 @@ impl TextField {
         self.select(offset..offset, cx);
     }
 
+    /// Replaces the text and selects a byte range of it, unless an input method is composing.
+    pub(super) fn set_text(&mut self, text: String, selection: Range<usize>, cx: &mut Context<Self>) {
+        if self.marked.is_none() {
+            self.text = text;
+            self.select(selection, cx);
+        }
+    }
+
+    pub(super) fn is_composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     /// Replaces the range, or else the marked text, or else the selection, and returns where the new text is.
     fn replace(&mut self, range_utf16: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) -> Range<usize> {
         let text = text.replace('\n', " ");

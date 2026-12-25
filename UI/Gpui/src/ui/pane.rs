@@ -126,7 +126,7 @@ impl Shell {
     /// Tells the Hub which views are on the screen and which one has the keyboard. A view without a size waits for
     /// place_pane().
     pub(super) fn sync_views(&mut self, window: &Window) {
-        let has_keyboard = window.is_window_active() && self.palette.is_none();
+        let has_keyboard = window.is_window_active() && self.palette.is_none() && !self.omnibox_has_keyboard();
         for (index, pane) in self.panes.iter_mut().enumerate() {
             if pane.viewport.is_none() {
                 continue;

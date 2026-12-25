@@ -22,7 +22,7 @@ use crate::types::{FrameEvent, ViewId};
 
 pub use dialogs::DialogsEvent;
 pub use interaction::{Cursor, InteractionEvent};
-pub use omnibox::OmniboxEvent;
+pub use omnibox::{Download, DownloadStatus, OmniboxEvent, TRANSITION_OMNIBOX};
 pub use tabs::TabsEvent;
 pub use view::ViewEvent;
 

@@ -138,6 +138,7 @@ struct Shell {
     grab: Option<usize>,
     buttons: u8,
     palette: Option<Palette>,
+    omnibox: omnibox::OmniboxState,
 }
 
 impl Shell {
@@ -153,6 +154,7 @@ impl Shell {
             grab: None,
             buttons: 0,
             palette: None,
+            omnibox: Default::default(),
         }
     }
 
