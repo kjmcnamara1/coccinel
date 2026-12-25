@@ -434,6 +434,9 @@ impl Shell {
 
     /// Ctrl+L and a click on the location: the field takes the keyboard with the whole URL selected.
     pub(super) fn edit_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+        }
         if let Some(editing) = &self.omnibox.editing {
             let field = editing.field.clone();
             let length = field.read(cx).text.len();
@@ -454,8 +457,9 @@ impl Shell {
         let focus = field.read(cx).focus.clone();
         let subscriptions = [
             cx.observe(&field, |shell, field, cx| shell.location_changed(field, cx)),
+            // NB: GPUI reports that the window lost activation as a focus out, which must not end the edit.
             cx.on_focus_out(&focus, window, |shell, _, window, cx| {
-                if shell.omnibox.editing.is_some() {
+                if shell.omnibox.editing.is_some() && window.is_window_active() {
                     shell.omnibox.editing = None;
                     shell.sync_views(window);
                     cx.notify();
