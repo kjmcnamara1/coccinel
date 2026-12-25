@@ -6,6 +6,7 @@
 
 //! The window: a chrome bar, one or two panes that are holes for the pages underneath, and the command palette.
 
+mod chrome;
 mod dialogs;
 mod interaction;
 mod keys;
@@ -202,6 +203,7 @@ impl Shell {
             HubEvent::Dialogs(event) => self.handle_dialogs_event(event, window, cx),
             HubEvent::Interaction(event) => self.handle_interaction_event(event, window, cx),
             HubEvent::Omnibox(event) => self.handle_omnibox_event(event, window, cx),
+            HubEvent::PageBridge(_) => {}
             HubEvent::Disconnected => cx.quit(),
         }
     }
