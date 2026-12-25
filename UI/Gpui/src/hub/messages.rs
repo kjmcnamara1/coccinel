@@ -20,7 +20,9 @@ use libipc_rust::wire::{DecodeError, Decoder, MessageHeader};
 use super::Hub;
 use crate::types::{FrameEvent, ViewId};
 
-pub use dialogs::{DialogsEvent, Origin, Request, SelectItem, SelectMenu, SelectOption, SelectedFile};
+pub use dialogs::{
+    DialogsEvent, Origin, PermissionRequest, Request, SelectItem, SelectMenu, SelectOption, SelectedFile,
+};
 pub use interaction::{Cursor, InteractionEvent};
 pub use omnibox::OmniboxEvent;
 pub use tabs::TabsEvent;

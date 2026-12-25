@@ -33,11 +33,16 @@ pub(super) fn byte_offset(text: &str, utf16_offset: usize) -> usize {
         .map_or(text.len(), |(offset, _)| offset)
 }
 
+const MASK: char = '\u{2022}';
+
 /// A single line of text. Its ranges are in bytes.
 /// shortcut: the caret moves by code points, use grapheme clusters when this becomes a real text field.
 pub(super) struct TextField {
     pub(super) focus: FocusHandle,
     pub(super) text: String,
+    pub(super) placeholder: &'static str,
+    /// Shows a bullet for each character, for passwords.
+    pub(super) is_masked: bool,
     selection: Range<usize>,
     marked: Option<Range<usize>>,
     /// The line as it was painted last, and where.
@@ -51,6 +56,8 @@ impl TextField {
             focus: cx.focus_handle(),
             selection: 0..text.len(),
             text,
+            placeholder: "Search, enter an address or run a command",
+            is_masked: false,
             marked: None,
             layout: None,
         }
@@ -122,6 +129,15 @@ impl TextField {
         self.move_to(offset, cx);
     }
 
+    /// Where an offset of the text is in the line that is painted.
+    fn shown_offset(&self, offset: usize) -> usize {
+        if self.is_masked {
+            self.text[..offset].chars().count() * MASK.len_utf8()
+        } else {
+            offset
+        }
+    }
+
     /// The line to paint, and where it starts, so that the caret is inside the bounds.
     fn shape(&self, bounds: Bounds<Pixels>, window: &Window) -> (ShapedLine, Point<Pixels>) {
         let style = window.text_style();
@@ -138,21 +154,33 @@ impl TextField {
             strikethrough: None,
         };
         let (text, runs) = if self.text.is_empty() {
-            let placeholder = "Search, enter an address or run a command";
-            (placeholder.to_owned(), vec![run(placeholder.len(), MUTED, false)])
+            (
+                self.placeholder.to_owned(),
+                vec![run(self.placeholder.len(), MUTED, false)],
+            )
         } else {
             let marked = self.marked.clone().unwrap_or(0..0);
+            let (start, end, len) = (
+                self.shown_offset(marked.start),
+                self.shown_offset(marked.end),
+                self.shown_offset(self.text.len()),
+            );
             let mut runs = vec![
-                run(marked.start, TEXT, false),
-                run(marked.len(), TEXT, true),
-                run(self.text.len() - marked.end, TEXT, false),
+                run(start, TEXT, false),
+                run(end - start, TEXT, true),
+                run(len - end, TEXT, false),
             ];
             runs.retain(|run| run.len > 0);
-            (self.text.clone(), runs)
+            let text = if self.is_masked {
+                MASK.to_string().repeat(self.text.chars().count())
+            } else {
+                self.text.clone()
+            };
+            (text, runs)
         };
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window.text_system().shape_line(text.into(), font_size, &runs, None);
-        let overflow = line.x_for_index(self.selection.end) + px(2.0) - bounds.size.width;
+        let overflow = line.x_for_index(self.shown_offset(self.selection.end)) + px(2.0) - bounds.size.width;
         let origin = point(bounds.left() - overflow.max(px(0.0)), bounds.top());
         (line, origin)
     }
@@ -185,7 +213,7 @@ impl Render for TextField {
                             let field = field.read(cx);
                             (
                                 field.focus.clone(),
-                                field.selection.clone(),
+                                field.shown_offset(field.selection.start)..field.shown_offset(field.selection.end),
                                 field.shape(bounds, window),
                             )
                         };
@@ -278,7 +306,7 @@ impl EntityInputHandler for TextField {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let (line, origin) = self.layout.as_ref()?;
-        let left = origin.x + line.x_for_index(byte_offset(&self.text, range.start));
+        let left = origin.x + line.x_for_index(self.shown_offset(byte_offset(&self.text, range.start)));
         Some(Bounds::new(
             point(left, element_bounds.top()),
             size(px(1.0), element_bounds.size.height),
