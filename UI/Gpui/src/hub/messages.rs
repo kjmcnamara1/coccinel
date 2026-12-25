@@ -24,7 +24,7 @@ pub use dialogs::{
     DialogsEvent, Origin, PermissionRequest, Request, SelectItem, SelectMenu, SelectOption, SelectedFile,
 };
 pub use interaction::{Cursor, InteractionEvent};
-pub use omnibox::OmniboxEvent;
+pub use omnibox::{Download, DownloadStatus, OmniboxEvent, TRANSITION_OMNIBOX};
 pub use tabs::{Opening, TabsEvent};
 pub use view::ViewEvent;
 

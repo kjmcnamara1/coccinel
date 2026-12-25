@@ -287,6 +287,8 @@ fn decode_dma_buf_parts<T: Decode>(decoder: &mut Decoder<'_>) -> Result<Vec<T>, 
     (0..count).map(|_| decoder.decode()).collect()
 }
 
+pub(in crate::hub) use view_state::Url;
+
 /// The start of Hub::ViewState, up to the last field that the prototype needs.
 #[expect(dead_code, reason = "fields are decoded to get to the ones after them")]
 pub(super) mod view_state {

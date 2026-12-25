@@ -36,8 +36,9 @@ use crate::types::{GpuInfo, ViewId};
 use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
 pub use messages::{
-    Cursor, DialogsEvent, HubEvent, InteractionEvent, OmniboxEvent, Opening, Origin, PermissionRequest, Request,
-    RoutedEvent, SelectItem, SelectMenu, SelectOption, SelectedFile, TabsEvent, ViewEvent, interaction,
+    Cursor, DialogsEvent, Download, DownloadStatus, HubEvent, InteractionEvent, OmniboxEvent, Opening, Origin,
+    PermissionRequest, Request, RoutedEvent, SelectItem, SelectMenu, SelectOption, SelectedFile, TRANSITION_OMNIBOX,
+    TabsEvent, ViewEvent, interaction,
 };
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
@@ -166,6 +167,7 @@ impl Hub {
     }
 
     fn start(&self, events: UnboundedSender<RoutedEvent>) -> anyhow::Result<()> {
+        let initialized = events.clone();
         let reader = Reader {
             inbox: Inbox {
                 hub: self.clone(),
@@ -180,10 +182,15 @@ impl Hub {
         thread::Builder::new()
             .name("HubReader".into())
             .spawn(move || reader.run())?;
-        self.call(hub_server::INITIALIZE, hub_server::INITIALIZE_RESPONSE, |message| {
-            message
-        })
-        .context("could not initialize the Hub, which also ends if a running browser has the profile")?;
+        let response = self
+            .call(hub_server::INITIALIZE, hub_server::INITIALIZE_RESPONSE, |message| {
+                message
+            })
+            .context("could not initialize the Hub, which also ends if a running browser has the profile")?;
+        let profile = Decoder::new(&response.bytes()[MessageHeader::SIZE..], [])
+            .decode()
+            .map_err(|error| anyhow!("the initial state does not decode: {error:?}"))?;
+        let _ = initialized.unbounded_send((None, OmniboxEvent::Initialized(Box::new(profile)).into()));
         Ok(())
     }
 

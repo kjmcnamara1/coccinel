@@ -128,6 +128,7 @@ struct Shell {
     tabs: tabs::TabState,
     interaction: interaction::Interaction,
     dialogs: dialogs::Dialogs,
+    omnibox: omnibox::OmniboxState,
 }
 
 impl Shell {
@@ -146,6 +147,7 @@ impl Shell {
             tabs: tabs::TabState::default(),
             interaction: Default::default(),
             dialogs: Default::default(),
+            omnibox: Default::default(),
         }
     }
 
