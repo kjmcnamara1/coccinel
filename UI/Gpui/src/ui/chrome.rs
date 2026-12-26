@@ -10,6 +10,8 @@
 
 mod builtin_views;
 mod caret_overlay;
+#[cfg(test)]
+mod chrome_tests;
 mod favicon;
 mod hints_overlay;
 mod keyhint;

@@ -869,3 +869,6 @@ fn render_messages_body(state: &BuiltinViewState, theme: &ResolvedTheme) -> AnyE
 fn color_with_alpha_u32(rgba_hex: u32, alpha: u8) -> u32 {
     crate::ui::theme::with_alpha_u32(rgba_hex, alpha)
 }
+
+#[cfg(test)]
+mod builtin_views_tests;

@@ -159,6 +159,9 @@ pub fn effective_page_inset(theme: &crate::contract::ResolvedTheme, compact: boo
 }
 
 #[cfg(test)]
+mod theme_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::contract::{HighlightKind, MessageLevel, Mode, ResolvedTheme};
