@@ -690,6 +690,30 @@ fn parse_flags(tokens: &[String]) -> Result<ParsedFlags, CommandParseError> {
     Ok(flags)
 }
 
+/// Parses leading flags and the first `fixed` positionals, and returns the remaining tokens verbatim so that a nested
+/// command or code keeps its own flags (`bind ,x tab-close --force`, `cmd-set-text -s :open -t`).
+fn parse_flags_then_rest(tokens: &[String], fixed: usize) -> Result<(ParsedFlags, &[String]), CommandParseError> {
+    let mut seen = 0;
+    let mut end = 0;
+    while end < tokens.len() {
+        let tok = tokens[end].as_str();
+        if tok.len() > 1 && tok.starts_with('-') && tok.parse::<f64>().is_err() {
+            end += if matches!(tok, "-u" | "--pattern" | "--mode") {
+                2
+            } else {
+                1
+            };
+        } else if seen < fixed {
+            seen += 1;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let end = end.min(tokens.len());
+    Ok((parse_flags(&tokens[..end])?, &tokens[end..]))
+}
+
 fn open_target_from_flags(flags: &ParsedFlags) -> OpenTarget {
     if flags.private {
         OpenTarget::Private
@@ -1368,9 +1392,10 @@ impl CommandRegistry {
                     count: effective_count,
                 }
             }
+            // Riptide order is `<url> <name>`; the no-name prompt prefills the URL and the user types the name.
             "quickmark-add" => BrowserCommand::QuickmarkAdd {
-                name: args.first().cloned(),
-                url: args.get(1).cloned(),
+                name: args.last().cloned(),
+                url: (args.len() > 1).then(|| args[0].clone()),
             },
             "quickmark-del" => {
                 let flags = parse_flags(args)?;
@@ -1540,6 +1565,16 @@ impl CommandRegistry {
             }
             "set" => {
                 let flags = parse_flags(args)?;
+                // `:set name!` toggles a boolean, as in Riptide.
+                if let [only] = flags.positional.as_slice()
+                    && let Some(option) = only.strip_suffix('!').filter(|name| !name.is_empty())
+                {
+                    return Ok(BrowserCommand::ConfigCycle {
+                        option: option.to_owned(),
+                        values: vec!["true".to_owned(), "false".to_owned()],
+                        pattern: flags.pattern,
+                    });
+                }
                 let option = flags.positional.first().cloned();
                 let value = (flags.positional.len() > 1).then(|| flags.positional[1..].join(" "));
                 BrowserCommand::Set {
@@ -1572,8 +1607,8 @@ impl CommandRegistry {
                 }
             }
             "config-dict-add" => {
-                let flags = parse_flags(args)?;
-                if flags.positional.len() < 3 {
+                let (flags, value) = parse_flags_then_rest(args, 2)?;
+                if flags.positional.len() < 2 || value.is_empty() {
                     return Err(CommandParseError::InvalidArguments(
                         "config-dict-add requires option, key, and value".to_owned(),
                     ));
@@ -1581,7 +1616,7 @@ impl CommandRegistry {
                 BrowserCommand::ConfigDictAdd {
                     option: flags.positional[0].clone(),
                     key: flags.positional[1].clone(),
-                    value: flags.positional[2..].join(" "),
+                    value: value.join(" "),
                     pattern: flags.pattern,
                 }
             }
@@ -1635,15 +1670,15 @@ impl CommandRegistry {
                 path: args.first().cloned(),
             },
             "bind" => {
-                let flags = parse_flags(args)?;
-                if flags.positional.len() < 2 {
+                let (flags, command) = parse_flags_then_rest(args, 1)?;
+                if flags.positional.is_empty() || command.is_empty() {
                     return Err(CommandParseError::InvalidArguments(
                         "bind requires keys and command".to_owned(),
                     ));
                 }
                 BrowserCommand::Bind {
                     keys: flags.positional[0].clone(),
-                    command: flags.positional[1..].join(" "),
+                    command: command.join(" "),
                     mode: flags.mode.unwrap_or(Mode::Normal),
                     pattern: flags.pattern,
                     desc: None,
@@ -1706,41 +1741,39 @@ impl CommandRegistry {
             },
             "open-editor" => BrowserCommand::OpenEditor,
             "spawn" => {
-                let flags = parse_flags(args)?;
-                if flags.positional.is_empty() {
+                let (flags, program) = parse_flags_then_rest(args, 0)?;
+                if program.is_empty() {
                     return Err(CommandParseError::InvalidArguments(
                         "spawn requires a command".to_owned(),
                     ));
                 }
                 BrowserCommand::Spawn {
-                    args: flags.positional,
+                    args: program.to_vec(),
                     detached: flags.bg,
                 }
             }
             "call-mute" => BrowserCommand::CallMute,
             "pip-toggle" => BrowserCommand::PipToggle,
             "lua" => {
-                let flags = parse_flags(args)?;
+                let (flags, rest) = parse_flags_then_rest(args, 0)?;
                 if flags.call {
-                    let target = flags.positional.first().cloned().ok_or_else(|| {
+                    let target = rest.first().cloned().ok_or_else(|| {
                         CommandParseError::InvalidArguments("lua --call requires a function name".to_owned())
                     })?;
                     BrowserCommand::LuaCall {
                         name: target,
-                        args: flags.positional[1..].to_vec(),
+                        args: rest[1..].to_vec(),
                     }
                 } else {
-                    BrowserCommand::Lua {
-                        code: flags.positional.join(" "),
-                    }
+                    BrowserCommand::Lua { code: rest.join(" ") }
                 }
             }
             "print" => BrowserCommand::Print { text: args.join(" ") },
             "message-info" => BrowserCommand::MessageInfo { text: args.join(" ") },
             "cmd-set-text" => {
-                let flags = parse_flags(args)?;
+                let (flags, text) = parse_flags_then_rest(args, 0)?;
                 BrowserCommand::CmdSetText {
-                    text: flags.positional.join(" "),
+                    text: text.join(" "),
                     append_space: flags.save,
                 }
             }
@@ -1944,7 +1977,7 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
             &[],
         ),
         CommandMeta::builtin("macro-run", "Replay macro register", ":macro-run <reg|@> [count]", &[]),
-        CommandMeta::builtin("quickmark-add", "Add quickmark", ":quickmark-add [name] [url]", &[]),
+        CommandMeta::builtin("quickmark-add", "Add quickmark", ":quickmark-add [url] [name]", &[]),
         CommandMeta::builtin(
             "quickmark-del",
             "Delete quickmark",
@@ -2159,6 +2192,10 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
         ),
     ]
 }
+
+#[cfg(test)]
+#[path = "commands_tests.rs"]
+mod commands_tests;
 
 #[cfg(test)]
 mod tests {

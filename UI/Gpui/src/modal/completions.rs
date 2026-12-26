@@ -620,6 +620,10 @@ impl CommandHistory {
 }
 
 #[cfg(test)]
+#[path = "completions_tests.rs"]
+mod completions_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
