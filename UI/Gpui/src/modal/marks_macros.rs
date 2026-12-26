@@ -383,3 +383,6 @@ mod tests {
         assert_eq!(macros.replay_depth(), 0);
     }
 }
+
+#[cfg(test)]
+mod marks_macros_tests;

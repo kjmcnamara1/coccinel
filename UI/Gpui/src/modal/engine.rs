@@ -236,7 +236,8 @@ impl ModalEngine {
                     "all" => ModalOutcome::ForwardToPage,
                     "none" => ModalOutcome::Swallow,
                     _ => {
-                        if key.is_special_or_modified() {
+                        // Riptide `auto`: forward everything except plain letters and digits.
+                        if key.is_special_or_modified() || !key.as_text_char().is_some_and(char::is_alphanumeric) {
                             ModalOutcome::ForwardToPage
                         } else {
                             ModalOutcome::Swallow
@@ -1267,3 +1268,6 @@ mod tests {
         assert_eq!(engine.macros().replay_depth(), 0);
     }
 }
+
+#[cfg(test)]
+mod engine_tests;

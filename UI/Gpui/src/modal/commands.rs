@@ -1738,9 +1738,11 @@ impl CommandRegistry {
             "print" => BrowserCommand::Print { text: args.join(" ") },
             "message-info" => BrowserCommand::MessageInfo { text: args.join(" ") },
             "cmd-set-text" => {
-                let flags = parse_flags(args)?;
+                // Only leading flags belong to `cmd-set-text`; later `-t` etc. are part of the text (`:open -t `).
+                let text_start = args.iter().position(|a| !a.starts_with('-')).unwrap_or(args.len());
+                let flags = parse_flags(&args[..text_start])?;
                 BrowserCommand::CmdSetText {
-                    text: flags.positional.join(" "),
+                    text: args[text_start..].join(" "),
                     append_space: flags.save,
                 }
             }
