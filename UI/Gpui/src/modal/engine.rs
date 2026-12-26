@@ -580,6 +580,7 @@ impl ModalEngine {
     }
 
     fn handle_run_macro(&mut self, key: RiptideKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
+        let count = self.count.take().unwrap_or(1);
         if let LookupResult::Exact(binding) = self.keymap.lookup(Mode::RunMacro, std::slice::from_ref(&key), url)
             && binding.command == "mode-leave"
         {
@@ -589,7 +590,11 @@ impl ModalEngine {
         if let Some(ch) = key.as_text_char()
             && (Macros::is_valid_register(ch) || ch == '@')
         {
-            ModalOutcome::MacroRun(ch)
+            if count > 1 {
+                ModalOutcome::Run(vec![BrowserCommand::MacroRun { register: ch, count }])
+            } else {
+                ModalOutcome::MacroRun(ch)
+            }
         } else {
             ModalOutcome::Message {
                 text: format!("Invalid macro register '{key}'"),
@@ -619,6 +624,10 @@ impl ModalEngine {
                     if target == Mode::Caret {
                         self.caret_selecting = *line;
                         self.caret_line_mode = *line;
+                    }
+                    if target == Mode::RunMacro {
+                        // `3@a` runs the macro three times, so the count waits for the register key.
+                        self.count = count;
                     }
                     return self.transition_from(from, target);
                 }

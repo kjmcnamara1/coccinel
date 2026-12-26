@@ -1615,6 +1615,30 @@ fn cancelled_or_invalid_counted_macro_run_drops_the_count() {
     assert_eq!(engine.replay_macro('a', URL, &cfg).unwrap().len(), 1);
 }
 
+#[test]
+fn counted_macro_run_carries_the_count_to_the_host() {
+    let cfg = Cfg::default();
+    let mut engine = ModalEngine::new();
+    assert_eq!(
+        type_seq(&mut engine, "3@a", &cfg).last().unwrap(),
+        &ModalOutcome::Run(vec![BrowserCommand::MacroRun {
+            register: 'a',
+            count: 3
+        }])
+    );
+    assert_eq!(engine.mode(), Mode::Normal);
+    // The count does not leak into the next run.
+    assert_eq!(
+        type_seq(&mut engine, "@a", &cfg).last().unwrap(),
+        &ModalOutcome::MacroRun('a')
+    );
+    type_seq(&mut engine, "3@<Escape>", &cfg);
+    assert_eq!(
+        type_seq(&mut engine, "@a", &cfg).last().unwrap(),
+        &ModalOutcome::MacroRun('a')
+    );
+}
+
 // Accessors
 
 #[test]
