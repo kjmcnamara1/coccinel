@@ -1743,3 +1743,7 @@ pub fn lua_types_definitions() -> String {
     );
     out
 }
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod schema_tests;

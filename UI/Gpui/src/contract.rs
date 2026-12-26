@@ -193,6 +193,10 @@ pub fn parse_hex_color(input: &str) -> Option<u32> {
         _ => {}
     }
     let hex = text.strip_prefix('#')?;
+    // `from_str_radix` accepts a leading `+`, and byte slicing below panics on multibyte input.
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         3 => {
             let expand = |digit: &str| u32::from_str_radix(digit, 16).ok().map(|v| (v << 4) | v);

@@ -84,13 +84,14 @@ impl ConfigPaths {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
 
+        // The XDG Base Directory spec treats relative values as invalid.
         let config_root = env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .filter(|v| v.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
         let data_root = env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .filter(|v| v.is_absolute())
             .unwrap_or_else(|| home.join(".local").join("share"));
 
         Self::from_dirs(config_root.join("coccinel"), data_root.join("coccinel"))
@@ -523,3 +524,7 @@ pub fn write_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "toml_io_tests.rs"]
+mod toml_io_tests;

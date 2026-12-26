@@ -128,3 +128,7 @@ impl CliOptions {
         ConfigPaths::resolve(self.basedir.as_deref())
     }
 }
+
+#[cfg(test)]
+#[path = "cli_tests.rs"]
+mod cli_tests;

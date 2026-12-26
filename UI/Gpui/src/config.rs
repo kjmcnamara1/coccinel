@@ -16,6 +16,11 @@ pub mod themes;
 pub mod toml_io;
 pub mod watcher;
 
+#[cfg(test)]
+mod config_tests;
+#[cfg(test)]
+mod test_support;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -161,7 +166,8 @@ pub fn pattern_specificity(pattern: &str, url: &str) -> Option<(u8, usize)> {
 
         if pat_path.is_empty() {
             let pat_host = strip_port(&pat_auth);
-            if pat_auth.contains(':') {
+            // An IPv6 literal such as `[::1]` contains colons but no port.
+            if pat_host != pat_auth {
                 return (url_auth == pat_auth).then_some((3, pat_auth.len()));
             }
             return (url_host == pat_host).then_some((3, pat_host.len()));
@@ -187,7 +193,7 @@ pub fn pattern_specificity(pattern: &str, url: &str) -> Option<(u8, usize)> {
             return None;
         }
 
-        let auth_ok = if pat_auth.contains(':') {
+        let auth_ok = if strip_port(&pat_auth) != pat_auth {
             wildcard_match(&pat_auth, &url_auth)
         } else {
             wildcard_match(&pat_auth, url_host)

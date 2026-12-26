@@ -628,3 +628,7 @@ pub fn resolve_theme(
     apply_setting_overrides(&mut theme, values);
     theme
 }
+
+#[cfg(test)]
+#[path = "themes_tests.rs"]
+mod themes_tests;

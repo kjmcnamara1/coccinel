@@ -157,3 +157,7 @@ impl ConfigWatcher {
         events
     }
 }
+
+#[cfg(test)]
+#[path = "watcher_tests.rs"]
+mod watcher_tests;
