@@ -1,0 +1,386 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Tests for built-in themes, `auto` selection, custom theme files, and color and font overrides.
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use super::*;
+use crate::config::test_support::TempDir;
+
+const DARK_BUILTINS: &[&str] = &[
+    "coccinel",
+    "nord",
+    "catppuccin",
+    "gruvbox",
+    "dracula",
+    "tokyo-night",
+    "solarized",
+    "riptide",
+];
+const LIGHT_BUILTINS: &[&str] = &["coccinel-light", "riptide-light"];
+
+fn spec(palette: &[(&str, &str)], colors: &[(&str, &str)]) -> ThemeSpec {
+    ThemeSpec {
+        palette: palette
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        colors: colors.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+    }
+}
+
+fn values(pairs: &[(&str, SettingValue)]) -> BTreeMap<String, SettingValue> {
+    pairs.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect()
+}
+
+fn s(text: &str) -> SettingValue {
+    SettingValue::String(text.to_owned())
+}
+
+fn resolve(name: &str, prefers_dark: bool) -> ResolvedTheme {
+    resolve_theme(
+        name,
+        "coccinel",
+        "coccinel-light",
+        prefers_dark,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+#[test]
+fn builtin_list_has_ten_themes_plus_auto() {
+    assert_eq!(BUILTIN_THEME_NAMES.len(), 11);
+    assert_eq!(BUILTIN_THEME_NAMES.last(), Some(&"auto"));
+    let mut expected: Vec<&str> = DARK_BUILTINS.iter().chain(LIGHT_BUILTINS).copied().collect();
+    expected.push("auto");
+    let mut actual = BUILTIN_THEME_NAMES.to_vec();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn every_builtin_resolves_with_its_own_name_and_brightness() {
+    for name in DARK_BUILTINS {
+        let theme = builtin_theme(name).unwrap_or_else(|| panic!("missing built-in {name}"));
+        assert_eq!(theme.name, *name);
+        assert!(theme.is_dark, "{name} should be dark");
+    }
+    for name in LIGHT_BUILTINS {
+        let theme = builtin_theme(name).unwrap_or_else(|| panic!("missing built-in {name}"));
+        assert_eq!(theme.name, *name);
+        assert!(!theme.is_dark, "{name} should be light");
+    }
+}
+
+#[test]
+fn builtin_palettes_are_distinct() {
+    let names: Vec<&str> = DARK_BUILTINS.iter().chain(LIGHT_BUILTINS).copied().collect();
+    for (i, a) in names.iter().enumerate() {
+        for b in &names[i + 1..] {
+            assert_ne!(
+                builtin_theme(a).unwrap().palette,
+                builtin_theme(b).unwrap().palette,
+                "{a} and {b} share a palette"
+            );
+        }
+    }
+}
+
+#[test]
+fn builtin_lookup_is_case_and_space_insensitive_and_auto_is_not_a_builtin() {
+    assert_eq!(builtin_theme("  Nord ").unwrap().name, "nord");
+    assert!(builtin_theme("auto").is_none());
+    assert!(builtin_theme("no-such-theme").is_none());
+    assert!(builtin_theme("").is_none());
+}
+
+#[test]
+fn coccinel_builtin_is_the_default_theme() {
+    assert_eq!(builtin_theme("coccinel").unwrap(), ResolvedTheme::default());
+}
+
+#[test]
+fn unknown_theme_name_falls_back_to_the_default() {
+    let theme = resolve("does-not-exist", true);
+    assert_eq!(theme, ResolvedTheme::default());
+}
+
+#[test]
+fn auto_uses_the_dark_or_light_setting_by_preference() {
+    let custom = BTreeMap::new();
+    let none = BTreeMap::new();
+    let dark = resolve_theme("auto", "nord", "riptide-light", true, &custom, &none);
+    assert_eq!(dark.name, "nord");
+    let light = resolve_theme("auto", "nord", "riptide-light", false, &custom, &none);
+    assert_eq!(light.name, "riptide-light");
+    // Matching `auto` ignores case and surrounding space.
+    assert_eq!(
+        resolve_theme(" AUTO ", "dracula", "riptide-light", true, &custom, &none).name,
+        "dracula"
+    );
+}
+
+#[test]
+fn auto_pointing_at_auto_or_empty_falls_back_to_coccinel_pair() {
+    let custom = BTreeMap::new();
+    let none = BTreeMap::new();
+    assert_eq!(resolve_theme("auto", "auto", "", true, &custom, &none).name, "coccinel");
+    assert_eq!(
+        resolve_theme("auto", "auto", "", false, &custom, &none).name,
+        "coccinel-light"
+    );
+    assert_eq!(
+        resolve_theme("auto", "  ", "AUTO", false, &custom, &none).name,
+        "coccinel-light"
+    );
+}
+
+#[test]
+fn auto_can_select_a_custom_theme() {
+    let custom = BTreeMap::from([("midnight".to_owned(), spec(&[("base", "#000010")], &[]))]);
+    let theme = resolve_theme("auto", "midnight", "riptide-light", true, &custom, &BTreeMap::new());
+    assert_eq!(theme.name, "midnight");
+    assert_eq!(theme.palette.base, 0x0000_10ff);
+}
+
+#[test]
+fn custom_theme_shadows_a_builtin_of_the_same_name() {
+    let custom = BTreeMap::from([("nord".to_owned(), spec(&[("base", "#ffffff")], &[]))]);
+    let theme = resolve_theme("nord", "", "", true, &custom, &BTreeMap::new());
+    assert_eq!(theme.palette.base, 0xffff_ffff);
+    assert!(!theme.is_dark);
+}
+
+#[test]
+fn custom_palette_sets_every_named_slot_and_ignores_unknown_or_bad_entries() {
+    let theme = resolve_theme_spec(
+        "full",
+        &spec(
+            &[
+                ("base", "#010101"),
+                ("surface", "#020202"),
+                ("surface2", "#030303"),
+                ("surface3", "#040404"),
+                ("fg", "#fefefe"),
+                ("muted", "#050505"),
+                ("accent", "#060606"),
+                ("yellow", "#070707"),
+                ("red", "#080808"),
+                ("green", "#090909"),
+                ("blue", "#0a0a0a"),
+                ("ORANGE", "#0b0b0b"),
+                ("bogus", "#ffffff"),
+            ],
+            &[],
+        ),
+    );
+    let p = theme.palette;
+    assert_eq!(
+        [
+            p.base, p.surface, p.surface2, p.surface3, p.fg, p.muted, p.accent, p.yellow, p.red, p.green, p.blue,
+            p.orange
+        ],
+        [
+            0x0101_01ff,
+            0x0202_02ff,
+            0x0303_03ff,
+            0x0404_04ff,
+            0xfefe_feff,
+            0x0505_05ff,
+            0x0606_06ff,
+            0x0707_07ff,
+            0x0808_08ff,
+            0x0909_09ff,
+            0x0a0a_0aff,
+            0x0b0b_0bff
+        ]
+    );
+
+    // An unparsable color keeps the default slot.
+    let fallback = resolve_theme_spec("bad", &spec(&[("accent", "not-a-color")], &[]));
+    assert_eq!(fallback.palette.accent, ResolvedTheme::default().palette.accent);
+}
+
+#[test]
+fn custom_theme_brightness_follows_its_base_color() {
+    assert!(resolve_theme_spec("d", &spec(&[("base", "#101010")], &[])).is_dark);
+    assert!(!resolve_theme_spec("l", &spec(&[("base", "#f0f0f0")], &[])).is_dark);
+}
+
+#[test]
+fn custom_colors_accept_literals_palette_tokens_and_both_key_styles() {
+    let theme = resolve_theme_spec(
+        "mix",
+        &spec(
+            &[("base", "#101010"), ("accent", "#ff0000")],
+            &[
+                ("hints.bg", "accent"),
+                ("colors.prompts.fg", "#00ff00"),
+                ("tab_bar_bg", "rgb(1, 2, 3)"),
+                ("statusbar.normal.bg", "nonsense"),
+                ("unknown.key", "#123456"),
+            ],
+        ),
+    );
+    assert_eq!(theme.hint_bg, 0xff00_00ff);
+    assert_eq!(theme.prompt_fg, 0x00ff_00ff);
+    assert_eq!(theme.tab_bar_bg, 0x0102_03ff);
+    let baseline = resolve_theme_spec("mix", &spec(&[("base", "#101010"), ("accent", "#ff0000")], &[]));
+    assert_eq!(theme.status_normal_bg, baseline.status_normal_bg);
+}
+
+#[test]
+fn theme_file_with_palette_and_colors_loads() {
+    let temp = TempDir::new("theme-file");
+    let path = temp.path().join("kanagawa.toml");
+    fs::write(
+        &path,
+        "[palette]\nbase = \"#181616\"\naccent = \"#8ba4b0\"\n\n[colors]\n\"completion.item.selected.bg\" = \"#2d4f67\"\n",
+    )
+    .unwrap();
+    let loaded = load_theme_file(&path).unwrap();
+    assert_eq!(
+        loaded,
+        spec(
+            &[("base", "#181616"), ("accent", "#8ba4b0")],
+            &[("completion.item.selected.bg", "#2d4f67")]
+        )
+    );
+    assert_eq!(
+        resolve_theme_spec("kanagawa", &loaded).completion_selected_bg,
+        0x2d4f_67ff
+    );
+}
+
+#[test]
+fn theme_file_sections_are_optional_and_bad_files_error() {
+    let temp = TempDir::new("theme-file-edge");
+    let empty = temp.path().join("empty.toml");
+    fs::write(&empty, "").unwrap();
+    assert_eq!(load_theme_file(&empty).unwrap(), ThemeSpec::default());
+
+    let broken = temp.path().join("broken.toml");
+    fs::write(&broken, "[palette\n").unwrap();
+    assert!(load_theme_file(&broken).is_err());
+    assert!(load_theme_file(&temp.path().join("missing.toml")).is_err());
+}
+
+#[test]
+fn themes_dir_loads_toml_files_by_stem_and_skips_others() {
+    let temp = TempDir::new("theme-dir");
+    let dir = temp.path().join("themes");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("ocean.toml"), "[palette]\nbase = \"#001122\"\n").unwrap();
+    fs::write(dir.join("Forest.toml"), "[palette]\nbase = \"#002200\"\n").unwrap();
+    fs::write(dir.join("broken.toml"), "[palette\n").unwrap();
+    fs::write(dir.join("notes.txt"), "[palette]\n").unwrap();
+    fs::write(dir.join("noext"), "[palette]\n").unwrap();
+    let loaded = load_themes_from_dir(&dir);
+    assert_eq!(
+        loaded.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["Forest", "ocean"]
+    );
+    assert_eq!(loaded["ocean"].palette["base"], "#001122");
+
+    assert!(load_themes_from_dir(&temp.path().join("missing")).is_empty());
+}
+
+#[test]
+fn color_settings_override_the_theme_and_empty_values_are_ignored() {
+    let mut theme = ResolvedTheme::default();
+    let before = theme.clone();
+    apply_setting_overrides(
+        &mut theme,
+        &values(&[
+            ("colors.hints.bg", s("#123456")),
+            ("colors.statusbar.insert.bg", s("rgba(255, 0, 0, 0.5)")),
+            ("colors.completion.fg", s("")),
+            ("colors.prompts.bg", s("garbage")),
+        ]),
+    );
+    assert_eq!(theme.hint_bg, 0x1234_56ff);
+    assert_eq!(theme.status_insert_bg, 0xff00_0080);
+    assert_eq!(theme.completion_fg, before.completion_fg);
+    assert_eq!(theme.prompt_bg, before.prompt_bg);
+}
+
+#[test]
+fn odd_tab_foreground_wins_over_even_when_both_are_set() {
+    let mut theme = ResolvedTheme::default();
+    apply_setting_overrides(
+        &mut theme,
+        &values(&[
+            ("colors.tabs.even.fg", s("#111111")),
+            ("colors.tabs.odd.fg", s("#222222")),
+        ]),
+    );
+    assert_eq!(theme.tab_fg, 0x2222_22ff);
+
+    let mut even_only = ResolvedTheme::default();
+    apply_setting_overrides(&mut even_only, &values(&[("colors.tabs.even.fg", s("#111111"))]));
+    assert_eq!(even_only.tab_fg, 0x1111_11ff);
+}
+
+#[test]
+fn font_family_size_and_hint_radius_overrides() {
+    let mut theme = ResolvedTheme::default();
+    apply_setting_overrides(
+        &mut theme,
+        &values(&[
+            ("fonts.default_family", s("  Inter  ")),
+            ("fonts.default_size", s("12pt")),
+            ("hints.radius", SettingValue::Int(7)),
+        ]),
+    );
+    assert_eq!(theme.font_family, "Inter");
+    assert_eq!(theme.font_size, 16.0);
+    assert_eq!(theme.hint_radius, 7.0);
+
+    for (raw, expected) in [("15px", 15.0), ("14", 14.0), ("1px", 6.0), ("500px", 72.0)] {
+        let mut t = ResolvedTheme::default();
+        apply_setting_overrides(&mut t, &values(&[("fonts.default_size", s(raw))]));
+        assert_eq!(t.font_size, expected, "fonts.default_size = {raw}");
+    }
+}
+
+#[test]
+fn invalid_font_and_radius_overrides_keep_theme_values() {
+    let mut theme = ResolvedTheme::default();
+    let before = theme.clone();
+    apply_setting_overrides(
+        &mut theme,
+        &values(&[
+            ("fonts.default_family", s("   ")),
+            ("fonts.default_size", s("large")),
+            ("hints.radius", SettingValue::Int(-1)),
+        ]),
+    );
+    assert_eq!(theme.font_family, before.font_family);
+    assert_eq!(theme.font_size, before.font_size);
+    assert_eq!(theme.hint_radius, before.hint_radius);
+}
+
+#[test]
+fn overrides_apply_on_top_of_auto_and_custom_themes() {
+    let custom = BTreeMap::from([(
+        "midnight".to_owned(),
+        spec(&[("base", "#000010")], &[("hints.bg", "#abcdef")]),
+    )]);
+    let theme = resolve_theme(
+        "auto",
+        "midnight",
+        "",
+        true,
+        &custom,
+        &values(&[("colors.hints.bg", s("#010203"))]),
+    );
+    assert_eq!(theme.name, "midnight");
+    assert_eq!(theme.hint_bg, 0x0102_03ff);
+}

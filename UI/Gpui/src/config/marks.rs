@@ -266,3 +266,7 @@ impl PlainBookmarks {
         write_atomic(&self.path, &out)
     }
 }
+
+#[cfg(test)]
+#[path = "marks_tests.rs"]
+mod marks_tests;

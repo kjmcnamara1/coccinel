@@ -225,3 +225,7 @@ impl SessionStore {
         Ok(names)
     }
 }
+
+#[cfg(test)]
+#[path = "sessions_tests.rs"]
+mod sessions_tests;
