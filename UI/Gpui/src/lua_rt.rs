@@ -20,6 +20,8 @@ mod store;
 mod timers;
 
 #[cfg(test)]
+mod riptide_tests;
+#[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
@@ -104,10 +106,16 @@ impl LuaRuntime {
         self.state.borrow_mut().host_snapshot = snapshot;
     }
 
-    /// Configures `package.path`, runs `config.lua`, loads sibling `plugins.toml`, and loads eager plugins.
+    /// Configures `package.path`, loads sibling `plugins.toml`, runs `config.lua`, and loads eager plugins.
     pub fn load_config_lua(&mut self, path: &Path) -> anyhow::Result<Vec<LuaAction>> {
         let config_dir = self.state.borrow().config.config_dir.clone();
         self.extend_package_path(&config_dir)?;
+
+        // Registered before config.lua runs so that a config.lua spec for the same plugin replaces it.
+        let plugins_toml = config_dir.join("plugins.toml");
+        if plugins_toml.is_file() {
+            self.load_plugins_toml(&plugins_toml)?;
+        }
 
         if path.is_file() {
             let source = fs::read_to_string(path)?;
@@ -116,11 +124,6 @@ impl LuaRuntime {
                 .set_name(format!("@{}", path.display()))
                 .exec()
                 .map_err(|err| anyhow::anyhow!("error loading {}: {err}", path.display()))?;
-        }
-
-        let plugins_toml = config_dir.join("plugins.toml");
-        if plugins_toml.is_file() {
-            self.load_plugins_toml(&plugins_toml)?;
         }
 
         let mut actions = self.drain_actions();
@@ -326,9 +329,11 @@ impl LuaRuntime {
 
     pub fn poll_timers(&mut self, now: Instant) -> Vec<LuaAction> {
         let due = self.state.borrow_mut().timers.take_due(&self.lua, now);
+        let mut actions = Vec::new();
         for (timer, func) in due {
             if let Some(float_id) = timer.float_close_id {
-                let _ = self.close_float(float_id);
+                // close_float drains the queue, so keep what it returns.
+                actions.extend(self.close_float(float_id).unwrap_or_default());
             }
             if let Some(callback) = func {
                 let _ = callback.call::<()>(());
@@ -339,7 +344,8 @@ impl LuaRuntime {
                 let _ = self.lua.remove_registry_value(key);
             }
         }
-        self.drain_actions()
+        actions.extend(self.drain_actions());
+        actions
     }
 
     pub fn next_timer_deadline(&self) -> Option<Instant> {
@@ -427,8 +433,11 @@ impl LuaRuntime {
                 }
             },
         );
+        // Riptide ignores widget side effects such as rt.notify, so drop anything the widget queued.
+        let queued = self.state.borrow().actions.len();
         let result = func.call::<Value>(());
         self.lua.remove_hook();
+        self.state.borrow_mut().actions.truncate(queued);
 
         match result {
             Ok(Value::Nil) => None,
