@@ -627,6 +627,9 @@ fn build_selection_rects(leaves: &[LeafView<'_>], start: (usize, usize), end: (u
 }
 
 #[cfg(test)]
+mod caret_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::page_bridge::a11y::{AccessibilityNodeDetails, AccessibilityTextGeometry};

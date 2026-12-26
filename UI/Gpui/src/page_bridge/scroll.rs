@@ -246,6 +246,9 @@ pub fn scroll_to_perc(
     anchor: (i32, i32),
     config: ScrollConfig,
 ) -> ScrollPlan {
+    if percent.is_nan() {
+        return ScrollPlan::Keys(Vec::new());
+    }
     let clamped = percent.clamp(0.0, 100.0);
     if clamped <= 0.0 {
         return ScrollPlan::Keys(key_press_events(ScrollKey::Home, 0));
@@ -268,6 +271,9 @@ pub fn scroll_to_perc(
 pub fn scroll_key(key: ScrollKey, modifiers: u8) -> ScrollPlan {
     ScrollPlan::Keys(key_press_events(key, modifiers))
 }
+
+#[cfg(test)]
+mod scroll_tests;
 
 #[cfg(test)]
 mod tests {

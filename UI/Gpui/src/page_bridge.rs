@@ -15,6 +15,9 @@ pub mod hints;
 pub mod scroll;
 pub mod settings_sync;
 
+#[cfg(test)]
+mod page_bridge_tests;
+
 use std::collections::HashMap;
 
 pub use a11y::{
