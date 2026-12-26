@@ -57,6 +57,7 @@ impl UserData for ConfigProxy {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
             let state = this.state.borrow();
+            state.check_permission(&this.plugin, PermissionKind::Settings)?;
             if this.is_map {
                 let value = state
                     .settings_cache
@@ -141,6 +142,9 @@ impl UserData for ConfigProxy {
         });
 
         methods.add_meta_method(MetaMethod::Pairs, |lua, this, ()| {
+            this.state
+                .borrow()
+                .check_permission(&this.plugin, PermissionKind::Settings)?;
             let snapshot = lua.create_table()?;
             if this.is_map {
                 let state = this.state.borrow();

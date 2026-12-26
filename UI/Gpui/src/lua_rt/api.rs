@@ -328,9 +328,11 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
 
     {
         let st = Rc::clone(&state);
+        let plug = plugin.clone();
         rt.raw_set(
             "get",
             lua.create_function(move |lua, name: String| {
+                st.borrow().check_permission(&plug, PermissionKind::Settings)?;
                 let val = st.borrow().settings_cache.get(&name).cloned();
                 match val {
                     Some(v) => setting_value_to_lua(lua, &v),
