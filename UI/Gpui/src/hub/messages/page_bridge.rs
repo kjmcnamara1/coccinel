@@ -391,6 +391,9 @@ impl Hub {
 }
 
 #[cfg(test)]
+mod page_bridge_tests;
+
+#[cfg(test)]
 mod tests {
     use std::io::Write;
 

@@ -348,6 +348,9 @@ impl EngineSettingsSync {
 }
 
 #[cfg(test)]
+mod settings_sync_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::contract::ResolvedTheme;

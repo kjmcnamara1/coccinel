@@ -349,13 +349,15 @@ pub fn generate_letter_labels(
     if alphabet.len() == 1 {
         // A single-character alphabet cannot form multiple distinct prefix-free strings without appending digits.
         let ch = alphabet[0];
+        // Equal-width numbers keep "1" from being a prefix of "10".
+        let width = count.to_string().len();
         return (0..count)
             .map(|idx| {
                 if count == 1 {
                     std::iter::repeat_n(ch, min_len).collect()
                 } else {
                     format!(
-                        "{}{}",
+                        "{}{:0width$}",
                         std::iter::repeat_n(ch, min_len.saturating_sub(1)).collect::<String>(),
                         idx + 1
                     )
@@ -1564,6 +1566,9 @@ impl MiniRegex {
         }
     }
 }
+
+#[cfg(test)]
+mod hints_tests;
 
 #[cfg(test)]
 mod tests {

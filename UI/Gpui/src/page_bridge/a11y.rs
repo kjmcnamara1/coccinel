@@ -1584,6 +1584,9 @@ impl A11yTreeStore {
 }
 
 #[cfg(test)]
+mod a11y_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

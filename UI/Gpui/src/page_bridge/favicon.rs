@@ -252,6 +252,9 @@ pub fn decode_shareable_bitmap_to_favicon(
 }
 
 #[cfg(test)]
+mod favicon_tests;
+
+#[cfg(test)]
 mod tests {
     use std::io::Write;
 
