@@ -23,6 +23,7 @@ use libwebcommon_rust::mime_sniff::resource::{SniffingContext, sniff};
 use super::box_kinds;
 use super::embed;
 use super::event_loop::task::{TaskSource, queue_an_element_task, queue_an_element_task_with_discard_steps};
+use super::image::CORS_SETTING_NO_CORS;
 use super::image_provider::{ElementImage, absent_natural_size, shared_resource_request_for_url};
 use super::link::code_points;
 use super::navigable::{NavigateParams, NavigationHistoryBehavior, inclusive_ancestor_navigables_with_url};
@@ -35,10 +36,11 @@ use super::presentational_hints::{attribute, attribute_in_no_namespace, has_attr
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style::element_facts::{ELEMENT_FACTS_BOX_KIND, record_element_facts};
 use crate::dom::dispatch::{ERROR, LOAD, fire_an_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
-use crate::dom::hooks::{self, IsSubtreeRoot};
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
@@ -66,6 +68,7 @@ enum Representation {
     Image,
     ContentNavigable,
     Children,
+    ChildrenHiddenByAncestor,
 }
 
 /// The state of an object element.
@@ -233,7 +236,7 @@ pub(crate) fn box_kind(element: Element<'_>) -> ElementBoxKind {
     let object = NodeRef::from(element.node());
     let core = object_core(&object);
     match core.representation.get() {
-        Representation::Children => box_kinds::html_element(element),
+        Representation::Children | Representation::ChildrenHiddenByAncestor => box_kinds::html_element(element),
         Representation::ContentNavigable => ElementBoxKind::NavigableContainerViewport,
         Representation::Image => {
             if core.image.image_data().is_some() {
@@ -266,7 +269,7 @@ fn queue_element_task_to_run_object_representation_steps(main_thread: &mut MainT
 
     // AD-HOC: If the document isn't fully active, this task will never run, and we will indefinitely delay the load
     //         event.
-    if !hooks::is_fully_active(main_thread, document) {
+    if !is_fully_active(document) {
         return;
     }
 
@@ -324,7 +327,7 @@ fn run_object_representation_steps(main_thread: &mut MainThread<'_>, object: Nod
     //    fallback.
     // FIXME: Handle the element being in the stack of open elements.
     // FIXME: Handle the element not being rendered.
-    if !object.document_core().has_browsing_context() || !hooks::is_fully_active(main_thread, object.document()) {
+    if !object.document_core().has_browsing_context() || !is_fully_active(object.document()) {
         run_object_representation_fallback_steps(main_thread, object);
         return;
     }
@@ -614,7 +617,8 @@ fn run_object_representation_handler_steps(
     }
     // -> If the resource type starts with "image/", and support for images has not been disabled
     // FIXME: Handle disabling image support.
-    else if resource_type.essence().is_image() {
+    // NB: An XML MIME type only gets here if it is not displayed, so it goes to the fallback content below.
+    else if resource_type.essence().is_image() && !resource_type.essence().is_xml() {
         // Destroy a child navigable given the object element.
         destroy_the_child_navigable(main_thread, object);
 
@@ -672,7 +676,13 @@ fn run_object_representation_fallback_steps(main_thread: &mut MainThread<'_>, ob
     //    Destroy a child navigable given the element.
     destroy_the_child_navigable(main_thread, object);
 
-    update_layout_and_child_objects(main_thread, object, Representation::Children);
+    // NB: An object can represent its children without showing them while an ancestor hides its fallback content.
+    let representation = if has_ancestor_media_element_or_object_element_not_showing_fallback_content(object) {
+        Representation::ChildrenHiddenByAncestor
+    } else {
+        Representation::Children
+    };
+    update_layout_and_child_objects(main_thread, object, representation);
 }
 
 fn load_image(main_thread: &mut MainThread<'_>, object: NodeRef) {
@@ -687,7 +697,7 @@ fn load_image(main_thread: &mut MainThread<'_>, object: NodeRef) {
     let delayer = DocumentLoadEventDelayer::new(object.document());
     core.load_event_delayers_for_resource_loads.borrow_mut().push(delayer);
 
-    let request = shared_resource_request_for_url(object.document(), &url);
+    let request = shared_resource_request_for_url(object.document(), &url, CORS_SETTING_NO_CORS);
     core.image.set_resource_request(object, Some(request));
     // An image representation has a box only once the new request has image data.
     record_element_facts(main_thread, object, ELEMENT_FACTS_BOX_KIND);
@@ -711,23 +721,25 @@ pub extern "C" fn rust_html_object_element_image_fetch_ended(object: EntryNode<'
 }
 
 fn update_layout_and_child_objects(main_thread: &mut MainThread<'_>, object: NodeRef, representation: Representation) {
-    let core = object_core(&object);
-    if representation == Representation::Children {
-        for child in object.children() {
-            if child.class_id() == NodeClassId::HTMLObjectElement {
-                queue_element_task_to_run_object_representation_steps(main_thread, child);
-            }
-        }
-        if core.representation.get() != Representation::Children {
-            for descendant in object.descendants() {
-                if descendant.class_id() == NodeClassId::HTMLEmbedElement {
-                    embed::ancestor_object_started_showing_fallback_content(main_thread, descendant);
-                }
+    let previous_representation = object_core(&object).representation.replace(representation);
+    let was_showing_fallback_content = previous_representation == Representation::Children;
+    let is_showing_fallback_content = representation == Representation::Children;
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element
+    // Whenever one of the following conditions occur:
+    // - one of the element's ancestor object elements changes to or from showing its fallback content,
+    if was_showing_fallback_content != is_showing_fallback_content {
+        for descendant in object.descendants() {
+            if descendant.class_id() == NodeClassId::HTMLObjectElement {
+                // ...the user agent must queue an element task on the DOM manipulation task source given the object
+                // element to run the following steps to (re)determine what the object element represents.
+                queue_element_task_to_run_object_representation_steps(main_thread, descendant);
+            } else if is_showing_fallback_content && descendant.class_id() == NodeClassId::HTMLEmbedElement {
+                embed::ancestor_object_started_showing_fallback_content(main_thread, descendant);
             }
         }
     }
 
-    core.representation.set(representation);
     // The representation decides which box the element asks for, and what that box is sized from.
     record_element_facts(main_thread, object, ELEMENT_FACTS_BOX_KIND);
     // SAFETY: The element is live.

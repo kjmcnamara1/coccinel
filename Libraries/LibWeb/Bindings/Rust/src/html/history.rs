@@ -10,19 +10,18 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
+use std::rc::Rc;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Value, Vm};
+use libjs_rust::api::{RecordedCell, Trace, Value, Vm};
+use libweb_rust::html::session_history_entry::{ScrollRestorationMode, SessionHistoryEntry};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
+use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::{
-    InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context,
-};
-use crate::bindings::world::with_call_context;
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::dom::document::CppDocument;
 use crate::html::navigate_event::dom_exception;
@@ -31,15 +30,14 @@ use crate::html::navigation::{
     perform_url_and_history_update_steps, structured_serialize_session_history_state,
 };
 use crate::html::navigation_type::NavigationType;
-use crate::html::structured_serialize::exports::structured_deserialize_storage_bytes;
 
 unsafe extern "C" {
     fn web_html_history_document_window(document: *mut c_void) -> *mut c_void;
     fn web_html_history_navigation_or_history_update_is_blocked(document: *mut c_void) -> bool;
     fn web_html_history_reload(document: *mut c_void);
     fn web_html_history_traverse_the_history_by_delta(document: *mut c_void, delta: i32);
-    fn web_html_history_scroll_restoration_is_auto(document: *mut c_void) -> bool;
-    fn web_html_history_set_scroll_restoration(document: *mut c_void, is_auto: bool);
+    #[expect(improper_ctypes, reason = "C++ reads the entry through its own declaration")]
+    fn web_html_history_report_scroll_restoration_mode_update(document: *mut c_void, entry: *const SessionHistoryEntry);
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#scrollrestoration
@@ -70,19 +68,39 @@ pub(crate) struct History {
     length: Cell<u64>,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-state
-    state: Cell<StoredValue>,
+    state: RecordedCell<StoredValue>,
 }
 
 impl Wrappable for History {}
 
 impl History {
-    fn create(vm: &Vm, document: CppDocument) -> Ref<Self> {
+    pub(crate) fn create(vm: &Vm, document: CppDocument) -> Ref<Self> {
         allocate(vm, |_| Self {
             document,
             index: Cell::new(0),
             length: Cell::new(0),
-            state: Cell::new(StoredValue::NULL),
+            state: RecordedCell::new(StoredValue::NULL),
         })
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-index
+    pub(crate) fn set_index(&self, index: u64) {
+        self.index.set(index);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-length
+    pub(crate) fn set_length(&self, length: u64) {
+        self.length.set(length);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-state
+    pub(crate) fn stored_state(&self) -> StoredValue {
+        self.state.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-state
+    pub(crate) fn set_state(&self, state: StoredValue) {
+        self.state.set(state);
     }
 
     fn navigation_or_history_update_is_blocked(&self) -> bool {
@@ -299,6 +317,13 @@ impl History {
         Ok(())
     }
 
+    fn active_session_history_entry(&self) -> Rc<SessionHistoryEntry> {
+        self.document
+            .navigable()
+            .and_then(|navigable| navigable.active_session_history_entry())
+            .expect("a fully active document's navigable has an active session history entry")
+    }
+
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration
     pub(crate) fn scroll_restoration(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ScrollRestoration> {
         // 1. If this's relevant global object's associated Document is not fully active, then throw a "SecurityError" DOMException.
@@ -310,11 +335,9 @@ impl History {
         }
 
         // 2. Return this's relevant global object's navigable's active session history entry's scroll restoration mode.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_history_scroll_restoration_is_auto(self.document.as_ptr()) } {
-            Ok(ScrollRestoration::Auto)
-        } else {
-            Ok(ScrollRestoration::Manual)
+        match self.active_session_history_entry().scroll_restoration_mode() {
+            ScrollRestorationMode::Auto => Ok(ScrollRestoration::Auto),
+            ScrollRestorationMode::Manual => Ok(ScrollRestoration::Manual),
         }
     }
 
@@ -334,11 +357,17 @@ impl History {
 
         // 2. Set this's relevant global object's navigable's active session history entry's scroll restoration mode to
         //    the given value.
-        // SAFETY: The Document is live.
+        let active_session_history_entry = self.active_session_history_entry();
+        active_session_history_entry.set_scroll_restoration_mode(match scroll_restoration {
+            ScrollRestoration::Auto => ScrollRestorationMode::Auto,
+            ScrollRestoration::Manual => ScrollRestorationMode::Manual,
+        });
+
+        // SAFETY: The Document and the entry are live.
         unsafe {
-            web_html_history_set_scroll_restoration(
+            web_html_history_report_scroll_restoration_mode_update(
                 self.document.as_ptr(),
-                scroll_restoration == ScrollRestoration::Auto,
+                Rc::as_ptr(&active_session_history_entry),
             );
         }
 
@@ -349,9 +378,8 @@ impl History {
 // What follows is the interface of History for LibWeb's C++ code.
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_create(document: &LentCppCell<cpp_class::Document>) -> *mut c_void {
-    let vm = document.vm();
-    cell_into_abi(History::create(vm, CppDocument::from_lent(document)))
+pub extern "C" fn web_rust_document_history(document: &LentCppCell<cpp_class::Document>) -> *mut c_void {
+    cell_into_abi(CppDocument::from_lent(document).history())
 }
 
 #[unsafe(no_mangle)]
@@ -361,7 +389,7 @@ pub extern "C" fn web_rust_history_index(history: &InterfaceCell) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_history_set_index(history: &InterfaceCell, index: u64) {
-    history.implementation::<History>().index.set(index);
+    history.implementation::<History>().set_index(index);
 }
 
 #[unsafe(no_mangle)]
@@ -371,41 +399,11 @@ pub extern "C" fn web_rust_history_length(history: &InterfaceCell) -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_history_set_length(history: &InterfaceCell, length: u64) {
-    history.implementation::<History>().length.set(length);
-}
-
-/// The history object's state, https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-state
-pub(crate) fn history_state(history: &InterfaceCell) -> StoredValue {
-    history.implementation::<History>().state.get()
+    history.implementation::<History>().set_length(length);
 }
 
 /// Sets the history object's state to null.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_history_set_state_to_null(history: &InterfaceCell) {
-    history.implementation::<History>().state.set(StoredValue::NULL);
-}
-
-/// Steps 2 and 3 of restore the history object state, given the bytes of entry's classic history API state and
-/// targetRealm.
-/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-the-history-object-state
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_restore_state(
-    history: &InterfaceCell,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    classic_history_api_state: ak::Span<'_, u8>,
-) {
-    let vm = settings.vm();
-    // NB: The target realm is the realm of the relevant settings object of the document.
-    let target_realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    with_call_context(vm, target_realm, |cx| {
-        // 2. Let state be StructuredDeserialize(entry's classic history API state, targetRealm). If this throws an
-        //    exception, catch it and let state be null.
-        let state = with_temporary_execution_context(target_realm, || {
-            structured_deserialize_storage_bytes(cx, classic_history_api_state.as_slice())
-        })
-        .unwrap_or(Value::NULL);
-
-        // 3. Set document's history object's state to state.
-        history.implementation::<History>().state.set(state.into());
-    });
+    history.implementation::<History>().set_state(StoredValue::NULL);
 }

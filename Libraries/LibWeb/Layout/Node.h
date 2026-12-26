@@ -159,9 +159,6 @@ public:
     // The StyleNodeID of the element or text node this row is bound to, or of the element it is
     // generated for, or 0.
     CSS::StyleNodeID style_node_id() const;
-    // The StyleNodeID a row bound to this DOM node records, or 0 for a node that has none.
-    static CSS::StyleNodeID style_node_of(DOM::Node const*);
-    static void dom_node_style_node_changed(DOM::Node&, CSS::StyleNodeID old_style_node);
 
     DOM::Document& document();
     DOM::Document const& document() const;
@@ -309,10 +306,9 @@ public:
 
     bool is_scroll_container() const;
 
-    void set_computed_values(Layout::BegunRead const& read, NonnullRefPtr<CSS::ComputedValues const>);
     // Takes the record its DOM target installed, where it followed the target's record. The target still holds the
     // record it held before until the engine takes the new one in, so the render state compares the two.
-    void set_style_record_identity(CSS::InstalledStyle const&);
+    void set_style_record_identity(CSS::InstalledStyle const&, DOM::Element const& originating_element);
     // Whether the row shows a style the arena derived from its node's record, such as a body whose overflow went to
     // the viewport. set_style_record_identity() leaves such a row as it is, and only apply_style() derives it again.
     bool has_layout_derived_style() const { return m_has_layout_derived_style; }
@@ -335,7 +331,7 @@ private:
 
     void publish_style_record_to_node_data(CSS::InstalledStyle const&);
     void adopt_style_record_installed_by_render_state(CSS::InstalledStyle const&);
-    void did_update_style_record();
+    void did_update_style_record(DOM::Element const*);
 
     void clear_style_value_caches();
     CSS::ComputedValuesFFI::StyleRecordGroups const* m_style_record { nullptr };

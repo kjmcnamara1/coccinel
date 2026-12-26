@@ -20,10 +20,8 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/ScalingMode.h>
-#include <LibImageDecoderClient/Client.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
@@ -43,7 +41,6 @@
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/SVG/SVGImageElement.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
@@ -77,18 +74,12 @@ static Compositor::CompositorHost* compositor_host_for(EnvironmentSettingsObject
     return &page->compositor_host();
 }
 
-// NB: This has the layout of DecodedFrameSlot in Bindings/Rust/src/html/create_image_bitmap.rs, which owns the frame.
-struct DecodedFrameSlot {
-    Gfx::DecodedImageFrame* frame { nullptr };
-    bool decoded { false };
-};
-
 // What Bindings/Rust/src/html/create_image_bitmap.rs asks of LibWeb.
 extern "C" {
 Gfx::DecodedImageFrame* web_html_scale_image_frame(EnvironmentSettingsObject&, Gfx::DecodedImageFrame const&, i32 width, i32 height, u8 scaling_mode, bool flip);
 Gfx::DecodedImageFrame* web_html_image_frame_reinterpreted_in_srgb(Gfx::DecodedImageFrame const&);
 void web_html_begin_image_decode_for_image_bitmap(EnvironmentSettingsObject&, GC::Cell* token);
-void web_html_decode_image_for_image_bitmap(u8 const* data, size_t size, GC::Cell* token, DecodedFrameSlot* slot, GC::Cell* cell, void (*steps)(void*));
+void web_html_end_image_decode_for_image_bitmap(GC::Cell* token);
 }
 
 Gfx::DecodedImageFrame* web_html_scale_image_frame(EnvironmentSettingsObject& settings_object, Gfx::DecodedImageFrame const& frame, i32 width, i32 height, u8 raw_scaling_mode, bool flip)
@@ -134,23 +125,9 @@ void web_html_begin_image_decode_for_image_bitmap(EnvironmentSettingsObject& set
         begin_rendering_pending_operation(token, window->associated_document(), RenderingPendingReason::ImageDecodes);
 }
 
-void web_html_decode_image_for_image_bitmap(u8 const* data, size_t size, GC::Cell* token, DecodedFrameSlot* slot, GC::Cell* cell, void (*steps)(void*))
+void web_html_end_image_decode_for_image_bitmap(GC::Cell* token)
 {
-    auto on_failed_decode = [token, cell = GC::Root(*cell), steps](Error&) {
-        if (Core::StatsLog::the())
-            end_rendering_pending_operation(token);
-        steps(cell.ptr());
-    };
-    auto on_successful_decode = [token, cell = GC::Root(*cell), steps, slot](Web::Platform::DecodedImage& result) -> ErrorOr<void> {
-        if (Core::StatsLog::the())
-            end_rendering_pending_operation(token);
-        slot->decoded = true;
-        if (auto frame = Gfx::DecodedImageFrame::create(*result.frames.take_first().bitmap, result.color_space); !frame.is_error())
-            slot->frame = new Gfx::DecodedImageFrame { frame.release_value() };
-        steps(cell.ptr());
-        return {};
-    };
-    (void)Web::Platform::ImageCodecPlugin::the().decode_image(ImageDecoderClient::share_encoded_data({ data, size }), {}, move(on_successful_decode), move(on_failed_decode));
+    end_rendering_pending_operation(token);
 }
 
 void queue_performance_entry(EnvironmentSettingsObject& global_settings_object, GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry)
@@ -214,19 +191,6 @@ void clear_map_of_active_timers(EnvironmentSettingsObject& global_settings_objec
     web_html_clear_map_of_active_timers(global_settings_object);
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#windoworworkerglobalscope-mixin:extract-an-origin
-Optional<URL::Origin> window_or_worker_global_scope_extract_an_origin(EnvironmentSettingsObject const& relevant_settings_object)
-{
-    auto relevant_origin = relevant_settings_object.origin();
-
-    // 1. If this's relevant settings object's origin is not same origin-domain with the entry settings object's origin, then return null.
-    if (!relevant_origin.is_same_origin_domain(entry_settings_object().origin()))
-        return {};
-
-    // 2. Return this's relevant settings object's origin.
-    return relevant_origin;
-}
-
 static bool s_experimental_interfaces_exposed = false;
 
 void set_experimental_interfaces_exposed(bool exposed)
@@ -248,8 +212,8 @@ bool expose_experimental_interface(EnvironmentSettingsObject const& settings, St
         return true;
 
     // NB: A Window's interfaces are set up before it has a document to take the origin of.
-    auto origin = settings.creation_url.origin();
-    auto top_level_origin = settings.top_level_origin.value_or(origin);
+    auto origin = settings.creation_url().origin();
+    auto top_level_origin = settings.top_level_origin().value_or(origin);
     return current_loader_config()->config.exposes_experimental_interface(top_level_origin, origin, name);
 }
 

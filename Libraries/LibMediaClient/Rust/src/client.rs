@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::connection::{CancellableWait, ServerConnection, ServerDispatcherSlot, ServerEnd, connect_to_server};
+use crate::connection::{ServerConnection, ServerDispatcherSlot, ServerEnd, connect_to_server};
 use crate::event_loop::current_event_loop;
 use crate::ipc_types::{media_client, media_server};
 use crate::promise::Promise;
@@ -20,8 +20,8 @@ use libaudio_rust::channel_map::ChannelMap;
 use libaudio_rust::limits::audio_sample_rate_is_outside_limits;
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libcore_rust::event_loop_handle::{EventLoopHandle, LoopBoundWeak, ThreadBound, Timer};
-use libipc_rust::RequestError;
 use libipc_rust::wire::{EndpointMessage, Misbehavior, SyncMessage};
+use libipc_rust::{CancellableWait, RequestError};
 use libmedia_rust::codec_id::{CodecID, track_type_from_codec_id};
 use libmedia_rust::decoder_capabilities::DecoderCapabilities;
 use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory, DecoderErrorOr};
@@ -30,6 +30,7 @@ use libmedia_rust::limits::{MAX_DECODED_AUDIO_BYTE_COUNT, MAX_DEMUXED_VIDEO_FRAM
 use libmedia_rust::media_support::MediaSupportInfo;
 use libmedia_rust::playback_states::available_data::AvailableData;
 use libmedia_rust::playback_states::playback_state::PlaybackState;
+use libmedia_rust::track::Track;
 use libmedia_rust::track_type::TrackType;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -393,8 +394,7 @@ impl Client {
         if !self.is_open() {
             return None;
         }
-        let shared_media = AnonymousBuffer::create(media.len()).ok()?;
-        shared_media.map_read_write().ok()?.copy_from(0, media).ok()?;
+        let shared_media = AnonymousBuffer::create_with_bytes(media).ok()?;
 
         let result = self.connection.request_until(
             media_server::messages::DemuxVideoFrames { media: shared_media },
@@ -699,6 +699,13 @@ impl Client {
     }
 }
 
+fn check_track_types(tracks: &[Track], r#type: TrackType) -> Result<(), Misbehavior> {
+    if tracks.iter().any(|track| track.r#type() != r#type) {
+        return Err(Misbehavior("The server listed a track of the wrong type"));
+    }
+    Ok(())
+}
+
 // What the server sends the client.
 struct MessagesFromServer {
     client: Rc<Client>,
@@ -734,6 +741,8 @@ impl media_client::Handler for MessagesFromServer {
         &mut self,
         message: media_client::messages::PlaybackSessionMediaSourceAdded,
     ) -> Result<(), Misbehavior> {
+        check_track_types(&message.audio_tracks, TrackType::Audio)?;
+        check_track_types(&message.video_tracks, TrackType::Video)?;
         if let Some(playback_manager) = self.client.find_playback_manager(message.session_id) {
             playback_manager.media_source_added(message);
         }
@@ -744,6 +753,8 @@ impl media_client::Handler for MessagesFromServer {
         &mut self,
         message: media_client::messages::PlaybackSessionSourceBufferMediaSourceAdded,
     ) -> Result<(), Misbehavior> {
+        check_track_types(&message.audio_tracks, TrackType::Audio)?;
+        check_track_types(&message.video_tracks, TrackType::Video)?;
         if let Some(playback_manager) = self.client.find_playback_manager(message.session_id) {
             playback_manager.source_buffer_media_source_added(message);
         }
@@ -914,6 +925,8 @@ impl media_client::Handler for MessagesFromServer {
         &mut self,
         message: media_client::messages::SourceBufferFirstInitializationSegmentReceived,
     ) -> Result<(), Misbehavior> {
+        check_track_types(&message.audio_tracks, TrackType::Audio)?;
+        check_track_types(&message.video_tracks, TrackType::Video)?;
         if let Some(playback_manager) = self.client.find_playback_manager(message.session_id) {
             playback_manager.source_buffer_first_initialization_segment_received(
                 message.source_buffer_id,

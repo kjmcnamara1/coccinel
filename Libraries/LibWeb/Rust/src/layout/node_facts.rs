@@ -1162,6 +1162,16 @@ impl<'pass> NodeFacts<'pass> {
         node_may_have_replaced_content_facts(self.data()) || self.pass.has_replaced_content_facts(self.node)
     }
 
+    /// Replaced content facts cover natural sizes, size containment and compressible controls
+    /// other than selects. A select can also reserve room for its chevron. A preferred aspect
+    /// ratio can transfer a size or a limit from the block axis.
+    pub(crate) fn content_inline_sizes_follow_measurement(&self) -> bool {
+        !self.may_have_replaced_content_facts()
+            && !self.is_select_box()
+            && !self.is_drop_down_select_box()
+            && !self.style().box_values().aspect_ratio.has_preferred_ratio
+    }
+
     #[inline]
     /// The natural and default sizes of the box's replaced content, as width and height in the frame of the pass.
     fn replaced_content(&self) -> ReplacedContentFacts {
@@ -1223,10 +1233,9 @@ impl<'pass> NodeFacts<'pass> {
 
     fn zoomed_physical_replaced_content(&self) -> ReplacedContentFacts {
         let mut facts = self.unzoomed_physical_replaced_content();
-        // NB: SVG geometry and explicit intrinsic inner sizes already resolve against computed lengths.
-        if self.data().kind.get() == NodeKind::SVGSVGBox
-            || (self.data().kind.get() != NodeKind::SVGImageBox && self.node_has_size_containment())
-        {
+        // NB: Explicit intrinsic inner sizes already resolve against computed lengths. The natural size of an <svg>
+        //     element is resolved from its attributes, unzoomed, and the zoom of an <svg> element in SVG content is 1.
+        if self.data().kind.get() != NodeKind::SVGImageBox && self.node_has_size_containment() {
             return facts;
         }
         // https://drafts.csswg.org/css-viewport/#zoom-property
@@ -1534,6 +1543,14 @@ impl<'pass> NodeFacts<'pass> {
 
     pub(crate) fn is_list_item_marker_box(&self) -> bool {
         self.data().kind.get() == NodeKind::ListItemMarkerBox
+    }
+
+    /// An outside marker doesn't contribute a character to its list item's
+    /// paragraph. An inline list item, however, keeps its marker on the line.
+    pub(super) fn is_outside_marker_for_bidi(&self) -> bool {
+        self.is_list_item_marker_box()
+            && !self.list_marker_is_inside()
+            && !Self::new(self.pass, self.pass.parent(self.node)).is_fragmented_inline()
     }
 
     pub(crate) fn is_list_item_box(&self) -> bool {

@@ -28,33 +28,17 @@ extern "C" {
 // Defined in Bindings/Rust/src/html/navigation.rs.
 void web_rust_navigation_for_each_entry(void* navigation, void* context, void (*callback)(void*, SessionHistoryEntry*));
 bool web_rust_navigation_has_entries_and_events_disabled(void* navigation);
-bool web_rust_navigation_has_ongoing_navigate_event(void* navigation);
 void web_rust_navigation_clear_ongoing_navigation(void* navigation);
-void web_rust_navigation_abort_the_ongoing_navigation(void* navigation);
 bool web_rust_navigation_suppress_normal_scroll_restoration_during_ongoing_navigation(void* navigation);
 void web_rust_navigation_set_focus_changed_during_ongoing_navigation(void* navigation, bool);
 void web_rust_navigation_set_was_initial_about_blank_opened(void* navigation);
 bool web_rust_navigation_fire_a_traverse_navigate_event(void* navigation, SessionHistoryEntry* destination_she, u8 user_involvement, bool has_paused_traversal_check_id, u64 check_namespace_id, u64 check_local_id);
 bool web_rust_navigation_fire_a_push_replace_reload_navigate_event(void* navigation, u8 navigation_type, URL::FFI::RustUrl const* destination_url, bool is_same_document, u8 user_involvement, DOM::Element* source_element, void* form_data, bool has_navigation_api_state, ReadonlyBytes navigation_api_state, bool has_classic_history_api_state, ReadonlyBytes classic_history_api_state, NavigationAPIMethodTracker* api_method_tracker);
 bool web_rust_navigation_fire_a_download_request_navigate_event(void* navigation, URL::FFI::RustUrl const* destination_url, u8 user_involvement, DOM::Element* source_element, FlatPtr filename);
-void web_rust_navigation_initialize_the_navigation_api_entries_for_a_new_document(void* navigation, ReadonlySpan<SessionHistoryEntry*> new_shes, SessionHistoryEntry* initial_she);
 void web_rust_navigation_initialize_the_navigation_api_entries_for_reconstructed_session_history(void* navigation, ReadonlySpan<SessionHistoryEntry*> new_shes, SessionHistoryEntry* initial_she);
 void web_rust_navigation_update_the_navigation_api_entries_for_a_same_document_navigation(void* navigation, SessionHistoryEntry* destination_she, u8 navigation_type);
-void web_rust_navigation_update_the_activation(void* navigation, SessionHistoryEntry* previous_entry_for_activation, u8 navigation_type, bool previous_entry_for_activation_document_is_initial_about_blank);
 void web_rust_navigation_traversal_rejected(void* navigation, NavigationAPIMethodTracker* api_method_tracker);
 void web_rust_navigation_traversal_completed(void* navigation, NavigationAPIMethodTracker* api_method_tracker, u8 result);
-
-// Called by Bindings/Rust/src/html/session_history_entry.rs.
-void web_html_session_history_entry_ref(SessionHistoryEntry*);
-void web_html_session_history_entry_unref(SessionHistoryEntry*);
-FlatPtr web_html_session_history_entry_navigation_api_key(SessionHistoryEntry*);
-FlatPtr web_html_session_history_entry_navigation_api_id(SessionHistoryEntry*);
-URL::FFI::RustUrl web_html_session_history_entry_url(SessionHistoryEntry*);
-size_t web_html_session_history_entry_navigation_api_state(SessionHistoryEntry*, u8 const** data);
-void web_html_session_history_entry_set_navigation_api_state(SessionHistoryEntry*, ReadonlyBytes);
-bool web_html_session_history_entry_document_is(SessionHistoryEntry*, DOM::Document*);
-bool web_html_session_history_entry_request_referrer_policy_hides_url(SessionHistoryEntry*);
-bool web_html_session_history_entry_origin_is_same_origin_with(SessionHistoryEntry*, DOM::Document*);
 
 // Called by Bindings/Rust/src/html/navigation.rs and Bindings/Rust/src/html/navigate_event.rs.
 bool web_html_navigation_must_be_a_replace(DOM::Document*, URL::FFI::RustUrl const*);
@@ -65,13 +49,9 @@ void web_html_navigation_request_traversal(void* navigation, DOM::Document*, Fla
 void web_html_navigation_revoke_history_operation(Window*, u64 namespace_id, u64 local_id);
 void web_html_navigation_resume_traverse(Window*, u64 check_namespace_id, u64 check_local_id, u64* namespace_id, u64* local_id);
 void web_html_navigation_perform_url_and_history_update_steps(DOM::Document*, URL::FFI::RustUrl const*, bool has_serialized_data, ReadonlyBytes serialized_data, bool is_push, SameDocumentNavigationKind kind);
-SessionHistoryEntry* web_html_navigation_active_session_history_entry(Window*);
 bool web_html_navigation_navigable_is_top_level_traversable(Window*);
-bool web_html_navigation_is_same_origin_domain_with_element_document(DOM::Document*, DOM::Element*);
-void web_html_navigation_report_navigation_api_state_update(DOM::Document*, SessionHistoryEntry*);
-void web_html_navigation_inform_the_navigation_api_about_aborting_navigation(DOM::Document*);
+void web_html_navigation_report_navigation_api_state_update(DOM::Document*, SessionHistoryEntry*, ReadonlyBytes navigation_api_state);
 void web_html_navigation_restore_scroll_position_data(Window*);
-void web_html_navigation_scroll_to_the_fragment(Window*);
 void web_html_navigation_reset_the_focus(Window*);
 }
 
@@ -104,19 +84,9 @@ bool Navigation::has_entries_and_events_disabled() const
     return web_rust_navigation_has_entries_and_events_disabled(to_abi(this));
 }
 
-bool Navigation::has_ongoing_navigate_event() const
-{
-    return web_rust_navigation_has_ongoing_navigate_event(to_abi(this));
-}
-
 void Navigation::clear_ongoing_navigate_event_and_api_method_tracker()
 {
     web_rust_navigation_clear_ongoing_navigation(to_abi(this));
-}
-
-void Navigation::abort_the_ongoing_navigation()
-{
-    web_rust_navigation_abort_the_ongoing_navigation(to_abi(this));
 }
 
 bool Navigation::suppress_normal_scroll_restoration_during_ongoing_navigation() const
@@ -179,12 +149,6 @@ static Vector<SessionHistoryEntry*> raw_entries(Vector<NonnullRefPtr<SessionHist
     return raw;
 }
 
-void Navigation::initialize_the_navigation_api_entries_for_a_new_document(Vector<NonnullRefPtr<SessionHistoryEntry>> const& new_shes, SessionHistoryEntry& initial_she)
-{
-    auto entries = raw_entries(new_shes);
-    web_rust_navigation_initialize_the_navigation_api_entries_for_a_new_document(to_abi(this), entries.span(), &initial_she);
-}
-
 void Navigation::initialize_the_navigation_api_entries_for_reconstructed_session_history(Vector<NonnullRefPtr<SessionHistoryEntry>> const& new_shes, SessionHistoryEntry& initial_she)
 {
     auto entries = raw_entries(new_shes);
@@ -194,11 +158,6 @@ void Navigation::initialize_the_navigation_api_entries_for_reconstructed_session
 void Navigation::update_the_navigation_api_entries_for_a_same_document_navigation(SessionHistoryEntry& destination_she, NavigationType navigation_type)
 {
     web_rust_navigation_update_the_navigation_api_entries_for_a_same_document_navigation(to_abi(this), &destination_she, to_underlying(navigation_type));
-}
-
-void Navigation::update_the_activation(SessionHistoryEntry& previous_entry_for_activation, NavigationType navigation_type, bool previous_entry_for_activation_document_is_initial_about_blank)
-{
-    web_rust_navigation_update_the_activation(to_abi(this), &previous_entry_for_activation, to_underlying(navigation_type), previous_entry_for_activation_document_is_initial_about_blank);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#history-handling-behavior
@@ -217,60 +176,6 @@ HistoryHandlingBehavior to_history_handling_behavior(Bindings::NavigationHistory
         VERIFY_NOT_REACHED();
     };
     VERIFY_NOT_REACHED();
-}
-
-void web_html_session_history_entry_ref(SessionHistoryEntry* entry)
-{
-    entry->ref();
-}
-
-void web_html_session_history_entry_unref(SessionHistoryEntry* entry)
-{
-    entry->unref();
-}
-
-FlatPtr web_html_session_history_entry_navigation_api_key(SessionHistoryEntry* entry)
-{
-    return entry->navigation_api_key().raw_identity();
-}
-
-FlatPtr web_html_session_history_entry_navigation_api_id(SessionHistoryEntry* entry)
-{
-    return entry->navigation_api_id().raw_identity();
-}
-
-URL::FFI::RustUrl web_html_session_history_entry_url(SessionHistoryEntry* entry)
-{
-    return entry->url().to_rust();
-}
-
-size_t web_html_session_history_entry_navigation_api_state(SessionHistoryEntry* entry, u8 const** data)
-{
-    auto bytes = entry->navigation_api_state().data.bytes();
-    *data = bytes.data();
-    return bytes.size();
-}
-
-void web_html_session_history_entry_set_navigation_api_state(SessionHistoryEntry* entry, ReadonlyBytes state)
-{
-    entry->set_navigation_api_state(storage_serialization_record_from(state));
-}
-
-bool web_html_session_history_entry_document_is(SessionHistoryEntry* entry, DOM::Document* document)
-{
-    return entry->document_state()->document_id() == document->unique_id();
-}
-
-bool web_html_session_history_entry_request_referrer_policy_hides_url(SessionHistoryEntry* entry)
-{
-    auto policy = entry->document_state()->request_referrer_policy();
-    return policy == ReferrerPolicy::ReferrerPolicy::NoReferrer || policy == ReferrerPolicy::ReferrerPolicy::Origin;
-}
-
-bool web_html_session_history_entry_origin_is_same_origin_with(SessionHistoryEntry* entry, DOM::Document* document)
-{
-    auto origin = entry->document_state()->origin();
-    return origin.has_value() && origin->is_same_origin(document->origin());
 }
 
 bool web_html_navigation_must_be_a_replace(DOM::Document* document, URL::FFI::RustUrl const* url)
@@ -358,33 +263,18 @@ void web_html_navigation_perform_url_and_history_update_steps(DOM::Document* doc
     perform_url_and_history_update_steps(*document, url_from_rust(url), move(serialized), is_push ? HistoryHandlingBehavior::Push : HistoryHandlingBehavior::Replace, kind);
 }
 
-SessionHistoryEntry* web_html_navigation_active_session_history_entry(Window* window)
-{
-    return window->navigable()->active_session_history_entry().ptr();
-}
-
 bool web_html_navigation_navigable_is_top_level_traversable(Window* window)
 {
     return window->navigable()->is_top_level_traversable();
 }
 
-bool web_html_navigation_is_same_origin_domain_with_element_document(DOM::Document* document, DOM::Element* element)
-{
-    return element->document().origin().is_same_origin_domain(document->origin());
-}
-
-void web_html_navigation_report_navigation_api_state_update(DOM::Document* document, SessionHistoryEntry* entry)
+void web_html_navigation_report_navigation_api_state_update(DOM::Document* document, SessionHistoryEntry* entry, ReadonlyBytes navigation_api_state)
 {
     auto navigable = document->navigable();
     if (!navigable)
         return;
 
-    navigable->page().client().page_did_update_session_history_entry_navigation_api_state(navigable->id(), session_history_entry_identity(*entry), entry->navigation_api_state());
-}
-
-void web_html_navigation_inform_the_navigation_api_about_aborting_navigation(DOM::Document* document)
-{
-    document->navigable()->inform_the_navigation_api_about_aborting_navigation();
+    navigable->page().client().page_did_update_session_history_entry_navigation_api_state(navigable->id(), session_history_entry_identity(*entry), storage_serialization_record_from(navigation_api_state));
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#process-scroll-behavior
@@ -395,28 +285,6 @@ void web_html_navigation_restore_scroll_position_data(Window* window)
     if (auto navigable = window->navigable()) {
         if (auto entry = navigable->active_session_history_entry())
             navigable->restore_scroll_position_data(*entry);
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#process-scroll-behavior
-void web_html_navigation_scroll_to_the_fragment(Window* window)
-{
-    // 4. Otherwise:
-    // 1. Let document be event's relevant global object's associated Document.
-    auto& document = window->associated_document();
-
-    // 2. If document's indicated part is null, then scroll to the beginning of the document given document. [CSSOMVIEW]
-    auto indicated_part = document.determine_the_indicated_part();
-    if (indicated_part.has<DOM::Element*>() && indicated_part.get<DOM::Element*>() == nullptr) {
-        // INTEROP: Other browsers also clear the document's target element here, as scrolling to the fragment
-        //          does when the indicated part is null.
-        document.set_target_element(nullptr);
-        document.scroll_to_the_beginning_of_the_document();
-    }
-
-    // 3. Otherwise, scroll to the fragment given document.
-    else {
-        document.scroll_to_the_fragment(indicated_part);
     }
 }
 

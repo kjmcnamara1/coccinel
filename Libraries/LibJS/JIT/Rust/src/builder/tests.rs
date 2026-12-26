@@ -770,6 +770,74 @@ fn strict_equality_of_identity_comparable_values_compares_bits() {
 }
 
 #[test]
+fn instanceof_depends_on_the_prototype_chain_of_the_target() {
+    use crate::snapshot::{CellId, GlobalValueSnapshot, OrdinaryHasInstanceSnapshot};
+    let coordinate = crate::bytecode::EnvironmentCoordinate { hops: 0, index: 2 };
+    // Another instruction runs code before the `a0 instanceof target`.
+    let program = assemble(|_| {
+        vec![
+            Instruction::ToString { dst: r(7), value: a(0) },
+            Instruction::GetInitializedBinding {
+                value_feedback: 0,
+                dst: r(5),
+                cache: coordinate,
+            },
+            Instruction::InstanceOf {
+                dst: r(6),
+                lhs: a(0),
+                rhs: r(5),
+            },
+            Instruction::Return { value: r(6) },
+        ]
+    });
+    let function = CellId::from_address(0x1234);
+    let validity = CellId::from_address(0x8000);
+    let graph_for = |prototype_chain_validity: Option<CellId>| {
+        let mut snapshot = snapshot_for(&program, test_layout());
+        snapshot.executables[0].captured_bindings = snapshot.add(&[(
+            coordinate,
+            GlobalValueSnapshot {
+                bits: value::tagged(value::OBJECT_TAG) | function.test_address(),
+                cell: Some(function),
+                intrinsic: None,
+                inline_executable: None,
+                typed_array: None,
+                has_instance: Some(OrdinaryHasInstanceSnapshot {
+                    shape: CellId::from_address(0x100),
+                    dictionary_generation: None,
+                    prototype_chain_validity,
+                    prototype_offset: 1,
+                }),
+            },
+        )]);
+        let graph = optimized_graph(&snapshot);
+        let text = dump(&graph, &test_layout());
+        assert!(text.contains("HasInPrototypeChain"), "{text}");
+        (
+            graph.dependencies.to_vec(),
+            graph.embedded_cells.contains(&validity),
+            text,
+        )
+    };
+
+    // A target that inherits from %Function.prototype% directly.
+    let (dependencies, embeds_validity, text) = graph_for(None);
+    assert!(dependencies.is_empty(), "{text}");
+    assert!(!embeds_validity, "{text}");
+    assert!(!text.contains("AssumeValid"), "{text}");
+
+    // A target with objects in between, like a derived class.
+    let (dependencies, embeds_validity, text) = graph_for(Some(validity));
+    assert_eq!(
+        dependencies,
+        [crate::code::Dependency::WatchpointSetValid(validity)],
+        "{text}"
+    );
+    assert!(embeds_validity, "{text}");
+    assert!(text.contains("AssumeValid"), "{text}");
+}
+
+#[test]
 fn loose_equality_with_null_tests_htmldda_objects_inline() {
     // `return a0 == null`.
     let program = assemble(|_| {
@@ -1970,6 +2038,15 @@ pub(crate) mod inlining {
     /// The IR of `return a0.value` whose cache entries call getters that
     /// are closures of the callee `return this`.
     fn dump_getter_call(getters: &[u64], exit_sites: Vec<(u32, ExitKind)>) -> String {
+        dump_getter_call_with_budget(getters, exit_sites, 250)
+    }
+
+    /// Like `dump_getter_call()`, with a budget of `budget_instructions` for the callees that are not inlined always.
+    fn dump_getter_call_with_budget(
+        getters: &[u64],
+        exit_sites: Vec<(u32, ExitKind)>,
+        budget_instructions: u32,
+    ) -> String {
         use super::property_access::{add_caches, cache, get_by_id, own};
         use crate::snapshot::{AccessorFunctionSnapshot, PropertyCacheEntrySnapshot, PropertyCacheEntryType};
         let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
@@ -1998,7 +2075,15 @@ pub(crate) mod inlining {
             .collect();
         snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(entries)]);
         snapshot.executables[0].exit_sites = snapshot.add(&exit_sites);
+        snapshot.options.inlining.budget_instructions = budget_instructions;
         dump(&optimized_graph(&snapshot), &test_layout())
+    }
+
+    #[test]
+    fn small_getters_are_inlined_without_any_budget_left() {
+        let dump = dump_getter_call_with_budget(&[CALLEE_FUNCTION], Vec::new(), 0);
+        assert!(dump.contains("CheckAccessorFunction"), "{dump}");
+        assert!(!dump.contains("ProbePropertyCache"), "{dump}");
     }
 
     #[test]

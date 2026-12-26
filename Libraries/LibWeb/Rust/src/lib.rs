@@ -36,12 +36,14 @@ use ladybird_test_links as _;
 pub(crate) use libcompositing_rust::fast_hash;
 
 pub(crate) mod animations;
+pub mod compositor;
 pub mod crypto;
 pub(crate) mod css;
 pub mod dom;
 pub mod domurl;
 pub mod editing;
 pub mod html;
+pub mod image_decoder;
 pub(crate) mod layout;
 pub(crate) mod mathml;
 pub(crate) mod namespace;
@@ -50,6 +52,7 @@ pub(crate) mod painting;
 pub(crate) use libweb_css_parser::platform;
 pub(crate) mod render_state;
 pub mod selection;
+pub mod service_worker;
 pub(crate) mod stage;
 pub(crate) mod stage_thread;
 pub(crate) mod style_layout_pool;
@@ -94,6 +97,7 @@ pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 
 pub use layout::bidi::BidiLine;
 pub use layout::paint_timing;
+pub use layout::text_chunker::for_each_font_run;
 pub use libweb_css_parser::ua_stylesheets;
 
 pub mod typed_om {

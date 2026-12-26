@@ -15,7 +15,6 @@
 //! An object has one wrapper per wrapper world, as an implementation object of the C++ bindings has
 //! (Documentation/WrapperArchitecture.md), and wrap() finds or creates it.
 
-use core::cell::Cell;
 use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
@@ -25,10 +24,10 @@ use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, DirectGetterFunction, EmbedderCell, EmbedderClass,
     EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
-    JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, NativeAccessorFunctions, Object,
-    PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm,
-    ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets, get_function_realm, host_class_of,
-    host_data_of, is_host_instance_of,
+    JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, JSHostObjectHooks,
+    NativeAccessorFunctions, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction,
+    RawNativeFunctionPointer, Realm, RecordedCell, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets,
+    get_function_realm, host_class_of, host_data_of, is_host_instance_of,
 };
 use libweb_rust::dom::bindings::InterfaceObjectRef;
 
@@ -41,29 +40,31 @@ use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::global_object::global_object_is_window;
 use crate::bindings::intrinsics::{
-    add_interface_prototype_to_table, create_wrapper_with_kept_shape, define_unforgeable_members,
+    add_interface_prototype_to_table, create_wrapper_with_kept_shape, define_unforgeable_members_of_new_wrapper,
     ensure_interface_object, ensure_interface_prototype_object, interface_prototype_in_table,
 };
 use crate::bindings::platform_object::preserve_identity_of_wrapper;
-use crate::bindings::realm_data::{world_data, wrapper_world_of};
+use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::services::{
     web_bindings_relevant_settings_object_of_node_document, web_bindings_settings_object_exposes_experimental_member,
 };
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world_realms::{realm_of_world_for_window, window_of_realm};
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
+use crate::bindings::wrapper_world::WrapperWorld;
 use crate::html::environments::{
     clean_up_after_running_a_callback, clean_up_after_running_script, prepare_to_run_a_callback, prepare_to_run_script,
     run_in_realm_of_world,
 };
 use crate::html::{cross_origin, exception_reporting};
 
-/// What an implementation can tell the bindings about its objects, as a C++ implementation object does by overriding
-/// the virtual functions of Web::Bindings::Wrappable.
+/// What an implementation can tell the bindings about its objects.
 pub(crate) trait Wrappable {
+    const WRAPPER_HOOKS: Option<&'static JSHostObjectHooks> = None;
+    const EXTRA_WRAPPER_FLAGS: u32 = 0;
+
     /// The realm of the relevant global object of the object, which the wrapper of the object in the main world is
-    /// created in, as Wrappable::relevant_global_impl() decides for a C++ implementation object. Without one, the
-    /// wrapper is created in the realm that first asks for it.
+    /// created in. Without one, the wrapper is created in the realm that first asks for it.
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         None
     }
@@ -72,6 +73,11 @@ pub(crate) trait Wrappable {
     /// sweeps and counts towards the bytes that make it collect, as Cell::external_memory_size() of a C++
     /// implementation object.
     const OWNS_EXTERNAL_MEMORY: bool = false;
+
+    /// Whether every change to external_memory_size() dirties a card of the object, so that minor collections need not
+    /// ask for it again. This is so if it only reads fields that never change, that are in a GcRefCell or a
+    /// RecordedCell, or whose every change calls remember(), and not if it reads state that something else can change.
+    const RECORDS_EXTERNAL_MEMORY_SIZE: bool = false;
 
     /// Whether the memory outside the heap that the object owns was made with it, so that allocating the object counts
     /// it towards the next collection. Not so for an object that reports memory another object holds as well, as a CSS
@@ -130,7 +136,7 @@ pub(crate) trait Wrappable {
 #[derive(Trace)]
 #[repr(C)]
 pub(crate) struct Wrapped<T: Trace> {
-    main_world_wrapper: Cell<Option<Gc<HostObject>>>,
+    main_world_wrapper: RecordedCell<Option<Gc<HostObject>>>,
     implementation: T,
 }
 
@@ -162,9 +168,6 @@ pub(crate) type Ref<T> = Gc<EmbedderCell<Wrapped<T>>>;
 /// interface: where an object of the interface keeps what it is as an object of the inherited interface. The
 /// attributes and operations of the inherited interface run on that.
 pub(crate) trait Inherits<Parent> {
-    /// Whether the parent is at the start of the implementation, where a [DirectGetter] of the parent finds its field.
-    const PARENT_IS_AT_START: bool = false;
-
     fn parent(&self) -> &Parent;
 }
 
@@ -186,8 +189,6 @@ macro_rules! inherits {
         };
 
         impl $crate::bindings::interface::Inherits<$parent> for $child {
-            const PARENT_IS_AT_START: bool = true;
-
             fn parent(&self) -> &$parent {
                 &self.$field
             }
@@ -203,7 +204,6 @@ pub(crate) use inherits;
 /// The cell is still of its own class, so wrapping the result would make a wrapper of the wrong interface.
 pub(crate) fn upcast<T: Interface + InlineParent<P>, P: Interface>(object: Ref<T>) -> Ref<P> {
     const {
-        assert!(T::PARENT_IS_AT_START);
         assert!(Wrapped::<T>::IMPLEMENTATION_OFFSET_IN_CELL == Wrapped::<P>::IMPLEMENTATION_OFFSET_IN_CELL);
     };
     // SAFETY: The cell is live, and its implementation starts with that of `P`, at the same offset.
@@ -235,9 +235,20 @@ impl<T: Wrappable + Trace> ExternalMemorySize for Wrapped<T> {
     }
 }
 
+pub(crate) const fn wrapper_host_class<T: Wrappable>(mut host: JSHostClass) -> JSHostClass {
+    if let Some(hooks) = T::WRAPPER_HOOKS {
+        host.hooks = core::ptr::from_ref(hooks).cast();
+    }
+    host.flags |= T::EXTRA_WRAPPER_FLAGS;
+    host
+}
+
 /// The class of the cells of the objects of an interface, which the generated bindings of the interface define once.
 pub(crate) const fn cell_class<T: Wrappable + Trace + 'static>(name: &'static str) -> EmbedderClass<Wrapped<T>> {
-    let class = if T::OWNS_EXTERNAL_MEMORY {
+    let class = if T::OWNS_EXTERNAL_MEMORY && T::RECORDS_EXTERNAL_MEMORY_SIZE {
+        // SAFETY: The interface says so, see Wrappable::RECORDS_EXTERNAL_MEMORY_SIZE.
+        unsafe { EmbedderClass::new_with_recorded_external_memory_size(name) }
+    } else if T::OWNS_EXTERNAL_MEMORY {
         EmbedderClass::new_with_external_memory_size(name)
     } else {
         EmbedderClass::new(name)
@@ -282,7 +293,7 @@ impl<T: Wrappable + Trace + Sized + 'static> Interface for T {
 /// A new object of the interface, built as Heap::allocate() builds a cell.
 pub(crate) fn allocate<T: Interface>(vm: &Vm, build: impl FnOnce(&DeferGc<'_>) -> T) -> Ref<T> {
     let object = T::CELL_CLASS.allocate(vm, |defer_gc| Wrapped {
-        main_world_wrapper: Cell::new(None),
+        main_world_wrapper: RecordedCell::new(None),
         implementation: build(defer_gc),
     });
     // NB: The memory the object owns outside the heap counts towards the next collection too, or a page could make
@@ -343,20 +354,7 @@ pub(crate) fn this_object(
     identifier: &str,
     check_type: SecurityCheckType,
 ) -> ThrowCompletionOr<(Gc<Object>, Gc<Realm>)> {
-    let mut this_value = vm.this_value();
-    if this_value.is_nullish() {
-        let current_realm = vm.current_realm().expect("a native function runs in a realm");
-        this_value = Value::from_object(current_realm.global_object());
-    }
-    if this_value.is_object() {
-        let object = this_value.as_object();
-        if is_host_instance_of(&object, wrapper_class) {
-            return Ok((object, object.shape().realm()));
-        }
-    }
-    // NB: This runs after the check above, which no Window passes.
-    perform_a_security_check(vm, this_value, identifier, check_type)?;
-    vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&interface_name])
+    this_object_of_host_class(vm, wrapper_class, interface_name, identifier, check_type)
 }
 
 /// The object an attribute or an operation of an interface implemented in C++ runs on, if it is a wrapper of an object
@@ -381,9 +379,7 @@ pub(crate) fn this_cpp_object(
             return Ok((object, object.shape().realm()));
         }
     }
-    // NB: This runs after the check above, which no Window or Location object passes.
-    perform_a_security_check(vm, this_value, identifier, check_type)?;
-    vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
+    this_is_no_object_of_the_interface(vm, this_value, name, identifier, check_type)
 }
 
 /// The wrapper that a member of an interface implemented in C++ runs on, if the this value is one of the host class, which
@@ -397,32 +393,86 @@ pub(crate) fn this_object_of_host_class(
     identifier: &str,
     check_type: SecurityCheckType,
 ) -> ThrowCompletionOr<(Gc<Object>, Gc<Realm>)> {
+    if let Some(object) = as_object_of_host_class(vm.this_value(), host_class) {
+        return Ok((object, object.shape().realm()));
+    }
+    this_object_of_host_class_slow_case(vm, host_class, name, identifier, check_type)
+}
+
+#[inline(always)]
+fn as_object_of_host_class(value: Value, host_class: &'static JSHostClass) -> Option<Gc<Object>> {
+    value
+        .is_object()
+        .then(|| value.as_object())
+        .filter(|object| is_host_instance_of(object, host_class))
+}
+
+#[inline(never)]
+fn this_object_of_host_class_slow_case(
+    vm: &Vm,
+    host_class: &'static JSHostClass,
+    name: &str,
+    identifier: &str,
+    check_type: SecurityCheckType,
+) -> ThrowCompletionOr<(Gc<Object>, Gc<Realm>)> {
     let mut this_value = vm.this_value();
     if this_value.is_nullish() {
         let current_realm = vm.current_realm().expect("a native function runs in a realm");
         this_value = Value::from_object(current_realm.global_object());
-    }
-    if this_value.is_object() {
-        let object = this_value.as_object();
-        if is_host_instance_of(&object, host_class) {
+        if let Some(object) = as_object_of_host_class(this_value, host_class) {
             return Ok((object, object.shape().realm()));
         }
     }
-    this_is_no_object_of_host_class(vm, this_value, name, identifier, check_type)
+    this_is_no_object_of_the_interface(vm, this_value, name, identifier, check_type)
 }
 
 #[cold]
 #[inline(never)]
-fn this_is_no_object_of_host_class(
+fn this_is_no_object_of_the_interface(
     vm: &Vm,
     this_value: Value,
     name: &str,
     identifier: &str,
     check_type: SecurityCheckType,
 ) -> ThrowCompletionOr<(Gc<Object>, Gc<Realm>)> {
-    // NB: This runs after the check above, which no Window or Location object passes.
+    // NB: This runs after the checks of the callers, which no Window or Location object passes.
     perform_a_security_check(vm, this_value, identifier, check_type)?;
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
+}
+
+/// An inherited member borrows the base implementation without getting a Ref<T> it could wrap as the base class.
+pub(super) struct Receiver<T: Interface> {
+    cell: Gc<CellHeader>,
+    implementation: core::marker::PhantomData<T>,
+}
+
+impl<T: Interface> Receiver<T> {
+    pub(super) fn of_wrapper(wrapper: Gc<Object>) -> Self {
+        assert!(is_host_instance_of(&wrapper, T::wrapper_class()));
+        // SAFETY: The wrapper passed the receiver check for T.
+        unsafe { Self::of_checked_wrapper(wrapper) }
+    }
+
+    /// # Safety
+    /// The wrapper must have passed the receiver check for T.
+    pub(super) unsafe fn of_checked_wrapper(wrapper: Gc<Object>) -> Self {
+        let cell = host_data_of(&wrapper).expect("a wrapper holds the cell of its object");
+        Self {
+            // SAFETY: The wrapper keeps its implementation cell alive.
+            cell: unsafe { Gc::from_non_null(cell.cast()) },
+            implementation: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: Interface> Deref for Receiver<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        let cell = self.cell.as_ptr();
+        // SAFETY: The bindings require InlineParent at each step from the wrapper's class to T.
+        unsafe { &*cell.byte_add(Wrapped::<T>::IMPLEMENTATION_OFFSET_IN_CELL).cast::<T>() }
+    }
 }
 
 /// The object that a wrapper of exactly the interface wraps.
@@ -523,7 +573,7 @@ pub(crate) fn wrap<T: Interface>(cx: &BrandedCallContext<'_>, object: Ref<T>) ->
         return wrapper.upcast();
     }
 
-    if let Some(wrapper) = world_data(vm, realm).wrappers.wrapper_for(cell_header_of(object)) {
+    if let Some(wrapper) = wrapper_world.wrappers().wrapper_for(cell_header_of(object)) {
         return wrapper;
     }
     // NB: The wrapper is in the realm that the relevant global object of the object, if that is a Window, has in the
@@ -537,12 +587,12 @@ pub(crate) fn wrap<T: Interface>(cx: &BrandedCallContext<'_>, object: Ref<T>) ->
         });
     // NB: Creating the realm of the Window in the world sets up its web interfaces, which may have wrapped the object.
     if wrapper_realm != realm
-        && let Some(wrapper) = world_data(vm, realm).wrappers.wrapper_for(cell_header_of(object))
+        && let Some(wrapper) = wrapper_world.wrappers().wrapper_for(cell_header_of(object))
     {
         return wrapper;
     }
     let wrapper = create_wrapper(vm, wrapper_realm, object);
-    register_wrapper_outside_main_world(vm, wrapper_realm, object, wrapper);
+    register_wrapper_outside_main_world(vm, wrapper_world, object, wrapper);
     wrapper.upcast()
 }
 
@@ -571,10 +621,11 @@ pub(crate) fn construct_wrapper<T: Interface>(
     );
     let wrapper = create_wrapper(vm, realm, object);
     wrapper.set_prototype(vm, Some(prototype));
-    if wrapper_world_of(vm, realm).is_main_world() {
+    let wrapper_world = wrapper_world_of(vm, realm);
+    if wrapper_world.is_main_world() {
         object.main_world_wrapper.set(Some(wrapper));
     } else {
-        register_wrapper_outside_main_world(vm, realm, object, wrapper);
+        register_wrapper_outside_main_world(vm, wrapper_world, object, wrapper);
     }
     wrapper
 }
@@ -645,12 +696,12 @@ fn cell_header_of<T: Interface>(object: Ref<T>) -> Gc<CellHeader> {
 
 fn register_wrapper_outside_main_world<T: Interface>(
     vm: &Vm,
-    realm: Gc<Realm>,
+    wrapper_world: WrapperWorld,
     object: Ref<T>,
     wrapper: Gc<HostObject>,
 ) {
-    world_data(vm, realm)
-        .wrappers
+    wrapper_world
+        .wrappers()
         .set_wrapper(vm, cell_header_of(object), wrapper.upcast());
 }
 
@@ -674,7 +725,7 @@ fn create_wrapper<T: Interface>(vm: &Vm, realm: Gc<Realm>, object: Ref<T>) -> Gc
         )
     };
     if let Some(interface_name) = T::UNFORGEABLE_MEMBERS_INTERFACE {
-        define_unforgeable_members(vm, realm, wrapper.upcast(), interface_name);
+        define_unforgeable_members_of_new_wrapper(vm, realm, wrapper.upcast(), T::INTERFACE_NAME, interface_name);
     }
     T::initialize_wrapper(vm, wrapper.upcast());
     wrapper

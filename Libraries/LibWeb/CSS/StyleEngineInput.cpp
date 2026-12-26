@@ -138,19 +138,6 @@ bool StyleEngineFFI::web_css_is_in_style_stabilization_epoch(DOM::Node const* do
     return as<DOM::Document>(*document).is_in_style_stabilization_epoch();
 }
 
-// The element-backed pseudo-element an element in its host's shadow tree stands for, as one plus
-// its kind, or zero.
-static u8 associated_pseudo_kind_plus_one(DOM::Element const& element)
-{
-    auto pseudo_element = element.associated_shadow_host_pseudo_element();
-    return pseudo_element.has_value() ? static_cast<u8>(to_underlying(*pseudo_element) + 1) : 0;
-}
-
-u8 StyleEngineFFI::web_css_associated_pseudo_kind_plus_one(DOM::Node const* element)
-{
-    return associated_pseudo_kind_plus_one(as<DOM::Element>(*element));
-}
-
 void publish_presentational_hints(DOM::Element& element)
 {
     // OPTIMIZATION: Rust already has all the hints for SVG elements without link or dimension hints.
@@ -178,6 +165,17 @@ void republish_presentational_hints(DOM::Element& element)
     publish_presentational_hints(element);
     // The hints moved, and so does the style they are cascaded into.
     record_element_declarations_changed(element, ElementDeclarationKind::SvgPresentationAttribute, true, true);
+}
+
+void StyleEngineFFI::web_css_note_local_link_state_withheld(DOM::Node const* document)
+{
+    const_cast<DOM::Document&>(as<DOM::Document>(*document)).style_computer().style_engine().note_local_link_state_withheld();
+}
+
+void StyleEngineFFI::web_css_republish_active_link_color_hint(DOM::Node const* element)
+{
+    if (element->document().active_link_color().has_value())
+        republish_presentational_hints(const_cast<DOM::Element&>(as<DOM::Element>(*element)));
 }
 
 // Whether the element has hints to publish that come from beside its own presentational attributes.
@@ -303,7 +301,7 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
     }
     if (auto const* video = as_if<HTML::HTMLVideoElement>(element)) {
         SizeWithAspectRatio natural_size;
-        if (auto size = video->natural_element_size(); size.has_value()) {
+        if (auto size = HTML::natural_video_element_size(*video); size.has_value()) {
             if (size->is_empty())
                 natural_size = { 0, 0, {} };
             else
@@ -344,8 +342,9 @@ void publish_withheld_element_features(StyleEngine& style_engine, StyleComputer&
             continue;
         auto& element = *registered;
         auto node = element.style_node_id();
-        if (now_read.local_link_state && element.matches_local_link_pseudo_class())
-            StyleEngineFFI::style_engine_record_element_state_changed(&element, StyleEngineFFI::FfiStateFact::LocalLink, true);
+        // NB: The row may hold that the link was a local link before a URL change that was withheld.
+        if (now_read.local_link_state && element.matches_link_pseudo_class())
+            StyleEngineFFI::style_engine_record_element_state_changed(&element, StyleEngineFFI::FfiStateFact::LocalLink, element.matches_local_link_pseudo_class());
         auto const* html_element = as_if<HTML::HTMLElement>(element);
         if (now_read.validity_state && html_element && (HTML::is_form_associated_element(*html_element) || is<HTML::HTMLFormElement>(element) || is<HTML::HTMLFieldSetElement>(element)))
             Invalidation::record_validity_states(element);
@@ -377,21 +376,9 @@ DOM::Node const* StyleEngineFFI::web_css_begin_subtree_arrivals(DOM::Node const*
     return hovered_element_of(as<DOM::Document>(*document_node).hovered_node());
 }
 
-void StyleEngineFFI::web_css_text_style_node_cleared(DOM::Node const* text, u32 old_style_node)
+void StyleEngineFFI::web_css_set_element_style_node_id(DOM::Node const* node, u32 style_node)
 {
-    Layout::Node::dom_node_style_node_changed(const_cast<DOM::Node&>(*text), StyleNodeID { old_style_node });
-}
-
-u8 StyleEngineFFI::web_css_set_element_style_node_id(DOM::Node const* node, u32 style_node)
-{
-    auto& element = const_cast<DOM::Element&>(as<DOM::Element>(*node));
-    element.set_style_node_id(StyleNodeID { style_node });
-    u8 facts = 0;
-    if (element.is_size_query_container())
-        facts |= SIZE_CONTAINER_IS_QUERIED;
-    if (element.style_depends_on_size_container_query())
-        facts |= SIZE_CONTAINER_DEPENDENT;
-    return facts;
+    const_cast<DOM::Element&>(as<DOM::Element>(*node)).set_style_node_id(StyleNodeID { style_node });
 }
 
 DOM::Node const* StyleEngineFFI::web_css_hovered_element(DOM::Node const* document)
@@ -421,8 +408,6 @@ void StyleEngineFFI::web_css_element_arrival_facts(DOM::Node const* element_node
     };
     set(FfiStateFact::Target, element.is_target());
     set(FfiStateFact::PictureInPicture, element.is_picture_in_picture_element());
-    if (asks & ARRIVAL_ASKS_FOCUS_VISIBLE)
-        set(FfiStateFact::FocusVisible, element.should_indicate_focus());
     if (asks & ARRIVAL_ASKS_LOCAL_LINK)
         set(FfiStateFact::LocalLink, element.matches_local_link_pseudo_class());
     if (asks & ARRIVAL_ASKS_MEDIA_STATES) {
@@ -430,7 +415,6 @@ void StyleEngineFFI::web_css_element_arrival_facts(DOM::Node const* element_node
             set(fact, web_css_element_matches_state_fact(&element, to_underlying(fact)));
     }
 
-    facts->associated_pseudo_kind_plus_one = associated_pseudo_kind_plus_one(element);
     // NB: Whether scripting is enabled is asked here, as the facts are, rather than across the boundary once more.
     if (element.local_name() == HTML::TagNames::noscript && element.document().is_scripting_enabled())
         facts->answers |= ARRIVAL_ANSWERS_NOSCRIPT_WITHOUT_BOX;
@@ -525,7 +509,7 @@ void StyleEngineFFI::web_css_mark_boxes_after_language_change(DOM::Node const* n
     }
     auto const& element = as<DOM::Element>(*node);
     auto const* arena = element.document().layout_node_arena_if_created();
-    element.for_each_synthetic_pseudo_element([&](PseudoElement pseudo_element, DOM::SyntheticPseudoElement const&) {
+    element.for_each_synthetic_pseudo_element([&](PseudoElement pseudo_element) {
         Layout::RustFFI::render_state_mark_pseudo_element_box(arena->host(), element.style_node_id().value(), Layout::Node::encode_generated_for(pseudo_element), marks);
     });
 }
@@ -534,19 +518,6 @@ Layout::RustFFI::DocumentHost const* style_engine_host_for_identified(DOM::Eleme
 {
     auto* style_engine = style_engine_for_identified(element);
     return style_engine ? style_engine->host() : nullptr;
-}
-
-void record_element_emptiness_changed(DOM::Element& element, DOM::Node const& changing_child, bool counted_before, bool counts_after)
-{
-    if (counted_before == counts_after || element.style_node_id() == no_style_node)
-        return;
-    // The engine reads an element's element children from its tree, so what it holds here is whether the element has
-    // text: an element child that comes or goes beside the text leaves it as it is.
-    for (GC::Ptr<DOM::Node const> child = element.first_child(); child; child = child->next_sibling()) {
-        if (GC::Ptr<DOM::Text const> text = as_if<DOM::Text>(*child); text && child.ptr() != &changing_child && !DOM::data_of(*text).is_empty())
-            return;
-    }
-    StyleEngineFFI::style_engine_record_element_emptiness(&element, !counts_after);
 }
 
 // An element can arrive with a style attribute already written, so this is published on arrival as
@@ -656,11 +627,12 @@ bool StyleEngineFFI::web_css_streams_rule_writes(DOM::Node const* document_node)
 
 void StyleEngineFFI::web_css_sheet_lend_base_url(void const* companion, DOM::Node const* document_node, void* context, void (*call)(void*, ReadonlySpan<u8>))
 {
-    auto base_url = state_of(companion).style_resource_base_url();
-    if (document_node)
-        base_url = base_url.value_or(document_of(document_node).base_url());
-    auto serialized_base_url = base_url.has_value() ? base_url->serialize() : String {};
-    call(context, serialized_base_url.bytes());
+    if (auto base_url = state_of(companion).style_resource_base_url(); base_url.has_value()) {
+        auto serialized_base_url = base_url->serialize();
+        call(context, serialized_base_url.bytes());
+        return;
+    }
+    call(context, document_node ? document_of(document_node).serialized_base_url().bytes() : ReadonlyBytes {});
 }
 
 void StyleEngineFFI::web_css_sheet_recalculate_rule_caches(void const* companion)
@@ -777,12 +749,13 @@ void defer_validity_states(DOM::Element& element)
         style_engine->defer_element_validity_states(element);
 }
 
-void record_element_id_changed(DOM::Element& element, Optional<Utf16FlyString> const& new_value)
+void StyleEngineFFI::web_css_record_element_id_changed(DOM::Node const* node)
 {
+    auto& element = const_cast<DOM::Element&>(as<DOM::Element>(*node));
     auto* style_engine = style_engine_for_identified(element);
     if (!style_engine) {
-        if (new_value.has_value())
-            StyleEngineFFI::style_engine_record_waiting_element_name_changed(&element, new_value->raw_identity(), false);
+        if (element.id().has_value())
+            StyleEngineFFI::style_engine_record_waiting_element_name_changed(&element, element.id()->raw_identity(), false);
         return;
     }
 

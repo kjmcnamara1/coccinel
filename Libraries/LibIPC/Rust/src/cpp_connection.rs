@@ -15,10 +15,10 @@ use core::ffi::c_void;
 use core::marker::PhantomData;
 
 use crate::attachment::Attachment;
-use crate::reply::ReplyTo;
+use crate::reply::{CancellationCallback, ReplyTo};
 use crate::wire::{
-    Decode, DecodeError, Decoder, DispatchError, EncodeError, EncodedMessage, EndpointMessage, MessageHeader,
-    Misbehavior, SyncMessage, decode_message_header,
+    Decode, DecodeError, Decoder, DispatchError, Encode, EncodeError, EncodedMessage, Encoder, EndpointMessage,
+    MessageHeader, Misbehavior, SyncMessage, decode_message_header,
 };
 
 /// A Mach port name and its disposition on Apple, a handle or socket and its kind on Windows, and a descriptor elsewhere:
@@ -122,6 +122,15 @@ impl RawAttachment {
     }
 }
 
+/// The bytes and the attachments of a value for C++ to decode, which takes the attachments over.
+pub fn encode_for_cpp(value: impl Encode) -> Result<(Vec<u8>, Vec<RawAttachment>), EncodeError> {
+    let mut encoder = Encoder::new();
+    encoder.encode_owned(value)?;
+    let (bytes, attachments) = encoder.finish();
+    let attachments = attachments.into_iter().map(RawAttachment::from_attachment);
+    Ok((bytes, attachments.collect()))
+}
+
 /// A message that a C++ connection received and hands over undecoded, with where what Rust makes of it goes:
 /// `IPC::FfiRawMessage`.
 #[repr(C)]
@@ -132,31 +141,6 @@ pub struct RawMessage<'a> {
     respond: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>),
     did_misbehave: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
     make_reply_poster: Option<unsafe extern "C" fn(*mut c_void) -> FfiThreadSafeMessagePoster>,
-}
-
-/// One reference to the immutable storage an `IPC::RawMessage` received.
-#[repr(C)]
-pub struct FfiReceivedMessageBytes {
-    bytes: ak::Span<'static, u8>,
-    owner: *mut c_void,
-    destroy: unsafe extern "C" fn(*mut c_void),
-}
-
-// SAFETY: C++ lends bytes for the lifetime of the owner. Its storage is immutable and atomically reference counted,
-// and the destruction callback may release the owner from any thread.
-unsafe impl Send for FfiReceivedMessageBytes {}
-
-impl FfiReceivedMessageBytes {
-    pub fn bytes(&self) -> &[u8] {
-        self.bytes.as_slice()
-    }
-}
-
-impl Drop for FfiReceivedMessageBytes {
-    fn drop(&mut self) {
-        // SAFETY: IPC::RawMessage::release_payload gave us this owner and the callback that releases it.
-        unsafe { (self.destroy)(self.owner) };
-    }
 }
 
 impl RawMessage<'_> {
@@ -221,6 +205,14 @@ impl EncodedValue<'_> {
 pub struct FfiThreadSafeMessagePoster {
     poster_with_one_reference: *mut c_void,
     try_post: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>) -> bool,
+    set_cancellation_callback: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        *mut c_void,
+        unsafe extern "C" fn(*mut c_void),
+        unsafe extern "C" fn(*mut c_void),
+    ),
+    forget_cancellation_callback: unsafe extern "C" fn(*mut c_void, u64),
     r#ref: unsafe extern "C" fn(*mut c_void),
     unref: unsafe extern "C" fn(*mut c_void),
 }
@@ -249,8 +241,7 @@ const _: () = {
     #[cfg(windows)]
     assert!(size_of::<RawAttachment>() == 16);
     assert!(size_of::<RawMessage<'_>>() == size_of::<[usize; 8]>());
-    assert!(size_of::<FfiReceivedMessageBytes>() == 4 * size_of::<usize>());
-    assert!(size_of::<FfiThreadSafeMessagePoster>() == 4 * size_of::<usize>());
+    assert!(size_of::<FfiThreadSafeMessagePoster>() == 6 * size_of::<usize>());
     assert!(size_of::<FfiConnection>() == 4 * size_of::<usize>());
 };
 
@@ -370,6 +361,34 @@ impl ThreadSafeMessagePoster {
                 ak::Span::new(&raw_attachments),
             )
         }
+    }
+
+    pub(crate) fn set_cancellation_callback(&self, request_id: u64, callback: CancellationCallback) {
+        unsafe extern "C" fn run(context: *mut c_void) {
+            // SAFETY: The context is the callback below, which C++ runs once, before it destroys it.
+            let callback = unsafe { &mut *context.cast::<Option<CancellationCallback>>() };
+            callback.take().expect("a request is cancelled once")();
+        }
+        unsafe extern "C" fn destroy(context: *mut c_void) {
+            // SAFETY: C++ gives up the callback below.
+            drop(unsafe { Box::from_raw(context.cast::<Option<CancellationCallback>>()) });
+        }
+        let context = Box::into_raw(Box::new(Some(callback)));
+        // SAFETY: This holds a reference to the poster, which takes the callback over.
+        unsafe {
+            (self.0.set_cancellation_callback)(
+                self.0.poster_with_one_reference,
+                request_id,
+                context.cast(),
+                run,
+                destroy,
+            );
+        }
+    }
+
+    pub(crate) fn forget_cancellation_callback(&self, request_id: u64) {
+        // SAFETY: This holds a reference to the poster.
+        unsafe { (self.0.forget_cancellation_callback)(self.0.poster_with_one_reference, request_id) };
     }
 }
 

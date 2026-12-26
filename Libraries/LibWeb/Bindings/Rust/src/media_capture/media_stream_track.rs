@@ -14,7 +14,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{self as raw, ThrowCompletionOr, Trace, Vm};
+use libjs_rust::api::{self as raw, Gc, GcWeak, RecordedCell, ThrowCompletionOr, Trace, Vm};
 use libweb_rust::crypto::crypto::generate_random_uuid;
 
 use super::canvas_capture_media_stream_track::CanvasCaptureMediaStreamTrack;
@@ -26,6 +26,7 @@ use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::{BrandedCallContext, StoredPromise, Value};
 use crate::dom::event::Event;
+use crate::html::html_canvas_element;
 
 unsafe extern "C" {
     fn web_track_media_create() -> *mut c_void;
@@ -76,7 +77,7 @@ impl DisplayCaptureSurface {
 #[derive(Trace)]
 pub(crate) struct MediaStreamTrack {
     event_target: CppEventTarget,
-    this: Cell<Option<AnyMediaStreamTrack>>,
+    this: RecordedCell<Option<AnyMediaStreamTrack>>,
     media: CppCell,
 
     // [[Kind]]
@@ -145,7 +146,7 @@ impl MediaStreamTrack {
         // NB: TrackMedia holds [[Source]], which whoever makes the track gives it.
         Self {
             event_target: CppEventTarget::new(),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             // SAFETY: LibWeb returns a new, live TrackMedia.
             media: unsafe { CppCell::from_raw(web_track_media_create()) },
 
@@ -188,6 +189,14 @@ impl MediaStreamTrack {
         self.muted.get()
     }
 
+    pub(crate) fn label_value(&self) -> &Utf16String {
+        &self.label
+    }
+
+    pub(crate) fn enabled_value(&self) -> bool {
+        self.enabled.get()
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         self.ready_state.get() == MediaStreamTrackState::Live
     }
@@ -200,7 +209,7 @@ impl MediaStreamTrack {
         *self.settings.borrow_mut() = settings;
     }
 
-    pub(super) fn media(&self) -> &CppCell {
+    pub(crate) fn media(&self) -> &CppCell {
         &self.media
     }
 
@@ -390,7 +399,13 @@ impl MediaStreamTrack {
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-getsettings
     pub(crate) fn get_settings(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<MediaTrackSettings> {
-        Ok(self.settings.borrow().clone())
+        let mut settings = self.settings.borrow().clone();
+        if let Some(AnyMediaStreamTrack::CanvasCaptureMediaStreamTrack(track)) = self.this.get() {
+            let size = html_canvas_element::bitmap_size(&track.canvas_value());
+            settings.width = Some(size.width.unsigned_abs());
+            settings.height = Some(size.height.unsigned_abs());
+        }
+        Ok(settings)
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-applyconstraints
@@ -465,6 +480,24 @@ impl AnyMediaStreamTrack {
         // SAFETY: The media and the track are live.
         unsafe { web_track_media_set_track(self.media.as_ptr(), self.as_abi()) };
         self.update_audio_silence_state();
+    }
+}
+
+pub(crate) struct WeakMediaStreamTrack(GcWeak<c_void>);
+
+impl WeakMediaStreamTrack {
+    pub(crate) fn new(vm: &Vm, track: AnyMediaStreamTrack) -> Self {
+        let cell = NonNull::new(track.as_abi()).expect("a track has a cell");
+        // SAFETY: The track is live.
+        Self(GcWeak::new(vm.heap(), unsafe { Gc::from_non_null(cell) }))
+    }
+
+    pub(crate) fn get(&self) -> Option<AnyMediaStreamTrack> {
+        let cell = self.0.get()?;
+        // SAFETY: A cell that the weak reference still has is live, and it is that of a track.
+        Some(AnyMediaStreamTrack::from_abi(unsafe {
+            InterfaceCell::from_raw(cell.as_ptr())
+        }))
     }
 }
 

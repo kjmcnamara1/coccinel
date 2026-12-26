@@ -42,7 +42,7 @@ use crate::html::hyperlink::as_element;
 use crate::html::hyperlink::creates_a_hyperlink;
 use crate::html::hyperlink::href;
 use crate::html::offset_parent::flat_tree_parent_element;
-use crate::html::presentational_hints::attribute;
+use crate::html::presentational_hints::{attribute, attribute_in_no_namespace};
 use crate::stage::MainThread;
 
 // NB: A blob URL's entry is counted without atomics, and a client only shows the URL, so none crosses threads here.
@@ -307,7 +307,7 @@ pub(crate) fn update_hover_link(main_thread: &mut MainThread<'_>, element: NodeR
         return;
     };
     let href = creates_a_hyperlink(main_thread, element)
-        .then(|| attribute(as_element(main_thread, element), ak::fly_string_raw!("href")))
+        .then(|| attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("href")))
         .flatten()
         .map(StringField::to_utf16_string);
     hover_links(main_thread, &element).set_link(style_node, href);
@@ -326,14 +326,16 @@ pub extern "C" fn rust_html_enclosing_link_element(node: EntryNode<'_>) -> Optio
     enclosing_link_element(&main_thread, node).map(|link| NonNull::from(link.cell()))
 }
 
-/// Notes that `element`, which creates a hyperlink, has another style node than `old_style_node`, which is 0 for none.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_hover_link_style_node_changed(element: EntryNode<'_>, old_style_node: u32) {
-    let (mut main_thread, element) = element.enter();
-    if let Some(old_style_node) = StyleNodeID::from_raw(old_style_node) {
-        hover_links(&mut main_thread, &element).set_link(old_style_node, None);
+/// Notes that `element`, which creates a hyperlink, has another style node than `old_style_node`.
+pub(crate) fn style_node_changed(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    old_style_node: Option<StyleNodeID>,
+) {
+    if let Some(old_style_node) = old_style_node {
+        hover_links(main_thread, &element).set_link(old_style_node, None);
     }
-    update_hover_link(&mut main_thread, element);
+    update_hover_link(main_thread, element);
 }
 
 /// The links of `document`, which it holds, for a hover that resolves them as the document does now.

@@ -943,6 +943,8 @@ Compositing::KeyboardScrollState Page::take_keyboard_scroll_state_for_compositor
     m_keyboard_scroll_event_path = move(snapshot.event_path);
     m_keyboard_scroll_dom_target = snapshot.scroll_target;
     auto document = local_traversable()->active_document();
+    if (document)
+        DOM::RustFFI::rust_html_note_keyboard_scroll_state_taken(document.ptr());
     m_keyboard_scroll_focus_is_editable = document && DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr);
     auto state = snapshot.state;
     state.generation = m_keyboard_scroll_state_generation;
@@ -1609,12 +1611,12 @@ void Page::handle_media_session_action(Bindings::MediaSessionAction action, Opti
     }));
 }
 
-void Page::register_media_element(Badge<HTML::HTMLMediaElement>, UniqueNodeID media_id)
+void Page::register_media_element(UniqueNodeID media_id)
 {
     m_media_elements.append(media_id);
 }
 
-void Page::unregister_media_element(Badge<HTML::HTMLMediaElement>, UniqueNodeID media_id)
+void Page::unregister_media_element(UniqueNodeID media_id)
 {
     m_media_elements.remove_all_matching([&](auto candidate_id) {
         return candidate_id == media_id;
@@ -1644,7 +1646,7 @@ bool Page::has_media_element_playing_audio(DOM::Document const& document) const
 {
     for (auto media_id : m_media_elements) {
         auto* node = DOM::Node::from_unique_id(media_id);
-        if (node && &node->document() == &document && as<HTML::HTMLMediaElement>(*node).is_playing_audio())
+        if (node && &node->document() == &document && HTML::is_media_playing_audio(as<HTML::HTMLMediaElement>(*node)))
             return true;
     }
     return false;
@@ -1654,7 +1656,7 @@ void Page::sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Docu
 {
     for_each_media_element([&](auto& media_element) {
         auto document_was_laid_out = any_of(laid_out_documents, [&](auto const& document) { return document.ptr() == &media_element.document(); });
-        media_element.sync_video_sink_ticking(document_was_laid_out ? HTML::HTMLMediaElement::DocumentWasLaidOut::Yes : HTML::HTMLMediaElement::DocumentWasLaidOut::No);
+        HTML::sync_video_sink_ticking(media_element, document_was_laid_out ? HTML::DocumentWasLaidOut::Yes : HTML::DocumentWasLaidOut::No);
     });
 }
 
@@ -1727,14 +1729,14 @@ void Page::did_finish_reconnecting_compositor()
 void Page::restore_all_media_element_video_sinks()
 {
     for_each_media_element([&](auto& media_element) {
-        media_element.add_current_video_sink();
+        HTML::add_current_video_sink(media_element);
     });
 }
 
 void Page::detach_all_media_element_video_sinks_after_compositor_lost()
 {
     for_each_media_element([&](auto& media_element) {
-        media_element.detach_video_sink_edge();
+        HTML::detach_video_sink_edge(media_element);
     });
 }
 
@@ -1845,10 +1847,10 @@ void Page::toggle_media_play_state()
     if (!media_element)
         return;
 
-    if (media_element->potentially_playing())
-        media_element->pause();
+    if (HTML::is_media_potentially_playing(*media_element))
+        HTML::pause_media(*media_element);
     else
-        media_element->play_from_user_interaction();
+        HTML::play_media_from_user_interaction(*media_element);
 }
 
 void Page::toggle_media_mute_state()
@@ -1860,7 +1862,7 @@ void Page::toggle_media_mute_state()
     // AD-HOC: An execution context is required for Promise creation hooks.
     HTML::TemporaryExecutionContext execution_context { media_element->document().relevant_settings_object() };
 
-    media_element->set_muted(!media_element->muted());
+    HTML::set_media_muted(*media_element, !HTML::is_media_muted(*media_element));
 }
 
 void Page::toggle_media_loop_state()
@@ -1884,7 +1886,7 @@ void Page::toggle_media_statistics_state()
     if (!media_element || !is<HTML::HTMLVideoElement>(*media_element))
         return;
 
-    media_element->set_showing_statistics(!media_element->is_showing_statistics());
+    HTML::set_media_showing_statistics(*media_element, !HTML::is_media_showing_statistics(*media_element));
 }
 
 void Page::set_media_playback_rate(double playback_rate)
@@ -1893,7 +1895,7 @@ void Page::set_media_playback_rate(double playback_rate)
     if (!media_element)
         return;
 
-    media_element->set_playback_rate_from_user(playback_rate);
+    HTML::set_media_playback_rate_from_user(*media_element, playback_rate);
 }
 
 void Page::toggle_media_fullscreen_state()
@@ -1903,7 +1905,7 @@ void Page::toggle_media_fullscreen_state()
         return;
 
     HTML::TemporaryExecutionContext execution_context { media_element->document().relevant_settings_object() };
-    media_element->toggle_fullscreen();
+    HTML::toggle_media_fullscreen(*media_element);
 }
 
 void Page::toggle_media_picture_in_picture_state()
@@ -1924,7 +1926,7 @@ void Page::toggle_media_picture_in_picture_state()
     // The request is the page's own, so a page that has changed since the menu opened can still reject it.
     auto promise = WebIDL::create_promise_for(document.relevant_settings_object());
     WebIDL::mark_promise_as_handled(promise);
-    video_element->request_picture_in_picture(promise);
+    HTML::request_picture_in_picture(*video_element, promise);
 }
 
 void Page::toggle_media_controls_state()
@@ -1952,7 +1954,7 @@ void Page::set_picture_in_picture_window_controls_in_use(bool in_use)
         return;
 
     document->for_each_in_inclusive_subtree_of_type<HTML::HTMLMediaElement>([&](auto& media_element) {
-        media_element.set_picture_in_picture_window_controls_in_use(in_use);
+        HTML::set_picture_in_picture_window_controls_in_use(media_element, in_use);
         return TraversalDecision::Continue;
     });
 }
@@ -2050,10 +2052,8 @@ void Page::set_content_blocking_policy(bool enabled, ReadonlySpan<String> disabl
     HashTable<String> sites;
     sites.ensure_capacity(disabled_sites.size());
 
-    for (auto const& site : disabled_sites) {
-        if (auto host = canonical_content_blocking_host(site); host.has_value())
-            sites.set(host.release_value());
-    }
+    for (auto const& site : disabled_sites)
+        sites.set(site);
 
     m_content_blocking_enabled = enabled;
     m_content_blocking_disabled_sites = move(sites);
@@ -2273,6 +2273,8 @@ void web_page_client_request_extension_change_for_testing(HTML::Window& window, 
 
 // Called by Bindings/Rust/src/page/page.rs.
 PageClient* web_page_client(Page&);
+bool web_page_pdf_viewer_supported(Page const&);
+bool web_page_is_webdriver_active(Page const&);
 void web_page_window_position(Page const&, Gfx::IntPoint&);
 void web_page_window_size(Page const&, Gfx::IntSize&);
 void web_page_prepare_canvas_contexts_for_compositing(Page&);
@@ -2280,6 +2282,7 @@ void web_page_hosted_navigables(Page const&, void* navigables, void (*on_navigab
 
 // Called by Bindings/Rust/src/page/page_client.rs.
 u64 web_page_client_id(PageClient const&);
+void web_page_client_allocate_cross_process_id(PageClient&, HTML::CrossProcessId&);
 double web_page_client_device_pixels_per_css_pixel(PageClient const&);
 double web_page_client_maximum_frames_per_second(PageClient const&);
 bool web_page_client_wait_for_display_tick(PageClient&);
@@ -2354,6 +2357,16 @@ PageClient* web_page_client(Page& page)
     return &page.client();
 }
 
+bool web_page_pdf_viewer_supported(Page const& page)
+{
+    return page.pdf_viewer_supported();
+}
+
+bool web_page_is_webdriver_active(Page const& page)
+{
+    return page.is_webdriver_active();
+}
+
 void web_page_window_position(Page const& page, Gfx::IntPoint& position)
 {
     position = page.window_position().to_type<int>();
@@ -2378,6 +2391,11 @@ void web_page_hosted_navigables(Page const& page, void* navigables, void (*on_na
 u64 web_page_client_id(PageClient const& page_client)
 {
     return page_client.id().value();
+}
+
+void web_page_client_allocate_cross_process_id(PageClient& page_client, HTML::CrossProcessId& id)
+{
+    id = page_client.allocate_cross_process_id();
 }
 
 double web_page_client_device_pixels_per_css_pixel(PageClient const& page_client)
@@ -2639,6 +2657,30 @@ void Page::update_documents_with_mutation_listeners()
     });
     for (auto& document : documents)
         document->update_has_mutation_listener();
+}
+
+void DOM::RustFFI::web_page_keyboard_scroll_event_path_changed(DOM::Node* document, DOM::EventTarget* target)
+{
+    as<DOM::Document>(*document).page().keyboard_scroll_event_path_changed(*target);
+}
+
+void DOM::RustFFI::web_page_invalidate_compositor_wheel_event_listener_state(DOM::Node* document)
+{
+    auto& node_document = as<DOM::Document>(*document);
+    node_document.page().invalidate_compositor_wheel_event_listener_state(node_document);
+}
+
+void DOM::RustFFI::web_page_request_rendering_update(DOM::Node* document)
+{
+    auto& node_document = as<DOM::Document>(*document);
+    set_rendering_pending(node_document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+    node_document.page().client().request_frame();
+}
+
+void DOM::RustFFI::web_page_update_needs_beforeunload_check(DOM::Node* document)
+{
+    if (auto navigable = as<DOM::Document>(*document).navigable())
+        navigable->page().update_needs_beforeunload_check();
 }
 
 }

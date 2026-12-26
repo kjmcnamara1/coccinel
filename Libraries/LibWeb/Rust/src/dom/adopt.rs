@@ -17,6 +17,8 @@
 use core::ptr::NonNull;
 
 use super::attr::for_each_attribute_node;
+use super::document_shadow_roots;
+use super::document_shadow_roots::ShadowRootList;
 use super::element::is_custom;
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_factory::ElementRegistry;
@@ -33,6 +35,7 @@ use super::remove::remove;
 use super::rooted_nodes::with_rooted_nodes;
 use super::shadow_root;
 use super::slots::SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL;
+use super::top_layer;
 use super::traversal::move_node_iterators;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree_version::tree_joined_another_document;
@@ -104,20 +107,24 @@ fn adopt_from_other_document(
         // A sheet adopted into a shadow root travels with it, and its identity in the style engine
         // belongs to the document it is leaving. Give it up here, while that document is still the
         // one the sheet answers to, and take a new one below.
-        for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
-            let Some(shadow_root) = inclusive_descendant.shadow_root_core() else {
-                return;
-            };
-            // NB: Removing the sheets detaches them, while the shadow root is still in the document they left.
-            if !keeps_adopted_style_sheets {
-                if let Some(adopted_style_sheets) = shadow_root.adopted_style_sheets().get() {
-                    hooks::clear_adopted_style_sheets(main_thread, adopted_style_sheets);
+        // OPTIMIZATION: Few documents have a shadow root, and the old one lists all of its own, also those in subtrees that
+        //               are not connected.
+        if document_shadow_roots::first(old_document, ShadowRootList::All).is_some() {
+            for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+                let Some(shadow_root) = inclusive_descendant.shadow_root_core() else {
+                    return;
+                };
+                // NB: Removing the sheets detaches them, while the shadow root is still in the document they left.
+                if !keeps_adopted_style_sheets {
+                    if let Some(adopted_style_sheets) = shadow_root.adopted_style_sheets().get() {
+                        hooks::clear_adopted_style_sheets(main_thread, adopted_style_sheets);
+                    }
+                    return;
                 }
-                return;
-            }
-            shadow_roots_with_adopted_sheets.push(inclusive_descendant);
-            crate::css::style::scope_sheets::shadow_root_adopted_sheets_moved(inclusive_descendant, false);
-        });
+                shadow_roots_with_adopted_sheets.push(inclusive_descendant);
+                crate::css::style::scope_sheets::shadow_root_adopted_sheets_moved(inclusive_descendant, false);
+            });
+        }
 
         // NB: The nodes of the subtree all have the same node document, so this is the same for each of them.
         // SAFETY: The documents are live.
@@ -137,6 +144,11 @@ fn adopt_from_other_document(
         for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
             has_custom_elements |= is_custom(inclusive_descendant);
             has_adopting_steps |= inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_ADOPTING_STEPS != 0;
+            // NB: The removing steps leave an element in the top layer whose removal from it is pending. The top layer of
+            //     the new document does not contain it.
+            if inclusive_descendant.is_element() && top_layer::is_contained_in_top_layer(inclusive_descendant) {
+                top_layer::remove_an_element_from_the_top_layer_immediately(main_thread, inclusive_descendant);
+            }
             // 1. Set inclusiveDescendant’s node document to document.
             set_document(main_thread, inclusive_descendant, document, preserves_wrappers);
 

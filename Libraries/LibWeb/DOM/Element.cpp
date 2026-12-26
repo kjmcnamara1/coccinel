@@ -23,10 +23,9 @@
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibURL/Parser.h>
+#include <LibURL/RustIntegration.h>
 #include <LibUnicode/Locale.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -42,7 +41,6 @@
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleInvalidation.h>
-#include <LibWeb/CSS/StylePropertyMap.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
@@ -50,9 +48,7 @@
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
-#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/AbstractElement.h>
-#include <LibWeb/DOM/ContentVisibility.h>
 #include <LibWeb/DOM/DOMTokenList.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
@@ -73,32 +69,23 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
-#include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
-#include <LibWeb/HTML/HTMLFrameSetElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLLIElement.h>
-#include <LibWeb/HTML/HTMLLabelElement.h>
 #include <LibWeb/HTML/HTMLMenuElement.h>
 #include <LibWeb/HTML/HTMLOptGroupElement.h>
-#include <LibWeb/HTML/HTMLOptionElement.h>
-#include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLTableCellElement.h>
-#include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
-#include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/HTMLUListElement.h>
+#include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -129,13 +116,13 @@
 #include <LibWeb/SVG/SVGTextPositioningElement.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/StyleValueRustFFI.h>
-#include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
-#include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Bindings/CSS.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -151,34 +138,21 @@ Element::RareData::~RareData() = default;
 void Element::RareData::visit_edges(Cell::Visitor& visitor)
 {
     Node::RareData::visit_edges(visitor);
-    visitor.visit(class_list);
-    visitor.visit(attribute_style_map);
-    if (pseudo_element_data) {
-        for (auto& pseudo_element : *pseudo_element_data)
-            visitor.visit(pseudo_element.value);
-    }
-    if (additional_data)
-        additional_data->visit_edges(visitor);
-}
-
-void Element::RareData::AdditionalData::visit_edges(Cell::Visitor& visitor)
-{
-    visitor.visit(registered_intersection_observers);
-    visitor.visit(registered_resize_observers);
+    visitor.visit(core.class_list);
+    visitor.visit(core.attribute_style_map);
+    visitor.visit(core.registered_intersection_observers);
+    visitor.visit(core.registered_resize_observers);
 }
 
 OwnPtr<Node::RareData> Element::create_rare_data() const
 {
-    // NB: Many elements have rare data only for their class list or pseudo-elements, so it fits a 128-byte allocation.
+    // NB: Many elements have rare data only for their class list, so it fits a 128-byte allocation.
 #if ARCH(X86_64)
     static_assert(sizeof(RareData) <= 128);
 #endif
+    // NB: libweb_rust reads and writes the core directly in the element's rare data.
+    static_assert(offsetof(RareData, core) == RustFFI::RARE_DATA_ELEMENT_CORE_OFFSET);
     return make<RareData>();
-}
-
-Element::RareData& Element::ensure_element_rare_data() const
-{
-    return static_cast<RareData&>(ensure_rare_data());
 }
 
 Element::RareData* Element::element_rare_data()
@@ -189,18 +163,6 @@ Element::RareData* Element::element_rare_data()
 Element::RareData const* Element::element_rare_data() const
 {
     return static_cast<RareData const*>(rare_data());
-}
-
-Element::PseudoElementData* Element::pseudo_element_data()
-{
-    auto* rare_data = element_rare_data();
-    return rare_data ? rare_data->pseudo_element_data.ptr() : nullptr;
-}
-
-Element::PseudoElementData const* Element::pseudo_element_data() const
-{
-    auto const* rare_data = element_rare_data();
-    return rare_data ? rare_data->pseudo_element_data.ptr() : nullptr;
 }
 
 static void invalidate_content_blocker_style_if_needed(Element& element)
@@ -232,26 +194,26 @@ Element::Element(VtableProbe probe)
         .child_index = 0,
         .child_index_of_type = 0,
         .assigned_slot = {},
+        .style_flags = 0,
+        .custom_element_state = to_underlying(CustomElementState::Undefined),
+        .html_element_state = RustFFI::HTML_ELEMENT_STATE_OF_NEW_ELEMENT,
+        .inline_style = {},
+        .lang_value = {},
+        .installed_style = {},
+        .animation_subtree_style_generation = 0,
     }
 {
 }
 
 // NB: Leaves the core of the element as libweb_rust made it. The default member initializers give the other members the
-//     values libweb_rust gave them, and the custom element state is the one the prefix says libweb_rust gave it.
+//     values libweb_rust gave them.
 Element::Element(RustMadePrefix prefix)
     : ParentNode(prefix)
-    , m_custom_element_state(static_cast<CustomElementState>(prefix.custom_element_state))
 {
     // NB: libweb_rust reads an element as the ElementPrefix it starts with.
     static_assert(sizeof(Element) == sizeof(RustFFI::ElementPrefix));
     static_assert(offsetof(Element, m_element_core) == offsetof(RustFFI::ElementPrefix, core));
     static_assert(sizeof(Animations::Animatable) == sizeof(void*) && offsetof(RustFFI::ElementPrefix, animations) == sizeof(ParentNode));
-    static_assert(offsetof(Element, m_installed_style) == offsetof(RustFFI::ElementPrefix, installed_style));
-    static_assert(offsetof(Element, m_animation_subtree_style_generation) == offsetof(RustFFI::ElementPrefix, animation_subtree_style_generation));
-    static_assert(offsetof(Element, m_custom_element_state) == offsetof(RustFFI::ElementPrefix, custom_element_state));
-    static_assert(offsetof(Element, m_html_element_state) == offsetof(RustFFI::ElementPrefix, html_element_state));
-    static_assert(offsetof(Element, m_inline_style) == offsetof(RustFFI::ElementPrefix, inline_style));
-    static_assert(offsetof(Element, m_lang_value) == offsetof(RustFFI::ElementPrefix, lang_value));
 
     // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
     //     its tail padding, where only the Itanium ABI could.
@@ -281,43 +243,29 @@ void Element::synchronize_all_attributes() const
     synchronize_style_attribute();
 }
 
-// https://dom.spec.whatwg.org/#handle-attribute-changes
-void RustAttributeHooks::attribute_changed(Node* node, QualifiedName::Impl* name_parts, size_t old_raw_value, size_t new_raw_value, u8 steps)
-{
-    auto& element = static_cast<Element&>(*node);
-    QualifiedName name { *name_parts };
-    Optional<Utf16String> old_value;
-    if (!(steps & RustFFI::ATTRIBUTE_CHANGE_OLD_VALUE_IS_NULL))
-        old_value = Utf16String::from_raw(old_raw_value);
-    Optional<Utf16String> new_value;
-    if (!(steps & RustFFI::ATTRIBUTE_CHANGE_NEW_VALUE_IS_NULL))
-        new_value = Utf16String::from_raw(new_raw_value);
-
-    // NB: libweb_rust runs steps 1 and 2 before this, see Rust/src/dom/attributes.rs.
-
-    // 3. Run the attribute change steps with element, attribute’s local name, oldValue, newValue, and attribute’s namespace.
-    // NB: libweb_rust compared the values, and says whether they differ.
-    if (steps & RustFFI::ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS)
-        element.run_attribute_change_steps(name.local_name(), old_value, new_value, name.namespace_(), (steps & RustFFI::ATTRIBUTE_CHANGE_VALUE_IS_UNCHANGED) ? Element::AttributeValueChanged::No : Element::AttributeValueChanged::Yes);
-    else if (steps & RustFFI::ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE)
-        element.tell_style_engine_of_attribute_change(name.local_name(), old_value, new_value, name.namespace_());
-}
-
 void RustAttributeHooks::synchronize_style_attribute(Node* node)
 {
     static_cast<Element&>(*node).synchronize_style_attribute();
 }
 
+// Defined in Bindings/Rust/src/trusted_types/trusted_type_policy.rs.
+extern "C" u8 web_rust_trusted_types_get_trusted_types_compliant_attribute_value(Node* element, size_t attribute_name, size_t attribute_ns, size_t value, size_t* string);
+
 bool RustAttributeHooks::trusted_types_compliant_attribute_value(RustFFI::HookException* exception, Node* node, QualifiedName::Impl* name_parts, size_t value, size_t* verified_value)
 {
-    QualifiedName name { *name_parts };
-    auto result = TrustedTypes::get_trusted_types_compliant_attribute_value(name.local_name(), name.namespace_(), static_cast<Element&>(*node), Utf16String::from_raw(value));
-    if (result.is_error()) {
-        store_hook_exception(*exception, result.release_error());
-        return false;
+    // OPTIMIZATION: Where no require-trusted-types-for directive was ever made, every value is compliant.
+    if (!ContentSecurityPolicy::Directives::Directive::a_require_trusted_types_for_directive_was_made()) {
+        *verified_value = Utf16String::from_raw(value).into_raw();
+        return true;
     }
-    *verified_value = result.release_value().into_raw();
-    return true;
+
+    // NB: The result is 0 for the compliant value, 1 for a pending exception, and 2 for the message of a TypeError.
+    auto result = web_rust_trusted_types_get_trusted_types_compliant_attribute_value(node, name_parts->local_name.raw_identity(), name_parts->namespace_.has_value() ? name_parts->namespace_->raw_identity() : 0, value, verified_value);
+    if (result == 1)
+        store_hook_exception(*exception, WebIDL::PendingJavaScriptException {});
+    else if (result == 2)
+        store_hook_exception(*exception, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::adopt_raw(*verified_value) });
+    return result == 0;
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
@@ -342,8 +290,6 @@ void Element::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     Animatable::visit_edges(visitor);
-
-    visitor.visit(m_inline_style);
 }
 
 size_t Element::external_memory_size() const
@@ -396,105 +342,6 @@ Utf16String Element::get_attribute_value(Utf16FlyString const& local_name, Optio
     return m_element_core.data.at(*index).value;
 }
 
-// https://html.spec.whatwg.org/multipage/semantics.html#get-an-element's-target
-Utf16String Element::get_an_elements_target(Optional<Utf16String> target) const
-{
-    // To get an element's target, given an a, area, or form element element, and an optional string-or-null target (default null), run these steps:
-
-    // 1. If target is null, then:
-    if (!target.has_value()) {
-        // 1. If element has a target attribute, then set target to that attribute's value.
-        if (auto maybe_target = attribute(HTML::AttributeNames::target); maybe_target.has_value()) {
-            target = maybe_target.release_value();
-        }
-        // 2. Otherwise, if element's node document contains a base element with a target attribute,
-        //    set target to the value of the target attribute of the first such base element.
-        else if (auto base_element = document().first_base_element_with_target_in_tree_order()) {
-            target = base_element->attribute(HTML::AttributeNames::target);
-        }
-    }
-
-    // 2. If target is not null, and contains an ASCII tab or newline and a U+003C (<), then set target to "_blank".
-    if (target.has_value() && target->contains(u"\t\n\r"sv) && target->contains('<'))
-        target = "_blank"_utf16;
-
-    // 3. Return target.
-    if (target.has_value())
-        return target.release_value();
-    return {};
-}
-
-bool Element::link_types_include(Utf16View link_type) const
-{
-    auto link_types = get_attribute_ns({}, HTML::AttributeNames::rel).value_or({});
-    size_t start = 0;
-    for (size_t i = 0; i <= link_types.length_in_code_units(); ++i) {
-        if (i != link_types.length_in_code_units() && !Infra::is_ascii_whitespace(link_types.code_unit_at(i)))
-            continue;
-
-        if (i > start && link_types.substring_view(start, i - start).equals_ignoring_ascii_case(link_type))
-            return true;
-        start = i + 1;
-    }
-    return false;
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#get-an-element's-noopener
-HTML::TokenizedFeature::NoOpener Element::get_an_elements_noopener(URL::URL const& url, Utf16View target)
-{
-    // To get an element's noopener, given an a, area, or form element element, a URL record url, and a string target,
-    // perform the following steps. They return a boolean.
-
-    // 1. If element's link types include the noopener or noreferrer keyword, then return true.
-    if (link_types_include(u"noopener"sv) || link_types_include(u"noreferrer"sv))
-        return HTML::TokenizedFeature::NoOpener::Yes;
-
-    // 2. If element's link types do not include the opener keyword and
-    //    target is an ASCII case-insensitive match for "_blank", then return true.
-    if (!link_types_include(u"opener"sv) && target.equals_ignoring_ascii_case(u"_blank"sv))
-        return HTML::TokenizedFeature::NoOpener::Yes;
-
-    // 3. If url's blob URL entry is not null:
-    if (auto blob_url_entry = FileAPI::blob_url_entry_in_the_user_agent_store(document().page(), url); blob_url_entry.has_value()) {
-        // 1. Let blobOrigin be url's blob URL entry's environment's origin.
-        auto blob_origin = blob_url_entry->origin;
-
-        // 2. Let topLevelOrigin be element's relevant settings object's top-level origin.
-        auto const& top_level_origin = HTML::relevant_settings_object(*this).top_level_origin;
-
-        // 3. If blobOrigin is not same site with topLevelOrigin, then return true.
-        if (!blob_origin.is_same_site(top_level_origin.value()))
-            return HTML::TokenizedFeature::NoOpener::Yes;
-    }
-
-    // 4. Return false.
-    return HTML::TokenizedFeature::NoOpener::No;
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#cannot-navigate
-bool Element::cannot_navigate() const
-{
-    // An element element cannot navigate if one of the following is true:
-
-    // - element's node document is not fully active
-    if (!document().is_fully_active())
-        return true;
-
-    // - element is not an a element and is not connected.
-    return !(is_html_anchor_element() || is_svg_a_element() || is_mathml_anchor_element()) && !is_connected();
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#links-created-by-a-and-area-elements
-bool Element::creates_a_hyperlink() const
-{
-    if (!is_html_anchor_element() && !is_html_area_element() && !is_mathml_anchor_element())
-        return false;
-
-    // NB: The href attribute on a and area elements is not required; when those elements do not have href attributes they
-    // do not create hyperlinks.
-    return has_attribute(HTML::AttributeNames::href);
-}
-
 // https://html.spec.whatwg.org/multipage/links.html#dom-hyperlink-href
 Utf16String Element::hyperlink_href() const
 {
@@ -503,184 +350,10 @@ Utf16String Element::hyperlink_href() const
     return Utf16String::adopt_raw(RustFFI::rust_html_hyperlink_href(this));
 }
 
-Optional<URL::Origin> Element::extract_an_origin() const
-{
-    if (!is_html_anchor_element() && !is_html_area_element() && !is_svg_a_element() && !is_mathml_anchor_element())
-        return Base::extract_an_origin();
-
-    // NB: libweb_rust keeps the url of the element, see Rust/src/html/hyperlink.rs, and lends it here once it has
-    //     reinitialized it.
-    Optional<URL::Origin> origin;
-    RustFFI::rust_html_hyperlink_lend_url(this, &origin, [](void* context, void const* rust_url) {
-        URL::URL url;
-        url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(rust_url));
-        // 1. If this's url is null, then return null.
-        // 2. Return this's url's origin.
-        *static_cast<Optional<URL::Origin>*>(context) = url.origin();
-    });
-    return origin;
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
-// NB: Unless InNewTopLevelTraversable is No, the hyperlink is followed as if it had target="_blank" and rel="noopener",
-//     so that it opens as a popup that script opens does.
-void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement user_involvement, InNewTopLevelTraversable in_new_top_level_traversable)
-{
-    // 1. If subject cannot navigate, then return.
-    if (cannot_navigate())
-        return;
-
-    // 2. Let targetAttributeValue be the empty string.
-    Utf16String target_attribute_value;
-
-    // 3. If subject is an a or area element, then set targetAttributeValue to the result of getting an element's target given subject.
-    if (is_html_anchor_element() || is_html_area_element() || is_svg_a_element() || is_mathml_anchor_element())
-        target_attribute_value = get_an_elements_target();
-    if (in_new_top_level_traversable != InNewTopLevelTraversable::No)
-        target_attribute_value = "_blank"_utf16;
-
-    // 4. Let urlRecord be the result of encoding-parsing a URL given subject's href attribute value, relative to subject's node document.
-    auto href = get_attribute_ns({}, HTML::AttributeNames::href);
-    // https://svgwg.org/svg2-draft/linking.html#XLinkRefAttrs
-    // NB: SVG links use xlink:href when the unnamespaced href attribute is absent.
-    if (!href.has_value() && is_svg_a_element())
-        href = get_attribute_ns(Namespace::XLink, HTML::AttributeNames::href);
-    auto url_record = document().encoding_parse_url(href.value_or({}));
-
-    // 5. If urlRecord is failure, then return.
-    if (!url_record.has_value())
-        return;
-
-    // INTEROP: Other browsers do not open a javascript: URL in a new top-level traversable for a link.
-    if (in_new_top_level_traversable != InNewTopLevelTraversable::No && url_record->scheme() == "javascript"sv)
-        return;
-
-    // 6. Let noopener be the result of getting an element's noopener with subject, urlRecord, and targetAttributeValue.
-    auto noopener = in_new_top_level_traversable != InNewTopLevelTraversable::No
-        ? HTML::TokenizedFeature::NoOpener::Yes
-        : get_an_elements_noopener(*url_record, target_attribute_value);
-
-    // 7. Let targetNavigable be the first return value of applying the rules for choosing a navigable given
-    //    targetAttributeValue, subject's node navigable, and noopener.
-    auto activate_tab = in_new_top_level_traversable == InNewTopLevelTraversable::InBackground ? HTML::ActivateTab::No : HTML::ActivateTab::Yes;
-    auto target_navigable = document().navigable()->choose_a_navigable(target_attribute_value, noopener, activate_tab).navigable;
-
-    // 8. If targetNavigable is null, then return.
-    if (!target_navigable)
-        return;
-
-    // 9. Let urlString be the result of applying the URL serializer to urlRecord.
-    auto url_string = url_record->serialize();
-
-    // 10. If hyperlinkSuffix is non-null, then append it to urlString.
-    Optional<Utf16String> url_string_with_suffix;
-    if (hyperlink_suffix.has_value()) {
-        Utf16StringBuilder url_string_builder;
-        url_string_builder.append_ascii(url_string.bytes_as_string_view());
-        url_string_builder.append(hyperlink_suffix->utf16_view());
-        url_string_with_suffix = url_string_builder.to_string();
-    }
-
-    // 11. Navigate targetNavigable to urlString using subject's node document, with referrerPolicy set to subject's
-    //     hyperlink referrer policy, userInvolvement set to userInvolvement, and sourceElement set to subject.
-    auto url = url_string_with_suffix.has_value()
-        ? URL::Parser::basic_parse(url_string_with_suffix->utf16_view())
-        : URL::Parser::basic_parse(url_string);
-    VERIFY(url.has_value());
-    MUST(target_navigable->navigate({ .url = url.release_value(), .source_document = document(), .referrer_policy = hyperlink_referrer_policy(), .user_involvement = user_involvement, .source_element = this }));
-}
-
 // https://html.spec.whatwg.org/multipage/links.html#hyperlink-referrer-policy
 ReferrerPolicy::ReferrerPolicy Element::hyperlink_referrer_policy() const
 {
-    // 1. If subject's link types includes the noreferrer keyword, then return "no-referrer".
-    if (link_types_include(u"noreferrer"sv))
-        return ReferrerPolicy::ReferrerPolicy::NoReferrer;
-
-    // 2. Return the current state of subject's referrerpolicy content attribute.
-    auto referrer_policy_attribute = attribute(HTML::AttributeNames::referrerpolicy);
-    return ReferrerPolicy::from_string(referrer_policy_attribute.has_value() ? referrer_policy_attribute->utf16_view() : u""sv).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
-void Element::download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement user_involvement)
-{
-    // 1. If subject cannot navigate, then return.
-    if (cannot_navigate())
-        return;
-
-    // 2. If subject's node document's active sandboxing flag set has the sandboxed downloads browsing context flag
-    //    set, then return.
-    if (has_flag(document().active_sandboxing_flag_set(), HTML::SandboxingFlagSet::SandboxedDownloads))
-        return;
-
-    // 3. Let urlString be the result of encoding-parsing-and-serializing a URL given subject's href attribute
-    //    value, relative to subject's node document.
-    auto url_record = document().encoding_parse_url(attribute(HTML::AttributeNames::href).value_or({}));
-
-    // 4. If urlString is failure, then return.
-    if (!url_record.has_value())
-        return;
-
-    auto url = url_record.release_value();
-
-    // 5. If hyperlinkSuffix is non-null, then append it to urlString.
-    if (hyperlink_suffix.has_value()) {
-        auto url_string = url.serialize();
-        Utf16StringBuilder url_string_builder;
-        url_string_builder.append_ascii(url_string.bytes_as_string_view());
-        url_string_builder.append(hyperlink_suffix->utf16_view());
-        auto url_string_with_suffix = url_string_builder.to_string();
-        auto url_with_suffix = URL::Parser::basic_parse(url_string_with_suffix.utf16_view());
-        VERIFY(url_with_suffix.has_value());
-        url = url_with_suffix.release_value();
-    }
-
-    // 6. Let referrerPolicy be subject's hyperlink referrer policy.
-    auto referrer_policy = hyperlink_referrer_policy();
-
-    // NB: The download attribute is read once here, before any script can run, so the proposed filename used when
-    //     getting the suggested filename reflects its value at the time the download was initiated.
-    auto download_attribute = attribute(HTML::AttributeNames::download);
-
-    // 7. If userInvolvement is not "browser UI":
-    if (user_involvement != HTML::UserNavigationInvolvement::BrowserUI) {
-        // 1. Assert: subject has a download attribute.
-        VERIFY(download_attribute.has_value());
-
-        // 2. Let navigation be subject's relevant global object's navigation API.
-        VERIFY(document().window());
-        auto navigation = document().window()->navigation();
-
-        // 3. Let filename be the value of subject's download attribute.
-        auto filename = download_attribute.value();
-
-        // 4. Let continue be the result of firing a download request navigate event at navigation with
-        //    destinationURL set to urlString, userInvolvement set to userInvolvement, sourceElement set to
-        //    subject, and filename set to filename.
-        auto continue_ = navigation->fire_a_download_request_navigate_event(url, user_involvement, this, move(filename));
-
-        // 5. If continue is false, then return.
-        if (!continue_)
-            return;
-
-        // 6. Inform the navigation API about aborting navigation given subject's node navigable.
-        if (auto navigable = document().navigable())
-            navigable->inform_the_navigation_api_about_aborting_navigation();
-    }
-
-    // NB: Firing the navigate event above runs script, which may have detached this element's document from its
-    //     navigable.
-    if (!document().navigable())
-        return;
-
-    auto proposed_filename = download_attribute.map([](auto const& filename) {
-        return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
-    });
-
-    // NB: The UI process runs the remaining steps.
-    auto& settings = document().relevant_settings_object();
-    document().page().client().page_did_request_hyperlink_download(settings.serialize(), url, proposed_filename, referrer_policy);
+    return static_cast<ReferrerPolicy::ReferrerPolicy>(RustFFI::rust_html_hyperlink_referrer_policy(this));
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-append
@@ -718,17 +391,6 @@ void Element::remove_attribute_ns(Optional<Utf16FlyString> const& namespace_, Ut
 bool Element::has_attribute(Utf16FlyString const& name) const
 {
     return find_attribute_index(name).has_value();
-}
-
-// https://dom.spec.whatwg.org/#dom-element-hasattributens
-bool Element::has_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name) const
-{
-    // 1. If namespace is the empty string, then set it to null.
-    // 2. Return true if this has an attribute whose namespace is namespace and local name is localName; otherwise false.
-    if (namespace_ == Utf16FlyString {})
-        return find_attribute_index_ns(Optional<Utf16FlyString> {}, name).has_value();
-
-    return find_attribute_index_ns(namespace_, name).has_value();
 }
 
 CSS::ElementBoxKind Element::box_kind() const
@@ -783,62 +445,34 @@ void Element::append_presentational_hints(Vector<CSS::PresentationalHint>& hints
     RustFFI::rust_dom_element_append_presentational_hints(this, &hints);
 }
 
-void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_, AttributeValueChanged value_changed)
+void RustFFI::web_layout_restamp_table_spans(Node* element)
 {
-    attribute_changed(local_name, old_value, value, namespace_);
-
-    // Published here rather than inside attribute_changed, because that function returns early for
-    // the names whose change steps are specified elsewhere - and one of them is `style`, whose
-    // early return is taken by exactly the CSSOM writes that change it. An attribute a selector
-    // tests has to be heard about however it was written.
-    if (value_changed == AttributeValueChanged::Yes)
-        CSS::record_element_attribute_changed(*this, local_name, namespace_, old_value, value);
-
-    if (value_changed == AttributeValueChanged::Yes
-        && local_name.is_one_of(HTML::AttributeNames::spellcheck, HTML::AttributeNames::readonly, HTML::AttributeNames::disabled, HTML::AttributeNames::type, HTML::AttributeNames::contenteditable)) {
-        if (document().has_spelling_markers())
-            RustFFI::rust_editing_did_change_checking_state(this);
-    }
-
-    // NB: Whether the focused area is mutable is part of the input method state, which asks the UI for a keyboard.
-    if (value_changed == AttributeValueChanged::Yes && local_name == HTML::AttributeNames::readonly && document().focused_area().ptr() == this)
-        document().page().client().page_did_change_input_method_context();
-
-    if (value_changed == AttributeValueChanged::Yes) {
-        if (local_name.is_one_of(HTML::AttributeNames::colspan, HTML::AttributeNames::rowspan, HTML::AttributeNames::span)) {
-            RustFFI::rust_html_table_publish_spans(this);
-            Layout::ForcedReadScope read { document() };
-            if (auto* layout_node = unsafe_layout_node(read))
-                Layout::RustFFI::render_state_restamp_table_spans(layout_node->document_host(), Layout::Node::slot_id(layout_node));
-            // NB: The spans decide which cells of the table's grid are missing, which its boxes fill.
-            auto effective_span = [&](Optional<Utf16String> const& attribute_value) {
-                if (local_name == HTML::AttributeNames::colspan)
-                    return HTML::table_cell_column_span(attribute_value);
-                if (local_name == HTML::AttributeNames::rowspan)
-                    return HTML::table_cell_row_span(attribute_value);
-                return WebIDL::UnsignedLong { 1 };
-            };
-            if (is<HTML::HTMLTableCellElement>(*this) && effective_span(old_value) != effective_span(value)) {
-                if (auto table = first_ancestor_of_type<HTML::HTMLTableElement>())
-                    table->set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::TableCellSpanAttribute);
-            }
-        }
-        if (!document().suppresses_attribute_style_invalidation()) {
-            CSS::Invalidation::invalidate_style_after_attribute_change(
-                *this,
-                local_name,
-                old_value,
-                value);
-            if (local_name == HTML::AttributeNames::id || local_name == HTML::AttributeNames::class_)
-                invalidate_content_blocker_style_if_needed(*this);
-        }
-        // NB: libweb_rust tells the collections whose filters read the attribute of the change, and bumps the DOM tree
-        //     version, as the hook that runs these steps returns (see Rust/src/dom/attributes.rs).
-    }
+    Layout::ForcedReadScope read { element->document() };
+    if (auto* layout_node = element->unsafe_layout_node(read))
+        Layout::RustFFI::render_state_restamp_table_spans(layout_node->document_host(), Layout::Node::slot_id(layout_node));
 }
 
-// NB: What run_attribute_change_steps() tells the style engine of a change to an attribute that no attribute change
-//     steps act on, which libweb_rust has the hook that handles attribute changes run alone.
+bool RustFFI::web_dom_content_blocker_has_cosmetic_rules()
+{
+    return ContentBlocker::the().has_cosmetic_rules();
+}
+
+void RustFFI::web_dom_element_invalidate_content_blocker_style_if_needed(Node* element)
+{
+    invalidate_content_blocker_style_if_needed(as<Element>(*element));
+}
+
+static Optional<Utf16String> optional_string_from_raw(FlatPtr raw)
+{
+    return raw ? Optional<Utf16String> { Utf16String::from_raw(raw) } : OptionalNone {};
+}
+
+void RustFFI::web_dom_element_tell_style_engine_of_attribute_change(Node* element, QualifiedName::Impl* name_parts, size_t old_value, size_t value)
+{
+    QualifiedName name { *name_parts };
+    as<Element>(*element).tell_style_engine_of_attribute_change(name.local_name(), optional_string_from_raw(old_value), optional_string_from_raw(value), name.namespace_());
+}
+
 void Element::tell_style_engine_of_attribute_change(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
     CSS::record_element_attribute_changed(*this, local_name, namespace_, old_value, value);
@@ -952,11 +586,11 @@ void Element::apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Lay
         }
     }
 
-    for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element_type, SyntheticPseudoElement const& pseudo_element) {
+    for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element_type) {
         if (!has_style(pseudo_element_type))
             return;
 
-        if (auto node_with_style = pseudo_element.unsafe_layout_node(read)) {
+        if (auto node_with_style = pseudo_element_unsafe_layout_node(read, pseudo_element_type)) {
             node_with_style->apply_style(installed_style(pseudo_element_type));
             repaint_layout_node_after_style_change(*node_with_style, invalidation);
         }
@@ -965,9 +599,9 @@ void Element::apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Lay
 
 void Element::set_style_uses_if_css_function()
 {
-    if (m_style_uses_if_css_function)
+    if (has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION))
         return;
-    m_style_uses_if_css_function = true;
+    set_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION);
     document().add_element_with_viewport_dependent_style(*this);
 }
 
@@ -975,9 +609,9 @@ void Element::set_style_uses_if_css_function()
 // moves, as it moves an if() condition.
 void Element::set_style_uses_custom_function()
 {
-    if (m_style_uses_custom_function)
+    if (has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION))
         return;
-    m_style_uses_custom_function = true;
+    set_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION);
     document().add_element_with_viewport_dependent_style(*this);
 }
 
@@ -986,14 +620,14 @@ void Element::publish_size_container_query_facts()
     auto style_node = style_node_id();
     if (style_node == 0)
         return;
-    CSS::StyleEngineFFI::style_engine_set_element_size_container_query_facts(document().style_computer().style_engine().host(), style_node, m_is_size_query_container, m_style_depends_on_size_container_query);
+    CSS::StyleEngineFFI::style_engine_set_element_size_container_query_facts(document().style_computer().style_engine().host(), style_node, has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER), has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY));
 }
 
 void Element::set_style_depends_on_viewport_metrics()
 {
-    if (m_style_depends_on_viewport_metrics)
+    if (has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS))
         return;
-    m_style_depends_on_viewport_metrics = true;
+    set_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS);
     document().add_element_with_viewport_dependent_style(*this);
 }
 
@@ -1086,25 +720,15 @@ void Element::record_engine_container_query_effects(Layout::BegunRead const& rea
         set_style_depends_on_style_container_query();
 }
 
-// OPTIMIZATION: Only an element whose style generation something read keeps one, in its rare data, so that every element
-//               is a smaller cell. An element that nothing read the generation of needs none, as no reader holds an
-//               earlier one to compare with. A generation is a stamp that no other element and no other moment takes,
-//               so a stamp read before equals one read later exactly where the element's style did not move in between.
-// NB: Only the main thread installs styles and reads the generations.
-static u64 s_last_animation_style_generation = 0;
-
 u64 Element::animation_style_generation() const
 {
-    auto& additional_data = ensure_element_rare_data().ensure_additional_data();
-    if (additional_data.animation_style_generation == 0)
-        additional_data.animation_style_generation = ++s_last_animation_style_generation;
-    return additional_data.animation_style_generation;
+    return RustFFI::rust_dom_element_animation_style_generation(this);
 }
 
 void Element::note_style_moved_for_animations()
 {
-    if (auto* rare_data = element_rare_data(); rare_data && rare_data->additional_data && rare_data->additional_data->animation_style_generation != 0)
-        rare_data->additional_data->animation_style_generation = ++s_last_animation_style_generation;
+    if (rare_data())
+        RustFFI::rust_dom_element_note_style_moved_for_animations(this);
 }
 
 // NB: The render side noted that the element holds the record as it published it, so the swap tells it nothing, but
@@ -1113,10 +737,7 @@ void Element::note_style_moved_for_animations()
 //     reads of the subtree beside its own element.
 void Element::note_subtree_style_moved()
 {
-    // NB: Within an installation, an ancestor that holds its generation already had its own ancestors take it too.
-    auto const generation = document().style_computer().subtree_style_generation_for_move();
-    for (auto* element = this; element && element->m_animation_subtree_style_generation != generation; element = element->parent_or_shadow_host_element())
-        element->m_animation_subtree_style_generation = generation;
+    RustFFI::rust_dom_element_note_subtree_style_moved(this, document().style_computer().subtree_style_generation_for_move());
 }
 
 void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::PseudoElement> pseudo_element, CSS::StyleEngineFFI::Record const* record)
@@ -1127,11 +748,10 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
         //     the generation of its element stays the same.
         note_style_moved_for_animations();
         if (record) {
-            ensure_synthetic_pseudo_element(*pseudo_element).swap_in_style_record(read, record);
+            replace_synthetic_pseudo_element_style(read, *pseudo_element, CSS::InstalledStyle { record }, TellStyleEngine::No);
             return;
         }
-        if (auto existing_pseudo_element = get_synthetic_pseudo_element(*pseudo_element); existing_pseudo_element.has_value())
-            existing_pseudo_element->clear_computed_style();
+        clear_synthetic_pseudo_element_style(*pseudo_element);
         // https://drafts.csswg.org/css-animations-2/#owning-element-section
         // If the display property of an element is set to none and its display value would compute to none when
         // ignoring the Transitions and Animations cascade origins, then terminate running animations with this owning
@@ -1143,7 +763,7 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
     }
     note_style_moved_for_animations();
     VERIFY(record);
-    m_installed_style = CSS::InstalledStyle { record };
+    m_element_core.installed_style = CSS::InstalledStyle { record };
     // A new style can change the states and the text formatting the accessibility tree reports for the element.
     if (document().page().accessibility_interested())
         RustFFI::rust_accessibility_invalidate_after_style_change(this);
@@ -1152,39 +772,24 @@ void Element::swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::
     // have built one since the host last heard of the element's box.
     if (may_have_layout_box()) {
         if (auto* layout_node = unsafe_layout_node(read))
-            layout_node->set_style_record_identity(m_installed_style);
+            layout_node->set_style_record_identity(m_element_core.installed_style, *this);
     }
 }
 
-Element::CustomHighlightStyles const* Element::custom_highlight_styles() const
+bool Element::has_custom_highlight_styles() const
 {
-    auto const* rare_data = element_rare_data();
-    if (!rare_data || !rare_data->additional_data || rare_data->additional_data->custom_highlight_styles.is_empty())
-        return nullptr;
-    return &rare_data->additional_data->custom_highlight_styles;
+    return rare_data() && RustFFI::rust_dom_element_has_custom_highlight_styles(this);
 }
 
 void Element::swap_in_custom_highlight_style_record(CSS::StyleAtomID name, CSS::StyleEngineFFI::Record const* record)
 {
-    if (record) {
-        ensure_element_rare_data().ensure_additional_data().custom_highlight_styles.set(name, CSS::InstalledStyle { record });
-        return;
-    }
-    if (auto* rare_data = element_rare_data(); rare_data && rare_data->additional_data)
-        rare_data->additional_data->custom_highlight_styles.remove(name);
+    RustFFI::rust_dom_element_swap_in_custom_highlight_style(this, name.value(), record);
 }
 
 void Element::clear_custom_highlight_styles()
 {
-    auto* rare_data = element_rare_data();
-    if (!rare_data || !rare_data->additional_data || rare_data->additional_data->custom_highlight_styles.is_empty())
-        return;
-    auto styles = move(rare_data->additional_data->custom_highlight_styles);
-    if (style_node_id() == 0)
-        return;
-    auto& style_engine = document().style_computer().style_engine();
-    for (auto const& [name, style] : styles)
-        CSS::StyleEngineFFI::style_engine_set_held_pseudo_style_record(style_engine.host(), style_node_id(), to_underlying(CSS::PseudoElement::Highlight), name, 0, style.record_pointer());
+    if (rare_data())
+        RustFFI::rust_dom_element_clear_custom_highlight_styles(this);
 }
 
 // The custom-property environment of a style record: what the element inherits, or its own custom declarations over
@@ -1291,7 +896,7 @@ void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainE
 
     // Children that wait to arrive in a display:none subtree may be revealed as the element stops being display:none.
     if (has_flag(effects, CSS::MainEffects::RevealWaiting) && (child_style_arrivals_wait() || descendant_style_arrival_pending())
-        && !m_installed_style.display_is_none())
+        && !m_element_core.installed_style.display_is_none())
         CSS::StyleEngineFFI::style_engine_record_waiting_children_may_be_revealed(this);
 
     if (has_flag(effects, CSS::MainEffects::SvgReferences)) {
@@ -1305,7 +910,7 @@ void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainE
         if (is_svg_element()) {
             RustFFI::rust_svg_element_style_changed(this);
             if (has_flag(effects, CSS::MainEffects::SvgReferences))
-                RustFFI::rust_svg_update_boxes_clipped_by_enclosing_clip_path(this, &read, old_style.groups(), m_installed_style.groups());
+                RustFFI::rust_svg_update_boxes_clipped_by_enclosing_clip_path(this, &read, old_style.groups(), m_element_core.installed_style.groups());
         }
     }
 
@@ -1333,8 +938,8 @@ void Element::apply_style_main_effects(Layout::BegunRead const& read, CSS::MainE
             if (auto* layout_node = unsafe_layout_node(read))
                 layout_node->attach_style_resources();
         }
-        for_each_synthetic_pseudo_element([&](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
-            if (auto* layout_node = pseudo_element.unsafe_layout_node(read))
+        for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
+            if (auto* layout_node = pseudo_element_unsafe_layout_node(read, pseudo_element))
                 layout_node->attach_style_resources();
         });
     }
@@ -1446,7 +1051,7 @@ void Element::clear_computed_style_below_display_none(Layout::BegunRead const& r
     // retaining the record as the descendant's current computed style.
     if (auto* layout_node = unsafe_layout_node(read))
         layout_node->pin_style_record_for_cxx_consumers();
-    auto const held_before = exchange(m_installed_style, {});
+    auto const held_before = exchange(m_element_core.installed_style, {});
     if (!is_svg_element() && held_before.may_name_svg_resource())
         Layout::RustFFI::rust_svg_publish_style_references(document().layout_node_arena().host(), this, held_before.groups());
 
@@ -1457,8 +1062,8 @@ void Element::clear_computed_style_below_display_none(Layout::BegunRead const& r
     if (is_svg_element() && RustFFI::rust_svg_element_is_referenceable_in_display_none_subtree(this))
         document().style_computer().style_engine().record_derived_element_style_input_change(style_node_id(), CSS::StyleEngine::PublishedStyle | CSS::StyleEngine::RecomputeStyle);
 
-    for_each_synthetic_pseudo_element([&](CSS::PseudoElement, SyntheticPseudoElement& pseudo_element) {
-        pseudo_element.clear_computed_style();
+    for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
+        clear_synthetic_pseudo_element_style(pseudo_element);
     });
     clear_custom_highlight_styles();
 }
@@ -1467,7 +1072,7 @@ void Element::invalidate_descendant_styles_depending_on_style_container_query()
 {
     // Only an element some style container query resolved against can be what a dependent under it
     // was asking about, and most documents have no style container queries at all.
-    if (!m_is_style_query_container)
+    if (!has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER))
         return;
 
     for_each_shadow_including_descendant([](auto& node) {
@@ -1481,12 +1086,7 @@ void Element::invalidate_descendant_styles_depending_on_style_container_query()
 
 GC::Ref<DOMTokenList> Element::class_list()
 {
-    auto& rare_data = ensure_element_rare_data();
-    if (!rare_data.class_list) {
-        rare_data.class_list = DOMTokenList::create(*this, HTML::AttributeNames::class_);
-        m_element_core.extra_flags |= RustFFI::ELEMENT_EXTRA_HAS_CLASS_LIST;
-    }
-    return *rare_data.class_list;
+    return *static_cast<DOMTokenList*>(RustFFI::rust_dom_element_class_list(this));
 }
 
 extern "C" {
@@ -1505,29 +1105,9 @@ bool Element::is_focused() const
     return document().focused_area().ptr() == this;
 }
 
-void Element::set_being_activated(bool active)
-{
-    if (is_being_activated() != active) {
-        set_element_state_flag(RustFFI::ELEMENT_STATE_BEING_ACTIVATED, active);
-        CSS::Invalidation::invalidate_style_after_active_state_change(*this, active);
-    }
-
-    // NB: A checkbox and a radio button show that they are being activated.
-    if (auto* input = as_if<HTML::HTMLInputElement>(*this); input && first_is_one_of(HTML::input_type_state(*input), HTML::InputTypeState::Checkbox, HTML::InputTypeState::RadioButton)) {
-        Painting::push_form_control_paint_facts(*input);
-        set_needs_repaint(InvalidateDisplayList::PaintCommands);
-    }
-
-    // NB: A label element is being activated together with its labeled control.
-    if (is<HTML::HTMLLabelElement>(*this)) {
-        if (auto* labeled_control = const_cast<Node*>(RustFFI::rust_html_label_control(this)))
-            as<Element>(*labeled_control).set_being_activated(active);
-    }
-}
-
 bool Element::is_target() const
 {
-    return document().target_element() == this;
+    return document().target_element().ptr() == this;
 }
 
 // https://dom.spec.whatwg.org/#document-element
@@ -1546,16 +1126,13 @@ bool Element::is_shadow_host() const
 
 GC::Ptr<CSS::CSSStyleProperties> Element::inline_style()
 {
-    // NB: The object takes the declarations over from the element's data. Elements that share the data keep theirs.
-    if (!m_inline_style && m_element_core.data.inline_declarations())
-        m_inline_style = CSS::CSSStyleProperties::create(*this, CSS::RustDeclarationBlock { RustFFI::rust_dom_element_take_inline_declarations(this) });
-    return m_inline_style;
+    return static_cast<CSS::CSSStyleProperties*>(RustFFI::rust_dom_element_inline_style(this));
 }
 
 CSS::Parser::ValueParserFFI::DeclarationBlock const* Element::inline_style_declarations() const
 {
-    if (m_inline_style)
-        return m_inline_style->declarations();
+    if (m_element_core.inline_style)
+        return m_element_core.inline_style->declarations();
     return m_element_core.data.inline_declarations();
 }
 
@@ -1567,29 +1144,18 @@ bool Element::has_inline_style_declarations() const
 
 GC::Ref<CSS::CSSStyleProperties> Element::style()
 {
-    if (auto style = inline_style())
-        return *style;
-    m_inline_style = CSS::CSSStyleProperties::create(*this);
-    return *m_inline_style;
-}
-
-GC::Ref<CSS::StylePropertyMap> Element::attribute_style_map()
-{
-    auto& rare_data = ensure_element_rare_data();
-    if (!rare_data.attribute_style_map)
-        rare_data.attribute_style_map = CSS::StylePropertyMap::create(style());
-    return *rare_data.attribute_style_map;
+    return *static_cast<CSS::CSSStyleProperties*>(RustFFI::rust_dom_element_style(this));
 }
 
 void Element::set_inline_style(GC::Ptr<CSS::CSSStyleProperties> style)
 {
-    if (m_inline_style == style)
+    if (m_element_core.inline_style == style)
         return;
     auto had_declarations = has_inline_style_declarations();
     RustFFI::rust_dom_element_set_inline_declarations(this, nullptr, false);
-    m_inline_style = style;
+    m_element_core.inline_style = style;
     if (auto* rare_data = element_rare_data())
-        rare_data->attribute_style_map = nullptr;
+        rare_data->core.attribute_style_map = nullptr;
 
     // The element's own declarations moved without an attribute moving: a user-agent shadow tree
     // hands its inner elements a style object directly, and an `<input>`'s placeholder swaps
@@ -1633,7 +1199,7 @@ bool Element::can_defer_inline_style_attribute_update() const
 void Element::did_update_inline_style()
 {
     VERIFY(can_defer_inline_style_attribute_update());
-    VERIFY(m_inline_style);
+    VERIFY(m_element_core.inline_style);
 
     bool had_style_attribute = has_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY);
     Optional<Utf16String> old_value;
@@ -1683,7 +1249,7 @@ void Element::synchronize_style_attribute() const
         }
     }
 
-    auto new_value = Utf16String::adopt_raw(CSS::Parser::ValueParserFFI::rust_declaration_block_serialize(element.m_inline_style->declarations()));
+    auto new_value = Utf16String::adopt_raw(CSS::Parser::ValueParserFFI::rust_declaration_block_serialize(element.m_element_core.inline_style->declarations()));
     RustFFI::rust_dom_write_attribute_value_without_change_steps(&element, HTML::AttributeNames::style.raw_identity(), Utf16String { new_value }.into_raw());
 
     CSS::record_element_attribute_changed(element, HTML::AttributeNames::style, {}, old_value, new_value);
@@ -1744,7 +1310,10 @@ int Element::client_top() const
     //    ignoring any transforms that apply to the element and its ancestors.
     // NB: Only the side's style and width are read, so its color resolves against nothing.
     auto const border_top = style_group<CSS::ComputedValues::BorderValues>()->border_top_value(Color::Transparent);
-    if (border_top.line_style == CSS::LineStyle::None || border_top.line_style == CSS::LineStyle::Hidden)
+    if (border_top.width == 0 || border_top.line_style == CSS::LineStyle::None || border_top.line_style == CSS::LineStyle::Hidden)
+        return 0;
+    // NB: The element has no box either where a display: none ancestor hides it, which its own style does not tell.
+    if (CSS::StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(this))
         return 0;
     return CSS::unscaled(border_top.width, CSS::effective_zoom(*this)).to_int();
 }
@@ -1770,7 +1339,10 @@ int Element::client_left() const
     //    ignoring any transforms that apply to the element and its ancestors.
     // NB: Only the side's style and width are read, so its color resolves against nothing.
     auto const border_left = style_group<CSS::ComputedValues::BorderValues>()->border_left_value(Color::Transparent);
-    if (border_left.line_style == CSS::LineStyle::None || border_left.line_style == CSS::LineStyle::Hidden)
+    if (border_left.width == 0 || border_left.line_style == CSS::LineStyle::None || border_left.line_style == CSS::LineStyle::Hidden)
+        return 0;
+    // NB: The element has no box either where a display: none ancestor hides it, which its own style does not tell.
+    if (CSS::StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(this))
         return 0;
     return CSS::unscaled(border_left.width, CSS::effective_zoom(*this)).to_int();
 }
@@ -1784,12 +1356,21 @@ double Element::current_css_zoom() const
     auto const* box_values = style_group<CSS::ComputedValues::BoxValues>();
     if (!box_values || CSS::display_from_ffi_display(box_values->display).is_none())
         return 1.0;
+    // NB: Nor is it rendered where a display: none ancestor hides it, which its own style does not tell.
+    if (CSS::StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(this))
+        return 1.0;
     return CSS::effective_zoom(*this);
 }
 
-static bool style_attribute_is_blocked_by_content_security_policy(Element& element, Utf16View value)
+// Defined in Bindings/Rust/src/content_security_policy/blocking_algorithms.rs.
+extern "C" bool web_rust_content_security_policy_inline_behavior_is_blocked(Node* element, RustFFI::InlineType, size_t source);
+
+bool RustFFI::web_dom_element_style_attribute_is_blocked_by_content_security_policy(Node* element, size_t value)
 {
-    return ContentSecurityPolicy::should_elements_inline_type_behavior_be_blocked_by_content_security_policy(element, ContentSecurityPolicy::Directives::Directive::InlineType::StyleAttribute, value) == ContentSecurityPolicy::Directives::Directive::Result::Blocked;
+    // OPTIMIZATION: Without a policy, nothing blocks the attribute.
+    if (element->document().relevant_settings_object().policy_container()->csp_list.policies().is_empty())
+        return false;
+    return web_rust_content_security_policy_inline_behavior_is_blocked(element, RustFFI::InlineType::StyleAttribute, value);
 }
 
 void Element::clone_inline_style_from(Element const& source)
@@ -1797,164 +1378,81 @@ void Element::clone_inline_style_from(Element const& source)
     // NB: A source whose style attribute still awaits its check leaves the copy to make that check once connected. So
     //     does a source in another document, whose declarations were checked against another policy.
     auto const* source_declarations = source.inline_style_declarations();
-    if ((!m_inline_style && !m_element_core.data.inline_declarations()) || !source_declarations || source.m_style_attribute_awaits_content_security_policy_check || &source.document() != &document())
+    if ((!m_element_core.inline_style && !m_element_core.data.inline_declarations()) || !source_declarations || source.has_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK) || &source.document() != &document())
         return;
-    if (m_inline_style)
-        m_inline_style->set_declarations(*source_declarations);
+    if (m_element_core.inline_style)
+        m_element_core.inline_style->set_declarations(*source_declarations);
     else
         RustFFI::rust_dom_element_replace_inline_declarations(this, source_declarations);
-    m_style_attribute_awaits_content_security_policy_check = false;
+    set_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_AWAITS_CONTENT_SECURITY_POLICY_CHECK, false);
 }
 
-void Element::inserted()
+void RustFFI::web_dom_element_clone_inline_style(Node* node, Node* copy)
 {
-    // NB: libweb_rust leaves out the call for some HTML elements where these steps have nothing to do for them, as
-    //     connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs works out, which a change to these
-    //     steps must keep in step.
-    Base::inserted();
-
-    if (m_style_attribute_awaits_content_security_policy_check && is_connected()) {
-        m_style_attribute_awaits_content_security_policy_check = false;
-        if (auto value = attribute(HTML::AttributeNames::style); value.has_value() && inline_style_declarations()) {
-            if (style_attribute_is_blocked_by_content_security_policy(*this, value->utf16_view())) {
-                if (m_inline_style)
-                    m_inline_style->set_declarations_from_text({});
-                else
-                    RustFFI::rust_dom_element_set_inline_declarations(this, nullptr, false);
-            }
-        }
-    }
-
-    if (is_connected()) {
-        if (has_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY))
-            document().mark_style_attribute_dirty(*this);
-        // An HTMLElement is always in the HTML namespace, so it needs no name lookup here.
-        if (!is_html_element()) {
-            if (namespace_uri() == Namespace::SVG)
-                document().require_namespace_style_sheet(CSS::NamespaceStyleSheets::SVG);
-            else if (namespace_uri() == Namespace::MathML)
-                document().require_namespace_style_sheet(CSS::NamespaceStyleSheets::MathML);
-        }
-        if (id().has_value())
-            document().element_with_id_was_added({}, *this);
-        if (id().has_value() || !m_element_core.data.classes().is_empty())
-            invalidate_content_blocker_style_if_needed(*this);
-    }
-
-    play_or_cancel_animations_after_display_property_change();
-
-    // A shadow root's counter style names pass on to the scope its host is in, which a move of the host can change.
-    if (m_element_core.shadow_root)
-        CSS::StyleEngineFFI::rust_style_scope_note_counter_style_scope_to_settle(m_element_core.shadow_root.ptr());
-
-    if (is_html_element())
-        RustFFI::rust_html_element_insertion_steps(this);
+    as<Element>(*copy).clone_inline_style_from(as<Element>(*node));
 }
 
-void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, Node& old_root)
+void RustFFI::web_dom_element_mark_style_attribute_dirty(Node* element)
 {
-    Base::removed_from(is_subtree_root, old_ancestor, old_root);
-
-    // https://html.spec.whatwg.org/multipage/dom.html#render-blocking-mechanism
-    // Whenever a render-blocking element el becomes browsing-context disconnected, unblock rendering on el.
-    if (old_root.is_connected() && document().is_render_blocking_element(*this))
-        unblock_rendering();
-
-    if (old_root.is_connected()) {
-        if (id().has_value())
-            document().element_with_id_was_removed({}, *this);
-        // Only an element with an installed style could have registered anchor names.
-        if (m_installed_style) {
-            // A shadow root leaves with its host, so an element in a shadow tree registered its names
-            // with the shadow root it still has, not with the root its host left.
-            auto& anchor_name_root = is<ShadowRoot>(root()) ? root() : old_root;
-            if (unregister_current_anchor_names(*this, anchor_name_root)) {
-                // Positioned boxes anywhere may hold geometry resolved against these names, which
-                // the partial relayout planner's subtree check can no longer see.
-                document().record_partial_relayout_escape(PartialRelayoutEscapeReason::AnchorNamesUnregisteredByElementRemoval);
-            }
-        }
-    }
-
-    play_or_cancel_animations_after_display_property_change();
-    // NB: An element with its fullscreen flag set is in the top layer, so a document without top layer elements holds
-    //     no such element.
-    if (document().has_top_layer_elements())
-        RustFFI::rust_dom_fullscreen_removing_steps(this);
-
-    // https://w3c.github.io/pointerlock/#requirements
-    // Pointer lock must be exited if the pointer-lock target becomes disconnected, or the user agent, window, or tab
-    // loses focus.
-    // NB: The target is this element or one in the subtree that left with it.
-    if (is_subtree_root == IsSubtreeRoot::Yes && old_root.is_connected())
-        PointerLock::removing_steps(*this);
-
-    if (m_installed_style) {
-        Layout::ForcedReadScope read { document() };
-        replace_installed_style(read, {});
-    }
-    for_each_synthetic_pseudo_element([&](CSS::PseudoElement, SyntheticPseudoElement& pseudo_element) {
-        note_subtree_style_moved();
-        pseudo_element.clear_computed_style();
-    });
-    clear_custom_highlight_styles();
-
-    // A shadow root's counter style names pass on to the scope its host is in, which a move of the host can change.
-    if (m_element_core.shadow_root)
-        CSS::StyleEngineFFI::rust_style_scope_note_counter_style_scope_to_settle(m_element_core.shadow_root.ptr());
-
-    if (is_html_element())
-        RustFFI::rust_html_element_removing_steps(this, old_ancestor);
+    element->document().mark_style_attribute_dirty(as<Element>(*element));
 }
 
-void Element::unregister_anchor_names_before_leaving_tree_scope(Badge<Node>, Node& tree_root)
+void RustFFI::web_dom_element_require_namespace_style_sheet(Node* node)
+{
+    auto& element = as<Element>(*node);
+    if (element.namespace_uri() == Namespace::SVG)
+        element.document().require_namespace_style_sheet(CSS::NamespaceStyleSheets::SVG);
+    else if (element.namespace_uri() == Namespace::MathML)
+        element.document().require_namespace_style_sheet(CSS::NamespaceStyleSheets::MathML);
+}
+
+void RustFFI::web_dom_element_play_or_cancel_animations(Node* element)
+{
+    as<Element>(*element).play_or_cancel_animations_after_display_property_change();
+}
+
+void RustFFI::web_dom_element_cancel_css_animations_and_transitions(Node* element)
+{
+    as<Element>(*element).cancel_css_animations_and_transitions();
+}
+
+void RustFFI::web_dom_element_unregister_anchor_names(Node* element, Node* tree_root)
 {
     // Positioned boxes in the scope left behind may hold geometry resolved against these names, which the partial
     // relayout planner's subtree check can no longer see.
-    if (unregister_current_anchor_names(*this, tree_root))
-        document().record_partial_relayout_escape(PartialRelayoutEscapeReason::AnchorNamesUnregisteredByElementRemoval);
+    if (unregister_current_anchor_names(as<Element>(*element), *tree_root))
+        element->document().record_partial_relayout_escape(PartialRelayoutEscapeReason::AnchorNamesUnregisteredByElementRemoval);
 }
 
-void Element::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor)
+void RustFFI::web_dom_element_clear_styles(Node* element)
 {
-    Base::moved_from(is_subtree_root, old_ancestor);
+    as<Element>(*element).clear_styles();
+}
 
-    // The anchor names an element registers are kept in tree order, which a move changes without changing its style.
-    // A move into another tree scope has already unregistered them from the old one.
-    if (is_connected()) {
-        if (auto const* anchor_values = style_group<CSS::ComputedValues::AnchorValues>(); anchor_values && !anchor_values->anchor_names_span().is_empty()) {
-            RustFFI::rust_dom_unregister_anchor_names(this, &root(), anchor_values->anchor_names_span());
-            RustFFI::rust_dom_register_anchor_names(this, &root(), anchor_values->anchor_names_span());
-        }
+void Element::clear_styles()
+{
+    if (m_element_core.installed_style) {
+        Layout::ForcedReadScope read { document() };
+        replace_installed_style(read, {});
     }
-
-    if (is_subtree_root == IsSubtreeRoot::Yes)
-        RustFFI::rust_html_reposition_associated_elements_after_move(this);
-
-    // A shadow root's counter style names pass on to the scope its host is in, which a move of the host can change.
-    if (m_element_core.shadow_root)
-        CSS::StyleEngineFFI::rust_style_scope_note_counter_style_scope_to_settle(m_element_core.shadow_root.ptr());
-
-    if (is_html_element())
-        RustFFI::rust_html_element_moving_steps(this, old_ancestor.ptr());
+    for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
+        note_subtree_style_moved();
+        clear_synthetic_pseudo_element_style(pseudo_element);
+    });
+    clear_custom_highlight_styles();
 }
 
-void Element::children_changed(ChildrenChangedMetadata const& metadata)
+void RustFFI::web_dom_element_invalidate_style_after_children_changed(Node* node)
 {
-    Node::children_changed(metadata);
+    auto& element = as<Element>(*node);
+    auto& style_engine = element.document().style_computer().style_engine();
 
     // NB: The style update that flew counted the children as they were when it was sealed, and a child whose
     //     style it found to read its place among them is known to only once its drain installs that style.
-    if (document().has_flown_style_update()) [[unlikely]]
-        document().style_computer().style_engine().note_children_changed_beside_flown_transaction(style_node_id());
-    if (child_style_uses_tree_counting_function())
-        document().style_computer().style_engine().restyle_children_reading_sibling_position(*this);
-
-    // NB: Option labels include descendant text, so mutations below a wrapper must update their cached labels too.
-    for (auto* ancestor = parent(); ancestor; ancestor = ancestor->parent()) {
-        if (auto* option = as_if<HTML::HTMLOptionElement>(ancestor))
-            RustFFI::rust_html_option_label_may_have_changed(option);
-    }
+    if (element.document().has_flown_style_update()) [[unlikely]]
+        style_engine.note_children_changed_beside_flown_transaction(element.style_node_id());
+    if (element.child_style_uses_tree_counting_function())
+        style_engine.restyle_children_reading_sibling_position(element);
 }
 
 void Element::record_style_environment_change()
@@ -1972,83 +1470,20 @@ void Element::set_style_node_id(CSS::StyleNodeID style_node_id)
 {
     if (m_core.style_node_id == style_node_id)
         return;
+    // An element gives its identity up as it leaves the document, before it can take another one.
+    VERIFY(m_core.style_node_id == 0 || style_node_id == 0);
     forget_published_effect_descriptions();
-    auto old_style_node_id = m_core.style_node_id;
     m_core.style_node_id = style_node_id;
-    // The arrival walk clears marks on reused identities when it mints them. Only an element that
-    // already had an identity may have bindings to update or box presence to commit.
-    if (old_style_node_id != 0)
-        Layout::Node::dom_node_style_node_changed(*this, old_style_node_id);
-    if (auto* rare_data = element_rare_data(); rare_data && rare_data->additional_data) {
-        if (rare_data->additional_data->implicit_anchor_element)
-            publish_implicit_anchor_element();
-        for (auto& dependent : rare_data->additional_data->implicit_anchor_dependents)
-            dependent.publish_implicit_anchor_element();
-    }
-    if (creates_a_hyperlink())
-        RustFFI::rust_html_hover_link_style_node_changed(this, old_style_node_id.value());
-    // An element keeps the random base values of its own keys for its whole life: it holds them while it has no style
-    // node, and its next one takes them back.
-    auto& style_engine = document().style_computer().style_engine();
-    if (style_node_id == 0) {
-        if (auto values = style_engine.park_element_random_base_values(old_style_node_id))
-            ensure_element_rare_data().ensure_additional_data().random_base_values_without_style_node = move(values);
-    } else if (auto* rare_data = element_rare_data(); rare_data && rare_data->additional_data && rare_data->additional_data->random_base_values_without_style_node) {
-        style_engine.unpark_element_random_base_values(style_node_id, move(rare_data->additional_data->random_base_values_without_style_node));
-    }
-    // What the element and its pseudo-elements have scrolled to is held against its identity for the rows a build
-    // stamps for them, so it arrives with the identity, as the element connects or its identity changes.
-    if (style_node_id != 0) {
-        if (rare_data())
-            RustFFI::rust_dom_element_publish_scroll_offset(this);
-        for_each_synthetic_pseudo_element([](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
-            if (!pseudo_element.scroll_offset().is_zero())
-                pseudo_element.publish_scroll_offset();
-        });
-        if (document().has_custom_highlights())
-            document().set_needs_highlight_style_update(RustFFI::DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE);
-    }
     // NB: A newly minted identity holds no style on the render side, whatever the element and its pseudo-elements
     //     still hold: the render side styles the element as it arrives, and swaps in what it computed.
-}
-
-GC::Ptr<Element> Element::implicit_anchor_element() const
-{
-    auto* rare_data = element_rare_data();
-    return rare_data && rare_data->additional_data ? rare_data->additional_data->implicit_anchor_element.ptr() : nullptr;
-}
-
-void Element::set_implicit_anchor_element(GC::Ptr<Element> anchor)
-{
-    auto previous = implicit_anchor_element();
-    if (previous == anchor)
-        return;
-    if (previous)
-        previous->ensure_element_rare_data().ensure_additional_data().implicit_anchor_dependents.remove(*this);
-    ensure_element_rare_data().ensure_additional_data().implicit_anchor_element = anchor;
-    if (anchor) {
-        anchor->ensure_element_rare_data().ensure_additional_data().implicit_anchor_dependents.set(*this);
-        anchor->set_needs_layout_update(SetNeedsLayoutReason::ImplicitAnchorChange);
-    }
-    publish_implicit_anchor_element();
-    document().set_needs_layout_update(SetNeedsLayoutReason::ImplicitAnchorChange);
-}
-
-void Element::publish_implicit_anchor_element()
-{
-    if (style_node_id() == 0)
-        return;
-    auto anchor = implicit_anchor_element();
-    auto anchor_id = anchor && &anchor->document() == &document() ? anchor->style_node_id().value() : 0;
-    Layout::RustFFI::render_state_set_implicit_anchor_element(document().layout_node_arena().host(), style_node_id().value(), anchor_id);
 }
 
 Layout::NodeWithStyle* Element::pseudo_element_layout_node(Layout::BegunRead const& read, CSS::PseudoElement pseudo_element) const
 {
     if (CSS::is_synthetic_pseudo_element(pseudo_element))
         return pseudo_element_unsafe_layout_node(read, pseudo_element);
-    if (auto element_data = get_pseudo_element(pseudo_element); element_data.has_value())
-        return element_data->layout_node(read);
+    if (auto referenced_element = this->referenced_element(pseudo_element))
+        return referenced_element->layout_node(read);
     return nullptr;
 }
 
@@ -2064,18 +1499,30 @@ Layout::NodeWithStyle* Element::pseudo_element_unsafe_layout_node(Layout::BegunR
             return nullptr;
         return static_cast<Layout::NodeWithStyle*>(Layout::RustFFI::layout_row_bound_pseudo_element_shell(arena->host(), &read, style_node_id().value(), Layout::Node::encode_generated_for(pseudo_element)));
     }
-    if (auto element_data = get_pseudo_element(pseudo_element); element_data.has_value())
-        return element_data->unsafe_layout_node(read);
+    if (auto referenced_element = this->referenced_element(pseudo_element))
+        return referenced_element->unsafe_layout_node(read);
     return nullptr;
+}
+
+// The href of the link that the element is, or none if it is no link.
+Optional<Utf16String> Element::link_href() const
+{
+    if (!is<HTML::HTMLAnchorElement>(*this) && !is<HTML::HTMLAreaElement>(*this) && !is<SVG::SVGAElement>(*this) && !is<MathML::MathMLAnchorElement>(*this))
+        return {};
+
+    auto href = get_attribute_ns({}, HTML::AttributeNames::href);
+    // https://svgwg.org/svg2-draft/linking.html#XLinkRefAttrs
+    // NB: SVG links use xlink:href when the unnamespaced href attribute is absent.
+    if (!href.has_value() && is<SVG::SVGAElement>(*this))
+        href = get_attribute_ns(Namespace::XLink, HTML::AttributeNames::href);
+    return href;
 }
 
 // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-link
 bool Element::matches_link_pseudo_class() const
 {
     // All a elements that have an href attribute, and all area elements that have an href attribute, must match one of :link and :visited.
-    if (!is<HTML::HTMLAnchorElement>(*this) && !is<HTML::HTMLAreaElement>(*this) && !is<SVG::SVGAElement>(*this) && !is<MathML::MathMLAnchorElement>(*this))
-        return false;
-    return has_attribute(HTML::AttributeNames::href);
+    return link_href().has_value();
 }
 
 // https://drafts.csswg.org/selectors/#visited-pseudo
@@ -2109,10 +1556,8 @@ bool Element::matches_local_link_pseudo_class() const
     // absolute URL matches the element’s own document URL. If the hyperlink’s target includes a fragment
     // URL, then the fragment URL of the current URL must also match; if it does not, then the fragment
     // URL portion of the current URL is not taken into account in the comparison.
-    if (!matches_link_pseudo_class())
-        return false;
     auto document_url = document().url();
-    auto maybe_href = attribute(HTML::AttributeNames::href);
+    auto maybe_href = link_href();
     if (!maybe_href.has_value())
         return false;
     auto target_url = document().encoding_parse_url(*maybe_href);
@@ -2125,21 +1570,11 @@ bool Element::matches_local_link_pseudo_class() const
 
 bool Element::has_synthetic_pseudo_elements(Layout::BegunRead const& read) const
 {
-    if (pseudo_element_data()) {
-        bool has_any_synthetic_pseudo_elements = false;
-
-        for_each_synthetic_pseudo_element([&](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
-            if (pseudo_element.layout_node(read)) {
-                has_any_synthetic_pseudo_elements = true;
-                return IterationDecision::Break;
-            }
-
-            return IterationDecision::Continue;
-        });
-
-        return has_any_synthetic_pseudo_elements;
-    }
-    return false;
+    bool has_any_synthetic_pseudo_elements = false;
+    for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
+        has_any_synthetic_pseudo_elements |= pseudo_element_layout_node(read, pseudo_element) != nullptr;
+    });
+    return has_any_synthetic_pseudo_elements;
 }
 
 void Element::serialize_children_as_json(Layout::BegunRead const& read, JsonObjectSerializer<Utf16StringBuilder>& element_object) const
@@ -2151,9 +1586,9 @@ void Element::serialize_children_as_json(Layout::BegunRead const& read, JsonObje
 
     auto children = MUST(element_object.add_array("children"sv));
 
-    auto serialize_pseudo_element = [&](CSS::PseudoElement pseudo_element_type, PseudoElement const& pseudo_element) {
+    auto serialize_pseudo_element = [&](CSS::PseudoElement pseudo_element_type) {
         // FIXME: Find a way to make these still inspectable? (eg, `::before { display: none }`)
-        if (!pseudo_element.layout_node(read))
+        if (!pseudo_element_layout_node(read, pseudo_element_type))
             return;
         auto object = MUST(children.add_object());
         auto pseudo_element_name = Utf16String::formatted("::{}", CSS::pseudo_element_name(pseudo_element_type));
@@ -2165,16 +1600,9 @@ void Element::serialize_children_as_json(Layout::BegunRead const& read, JsonObje
     };
 
     if (has_pseudo_elements) {
-        auto const& pseudo_elements = *pseudo_element_data();
-        if (auto backdrop = pseudo_elements.get(CSS::PseudoElement::Backdrop); backdrop.has_value()) {
-            serialize_pseudo_element(CSS::PseudoElement::Backdrop, backdrop.value());
-        }
-        if (auto marker = pseudo_elements.get(CSS::PseudoElement::Marker); marker.has_value()) {
-            serialize_pseudo_element(CSS::PseudoElement::Marker, marker.value());
-        }
-        if (auto before = pseudo_elements.get(CSS::PseudoElement::Before); before.has_value()) {
-            serialize_pseudo_element(CSS::PseudoElement::Before, before.value());
-        }
+        serialize_pseudo_element(CSS::PseudoElement::Backdrop);
+        serialize_pseudo_element(CSS::PseudoElement::Marker);
+        serialize_pseudo_element(CSS::PseudoElement::Before);
     }
 
     if (is_shadow_host())
@@ -2186,235 +1614,26 @@ void Element::serialize_children_as_json(Layout::BegunRead const& read, JsonObje
     for_each_child(add_child);
 
     if (has_pseudo_elements) {
-        if (auto after = pseudo_element_data()->get(CSS::PseudoElement::After); after.has_value()) {
-            serialize_pseudo_element(CSS::PseudoElement::After, after.value());
-        }
+        serialize_pseudo_element(CSS::PseudoElement::After);
 
         // Any other pseudo-elements, as a catch-all.
-        for_each_synthetic_pseudo_element([&](CSS::PseudoElement type, PseudoElement const& pseudo_element) {
+        for_each_synthetic_pseudo_element([&](CSS::PseudoElement type) {
             if (first_is_one_of(type, CSS::PseudoElement::After, CSS::PseudoElement::Backdrop, CSS::PseudoElement::Before, CSS::PseudoElement::Marker))
                 return;
 
-            serialize_pseudo_element(type, pseudo_element);
+            serialize_pseudo_element(type);
         });
     }
 
     MUST(children.finish());
 }
 
-// https://drafts.csswg.org/cssom-view/#potentially-scrollable
-bool Element::is_potentially_scrollable(TreatOverflowClipOnBodyParentAsOverflowHidden treat_overflow_clip_on_body_parent_as_overflow_hidden = TreatOverflowClipOnBodyParentAsOverflowHidden::No) const
-{
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    const_cast<Document&>(document()).update_layout(UpdateLayoutReason::ElementIsPotentiallyScrollable);
-
-    // NB: Since this should always be the body element, the body element must have a <html> element parent. See Document::body().
-    VERIFY(parent_element());
-
-    // An element body (which will be the body element) is potentially scrollable if all of the following conditions are true:
-    VERIFY(is<HTML::HTMLBodyElement>(this) || is<HTML::HTMLFrameSetElement>(this));
-
-    // - body has an associated box.
-    if (!has_layout_box())
-        return false;
-
-    // - body’s parent element’s computed value of the overflow-x or overflow-y properties is neither visible nor clip.
-    auto parent_reset_bits = parent_element()->style_reset_bits();
-    VERIFY(parent_reset_bits.has_value());
-    auto parent_overflow_x = CSS::overflow_x_from_reset_bits(*parent_reset_bits);
-    auto parent_overflow_y = CSS::overflow_y_from_reset_bits(*parent_reset_bits);
-    if (parent_overflow_x == CSS::Overflow::Visible || parent_overflow_y == CSS::Overflow::Visible)
-        return false;
-    // NOTE: When treating 'overflow:clip' as 'overflow:hidden', we can never fail this condition
-    if (treat_overflow_clip_on_body_parent_as_overflow_hidden == TreatOverflowClipOnBodyParentAsOverflowHidden::No && (parent_overflow_x == CSS::Overflow::Clip || parent_overflow_y == CSS::Overflow::Clip))
-        return false;
-
-    // - body’s computed value of the overflow-x or overflow-y properties is neither visible nor clip.
-    auto reset_bits = style_reset_bits();
-    VERIFY(reset_bits.has_value());
-    if (first_is_one_of(CSS::overflow_x_from_reset_bits(*reset_bits), CSS::Overflow::Visible, CSS::Overflow::Clip) || first_is_one_of(CSS::overflow_y_from_reset_bits(*reset_bits), CSS::Overflow::Visible, CSS::Overflow::Clip))
-        return false;
-
-    return true;
-}
-
-void Element::rust_prepare_geometry_read(Node* node, RustFFI::GeometryRead read, RustFFI::GeometryReadFacts* facts)
-{
-    auto& document = node->document();
-    facts->committed_box = Compositing::RustFFI::INVALID_NODE_SLOT_INDEX;
-    // NB: Only the reads of a range are made for a node that may not be an element.
-    auto element = [&]() -> Element& { return as<Element>(*node); };
-    // NB: A read is begun only where a committed box is looked up, as beginning one makes the render state of a
-    //     document that may never be laid out.
-    auto answer_committed_box = [&](UpdateLayoutReason reason) {
-        Layout::ForcedReadScope begun_read { document };
-        if (auto slot = document.box_whose_committed_size_answers_read(element(), reason, begun_read); slot.has_value())
-            facts->committed_box = slot->index;
-    };
-    switch (read) {
-    case RustFFI::GeometryRead::DocumentState:
-        break;
-    case RustFFI::GeometryRead::ScrollTop:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::ElementScrollTop);
-        break;
-    case RustFFI::GeometryRead::ScrollLeft:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::ElementScrollLeft);
-        break;
-    case RustFFI::GeometryRead::ScrollWidth:
-        document.update_layout(UpdateLayoutReason::ElementScrollWidth);
-        break;
-    case RustFFI::GeometryRead::ScrollHeight:
-        document.update_layout(UpdateLayoutReason::ElementScrollHeight);
-        break;
-    // OPTIMIZATION: Client and offset sizes only need the box index. Client sizes that use the viewport
-    //               request DocumentState separately.
-    case RustFFI::GeometryRead::ClientWidth:
-        answer_committed_box(UpdateLayoutReason::ElementClientWidth);
-        return;
-    case RustFFI::GeometryRead::ClientHeight:
-        answer_committed_box(UpdateLayoutReason::ElementClientHeight);
-        return;
-    case RustFFI::GeometryRead::OffsetTop:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLElementOffsetTop);
-        break;
-    case RustFFI::GeometryRead::OffsetLeft:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLElementOffsetLeft);
-        break;
-    case RustFFI::GeometryRead::OffsetWidth:
-        answer_committed_box(UpdateLayoutReason::HTMLElementOffsetWidth);
-        return;
-    case RustFFI::GeometryRead::OffsetHeight:
-        answer_committed_box(UpdateLayoutReason::HTMLElementOffsetHeight);
-        return;
-    case RustFFI::GeometryRead::OffsetParent:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLElementOffsetParent);
-        break;
-    case RustFFI::GeometryRead::IsPotentiallyScrollable:
-        facts->is_potentially_scrollable = element().is_potentially_scrollable(TreatOverflowClipOnBodyParentAsOverflowHidden::No);
-        break;
-    case RustFFI::GeometryRead::ElementScroll:
-        document.update_layout(UpdateLayoutReason::ElementScroll);
-        break;
-    case RustFFI::GeometryRead::ElementSetScrollTop:
-        document.update_layout(UpdateLayoutReason::ElementSetScrollTop);
-        break;
-    case RustFFI::GeometryRead::ElementSetScrollLeft:
-        document.update_layout(UpdateLayoutReason::ElementSetScrollLeft);
-        break;
-    case RustFFI::GeometryRead::SVGGraphicsElementGetBBox:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::SVGGraphicsElementGetBBox);
-        break;
-    case RustFFI::GeometryRead::SVGGraphicsElementGetScreenCTM:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::SVGGraphicsElementGetScreenCTM);
-        break;
-    case RustFFI::GeometryRead::SVGGraphicsElementGetCTM:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::SVGGraphicsElementGetCTM);
-        break;
-    case RustFFI::GeometryRead::HTMLImageElementX:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLImageElementX);
-        break;
-    case RustFFI::GeometryRead::HTMLImageElementY:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLImageElementY);
-        break;
-    case RustFFI::GeometryRead::HTMLImageElementWidth:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLImageElementWidth);
-        break;
-    case RustFFI::GeometryRead::HTMLImageElementHeight:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLImageElementHeight);
-        break;
-    case RustFFI::GeometryRead::HTMLInputElementWidth:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLInputElementWidth);
-        break;
-    case RustFFI::GeometryRead::HTMLInputElementHeight:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLInputElementHeight);
-        break;
-    case RustFFI::GeometryRead::SVGTextContentElementTextQuery:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::SVGTextContentElementTextQuery);
-        break;
-    case RustFFI::GeometryRead::RangeClientRects:
-        if (document.navigable())
-            document.update_layout(UpdateLayoutReason::RangeGetClientRects);
-        break;
-    case RustFFI::GeometryRead::Internals:
-        document.update_layout(UpdateLayoutReason::Debugging);
-        break;
-    case RustFFI::GeometryRead::MouseSelection:
-        document.update_layout(UpdateLayoutReason::EventHandlerHandleMouseDown);
-        break;
-    case RustFFI::GeometryRead::CaretPositionFromPoint:
-        document.update_layout(UpdateLayoutReason::DocumentCaretPositionFromPoint);
-        break;
-    case RustFFI::GeometryRead::ElementFromPoint:
-        document.update_layout(UpdateLayoutReason::DocumentElementFromPoint);
-        break;
-    case RustFFI::GeometryRead::ElementsFromPoint:
-        document.update_layout(UpdateLayoutReason::DocumentElementsFromPoint);
-        break;
-    case RustFFI::GeometryRead::NavigableViewportScroll:
-        document.update_layout(UpdateLayoutReason::NavigableViewportScroll);
-        break;
-    case RustFFI::GeometryRead::KeyScroll:
-        document.update_layout(UpdateLayoutReason::EventHandlerHandleKeyDown);
-        break;
-    case RustFFI::GeometryRead::AutoScroll:
-        document.update_layout(UpdateLayoutReason::AutoScrollSelection);
-        break;
-    case RustFFI::GeometryRead::ElementScrollIntoView:
-        document.update_layout(UpdateLayoutReason::ElementScrollIntoView);
-        break;
-    case RustFFI::GeometryRead::WindowScroll:
-        document.update_layout(UpdateLayoutReason::WindowScroll);
-        break;
-    case RustFFI::GeometryRead::ComputedStyleProperty:
-        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
-        break;
-    case RustFFI::GeometryRead::MediaQueryListMatches:
-        document.update_layout(UpdateLayoutReason::MediaQueryListMatches);
-        break;
-    case RustFFI::GeometryRead::AccessibilityTree:
-        document.update_layout(UpdateLayoutReason::InspectAccessibilityTree);
-        break;
-    case RustFFI::GeometryRead::FindMatchingText:
-        document.update_layout(UpdateLayoutReason::DocumentFindMatchingText);
-        RustFFI::rust_dom_document_assign_slottables_if_needed(&document);
-        break;
-    case RustFFI::GeometryRead::SelectedText:
-        document.update_layout(UpdateLayoutReason::NavigableSelectedText);
-        break;
-    case RustFFI::GeometryRead::LayoutIsUsable:
-        facts->layout_is_usable = document.layout_is_up_to_date() && !document.is_running_update_layout();
-        break;
-    case RustFFI::GeometryRead::ClientRects: {
-        if (!document.navigable())
-            break;
-        // NB: No box but the viewport transforms or scrolls a box whose committed rect holds, so its rects need no
-        //     visual context.
-        CSSPixelPoint viewport_scroll_offset_to_take_off;
-        Layout::ForcedReadScope begun_read { document };
-        if (auto slot = document.box_whose_committed_rect_answers_read(element(), begun_read, viewport_scroll_offset_to_take_off); slot.has_value()) {
-            facts->committed_box = slot->index;
-            facts->committed_rect_scroll_offset_x = viewport_scroll_offset_to_take_off.x().raw_value();
-            facts->committed_rect_scroll_offset_y = viewport_scroll_offset_to_take_off.y().raw_value();
-        }
-        break;
-    }
-    }
-    facts->has_navigable = document.navigable() != nullptr;
-    facts->has_layout_root = document.has_layout_box();
-    facts->is_active = document.is_active();
-    facts->is_rendered = document.has_committed_viewport_box();
-    facts->device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel();
-    facts->zoom_level = document.page().client().zoom_level();
-    auto viewport = document.viewport_rect();
-    facts->viewport_x = viewport.x().raw_value();
-    facts->viewport_y = viewport.y().raw_value();
-    facts->viewport_width = viewport.width().raw_value();
-    facts->viewport_height = viewport.height().raw_value();
-}
-
-bool Element::rust_does_not_snap(Node* node)
+bool Element::rust_stays_at_scroll_origin(Node* node)
 {
     auto& element = as<Element>(*node);
+    if (auto navigable = element.document().navigable();
+        navigable && HTML::web_navigable_scrolling_box_may_leave_its_offset(navigable->scrolling(), { .node_id = element.unique_id(), .kind = AsyncScrollNodeKind::Element }))
+        return false;
     element.document().update_style();
     auto const* misc_interaction_values = element.style_group<CSS::ComputedValues::MiscInteractionValues>();
     return !misc_interaction_values || misc_interaction_values->scroll_snap_strictness_value() == CSS::ScrollSnapStrictness::None;
@@ -2464,14 +1683,14 @@ GC::Ptr<HTML::CustomElementDefinition> Element::custom_element_definition() cons
 bool Element::is_defined() const
 {
     // An element whose custom element state is "uncustomized" or "custom" is said to be defined.
-    return m_custom_element_state == CustomElementState::Uncustomized || m_custom_element_state == CustomElementState::Custom;
+    return custom_element_state() == CustomElementState::Uncustomized || custom_element_state() == CustomElementState::Custom;
 }
 
 // https://dom.spec.whatwg.org/#concept-element-custom
 bool Element::is_custom() const
 {
     // An element whose custom element state is "custom" is said to be custom.
-    return m_custom_element_state == CustomElementState::Custom;
+    return custom_element_state() == CustomElementState::Custom;
 }
 
 void Element::for_each_attribute(Function<void(Utf16FlyString, Utf16String)> callback) const
@@ -2546,30 +1765,18 @@ CSS::InstalledStyle const& Element::installed_style(Optional<CSS::PseudoElement>
 {
     if (pseudo_element_type.has_value()) {
         static NeverDestroyed<CSS::InstalledStyle const> none;
-        if (auto pseudo_element = get_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
-            return pseudo_element->installed_style();
+        if (auto const* style = pseudo_element_style(*pseudo_element_type))
+            return *style;
         return *none;
     }
-    return m_installed_style;
+    return m_element_core.installed_style;
 }
 
-void Element::update_animated_properties(Badge<Web::Animations::EffectRef> const& badge, Optional<CSS::PseudoElement> pseudo_element_type, Web::Animations::EffectRef const& effect, Web::Animations::AnimationUpdateContext& context)
+void Element::update_animated_properties(Badge<Web::Animations::EffectRef> const&, Optional<CSS::PseudoElement> pseudo_element_type, Web::Animations::EffectRef const& effect, Web::Animations::AnimationUpdateContext& context)
 {
-    DOM::AbstractElement abstract_element { *this, pseudo_element_type };
-    if (pseudo_element_type.has_value()) {
-        if (auto pseudo_element = get_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
-            pseudo_element->update_animated_properties(badge, abstract_element, effect, context);
+    if (!has_style(pseudo_element_type))
         return;
-    }
-
-    update_animated_properties_for_abstract_element(badge, abstract_element, effect, context);
-}
-
-void Element::update_animated_properties_for_abstract_element(Badge<Web::Animations::EffectRef> const&, DOM::AbstractElement abstract_element, Web::Animations::EffectRef const& effect, Web::Animations::AnimationUpdateContext& context)
-{
-    if (!has_style())
-        return;
-    context.add_effect(abstract_element, effect);
+    context.add_effect({ *this, pseudo_element_type }, effect);
 }
 
 // The animation style group of an installed style, which holds the timelines it declares by name.
@@ -2601,9 +1808,9 @@ void Element::replace_installed_style(Layout::BegunRead const& read, CSS::Instal
 {
     auto const style_record_identity = style.record();
     VERIFY(!style_record_identity || style_node_id() != 0);
-    if (m_installed_style.record() == style_record_identity)
+    if (m_element_core.installed_style.record() == style_record_identity)
         return;
-    auto held_before = exchange(m_installed_style, move(style));
+    auto held_before = exchange(m_element_core.installed_style, move(style));
     // Every new style, an animation's included, can change the states and the text formatting the accessibility tree
     // reports for the element.
     if (document().page().accessibility_interested())
@@ -2612,26 +1819,26 @@ void Element::replace_installed_style(Layout::BegunRead const& read, CSS::Instal
     // what it moves from, and everything below that compares against the old record is read from it, before the
     // element lets go of it. The engine keeps the old record until it takes the new one in.
     if (auto* layout_node = unsafe_layout_node(read))
-        layout_node->set_style_record_identity(m_installed_style);
+        layout_node->set_style_record_identity(m_element_core.installed_style, *this);
     bool const was_display_none = !held_before || held_before.display_is_none();
     // https://drafts.csswg.org/scroll-animations-1/#timeline-scoping
-    bool const timeline_declarations_changed = timeline_declarations_differ(held_before, m_installed_style);
+    bool const timeline_declarations_changed = timeline_declarations_differ(held_before, m_element_core.installed_style);
     if (style_node_id() != 0)
-        CSS::StyleEngineFFI::style_engine_set_held_style_record(document().style_computer().style_engine().host(), style_node_id(), m_installed_style.record_pointer());
+        CSS::StyleEngineFFI::style_engine_set_held_style_record(document().style_computer().style_engine().host(), style_node_id(), m_element_core.installed_style.record_pointer());
     // Children that wait to arrive in a display:none subtree may be revealed as the subtree's root, or an element
     // between it and them, stops being display:none.
-    if ((child_style_arrivals_wait() || descendant_style_arrival_pending()) && m_installed_style && !m_installed_style.display_is_none()
+    if ((child_style_arrivals_wait() || descendant_style_arrival_pending()) && m_element_core.installed_style && !m_element_core.installed_style.display_is_none()
         && was_display_none)
         CSS::StyleEngineFFI::style_engine_record_waiting_children_may_be_revealed(this);
     // The resources an SVG graphics element's `mask`, `clip-path`, `fill` and `stroke` name are published beside its
     // attributes for the layout tree build to resolve, so they follow every record the element takes.
     // OPTIMIZATION: An SVG element that takes no record, as one that leaves the tree, publishes none, so the records it
     //               held are not read for that. A CSS box that named a mask or a clip path stops referring to it.
-    if ((is<SVG::SVGGraphicsElement>(*this) ? !!style_record_identity : (!is_svg_element() && (held_before.may_name_svg_resource() || m_installed_style.may_name_svg_resource())))
+    if ((is<SVG::SVGGraphicsElement>(*this) ? !!style_record_identity : (!is_svg_element() && (held_before.may_name_svg_resource() || m_element_core.installed_style.may_name_svg_resource())))
         && Layout::RustFFI::rust_svg_publish_style_references(document().layout_node_arena().host(), this, held_before.groups()))
         set_needs_layout_tree_rebuild(read, SetNeedsLayoutTreeUpdateReason::SVGResourceReferenceChange, CSS::LayoutTreeRebuildRoot::Self);
     if (is_svg_element())
-        RustFFI::rust_svg_update_boxes_clipped_by_enclosing_clip_path(this, &read, held_before.groups(), m_installed_style.groups());
+        RustFFI::rust_svg_update_boxes_clipped_by_enclosing_clip_path(this, &read, held_before.groups(), m_element_core.installed_style.groups());
     if (timeline_declarations_changed)
         document().did_change_timeline_declarations();
 }
@@ -2663,9 +1870,9 @@ void Element::set_computed_style(Layout::BegunRead const& read, Optional<CSS::Ps
         // NB: As for a pseudo-element's style record, see swap_in_style_record().
         note_style_moved_for_animations();
         if (style)
-            ensure_synthetic_pseudo_element(*pseudo_element_type).set_computed_style(read, move(style));
-        else if (auto existing_pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); existing_pseudo_element.has_value())
-            existing_pseudo_element->set_computed_style(read, {});
+            replace_synthetic_pseudo_element_style(read, *pseudo_element_type, move(style), TellStyleEngine::Yes);
+        else
+            clear_synthetic_pseudo_element_style(*pseudo_element_type);
         return;
     }
     note_style_moved_for_animations();
@@ -2679,84 +1886,79 @@ void Element::refresh_computed_style(Layout::BegunRead const& read, Optional<CSS
     VERIFY(style);
     if (pseudo_element_type.has_value()) {
         if (CSS::is_element_reference_pseudo_element(*pseudo_element_type)) {
-            auto pseudo_element = get_pseudo_element(*pseudo_element_type);
-            VERIFY(pseudo_element.has_value());
-            auto& referenced_element = as<ElementReferencePseudoElement>(*pseudo_element).referenced_element();
+            auto referenced_element = this->referenced_element(*pseudo_element_type);
+            VERIFY(referenced_element);
             referenced_element->refresh_computed_style(read, {}, move(style));
             return;
         }
-        auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type);
-        VERIFY(pseudo_element.has_value());
-        pseudo_element->replace_installed_style(read, move(style));
+        VERIFY(pseudo_element_style(*pseudo_element_type));
+        replace_synthetic_pseudo_element_style(read, *pseudo_element_type, move(style), TellStyleEngine::Yes);
         return;
     }
     replace_installed_style(read, move(style));
 }
 
-void Element::set_associated_shadow_host_pseudo_element(CSS::PseudoElement type)
-{
-    VERIFY(CSS::is_element_reference_pseudo_element(type));
-
-    auto& root = this->root();
-    VERIFY(is<ShadowRoot>(root));
-
-    auto& shadow_root = as<ShadowRoot>(root);
-    VERIFY(host_of(shadow_root));
-
-    host_of(shadow_root)->register_element_reference_pseudo_element(type, *this);
-
-    ensure_element_rare_data().associated_shadow_host_pseudo_element = type;
-    if (type == CSS::PseudoElement::Placeholder)
-        publish_dom_paint_facts();
-    CSS::StyleEngineFFI::style_engine_record_element_facts(this, CSS::StyleEngineFFI::ELEMENT_FACTS_ALL);
-}
-
 Optional<CSS::PseudoElement> Element::associated_shadow_host_pseudo_element() const
 {
-    auto const* rare_data = element_rare_data();
-    if (!rare_data)
+    auto pseudo_element_plus_one = rare_data() ? RustFFI::rust_dom_element_associated_shadow_host_pseudo_element_plus_one(this) : 0;
+    if (pseudo_element_plus_one == 0)
         return {};
-    return rare_data->associated_shadow_host_pseudo_element;
+    return static_cast<CSS::PseudoElement>(pseudo_element_plus_one - 1);
 }
 
-Optional<SyntheticPseudoElement&> Element::get_synthetic_pseudo_element(CSS::PseudoElement type) const
+u32 Element::synthetic_pseudo_elements() const
 {
-    VERIFY(is_synthetic_pseudo_element(type));
-
-    auto pseudo_element = get_pseudo_element(type);
-
-    if (!pseudo_element.has_value())
-        return {};
-
-    return as<SyntheticPseudoElement>(pseudo_element.value());
+    return rare_data() ? RustFFI::rust_dom_element_synthetic_pseudo_elements(this) : 0;
 }
 
-Optional<PseudoElement&> Element::get_pseudo_element(CSS::PseudoElement type) const
+CSS::InstalledStyle* Element::pseudo_element_style(CSS::PseudoElement type) const
 {
-    auto const* pseudo_element_data = this->pseudo_element_data();
-    if (!pseudo_element_data)
-        return {};
-
-    if (!CSS::is_known_pseudo_element_type(type)) {
-        return {};
-    }
-
-    auto pseudo_element = pseudo_element_data->get(type);
-    if (!pseudo_element.has_value())
-        return {};
-
-    return *(pseudo_element.value());
+    return rare_data() ? RustFFI::rust_dom_element_pseudo_element_style(this, to_underlying(type)) : nullptr;
 }
 
-void Element::register_element_reference_pseudo_element(CSS::PseudoElement type, GC::Ref<Element> element)
+GC::Ptr<Element> Element::referenced_element(CSS::PseudoElement type) const
 {
-    VERIFY(CSS::is_element_reference_pseudo_element(type));
+    return rare_data() ? as_if<Element>(RustFFI::rust_dom_element_referenced_element(this, to_underlying(type))) : nullptr;
+}
 
-    auto& pseudo_element_data = ensure_element_rare_data().pseudo_element_data;
-    if (!pseudo_element_data)
-        pseudo_element_data = make<PseudoElementData>();
+static void republish_clip_path_references_if_needed(Element& originating_element, CSS::PseudoElement type, CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style)
+{
+    if (type != CSS::PseudoElement::Before && type != CSS::PseudoElement::After)
+        return;
+    if (!old_style.may_name_svg_resource() && !new_style.may_name_svg_resource())
+        return;
+    Layout::RustFFI::rust_svg_publish_pseudo_element_clip_paths(originating_element.document().layout_node_arena().host(), &originating_element, old_style.groups(),
+        originating_element.style_record_groups(CSS::PseudoElement::Before), originating_element.style_record_groups(CSS::PseudoElement::After));
+}
 
-    pseudo_element_data->set(type, GC::Heap::the().allocate<ElementReferencePseudoElement>(element));
+void Element::replace_synthetic_pseudo_element_style(Layout::BegunRead const& read, CSS::PseudoElement type, CSS::InstalledStyle style, TellStyleEngine tell_style_engine)
+{
+    VERIFY(style);
+    auto& installed_style = *RustFFI::rust_dom_element_ensure_synthetic_pseudo_element(this, to_underlying(type));
+    if (installed_style.record() == style.record())
+        return;
+    // The pseudo-element holds the record it installed before until the engine takes the new one in, so the layout node
+    // reads what it moves from before the pseudo-element lets go of it.
+    auto held_before = exchange(installed_style, move(style));
+    if (auto* layout_node = pseudo_element_unsafe_layout_node(read, type))
+        layout_node->set_style_record_identity(installed_style, *this);
+    if (tell_style_engine == TellStyleEngine::Yes && style_node_id() != 0)
+        CSS::StyleEngineFFI::style_engine_set_held_pseudo_style_record(document().style_computer().style_engine().host(), style_node_id(), to_underlying(type), {}, installed_style.record().value(), held_before.record_pointer());
+    republish_clip_path_references_if_needed(*this, type, held_before, installed_style);
+}
+
+void Element::clear_synthetic_pseudo_element_style(CSS::PseudoElement type)
+{
+    auto* installed_style = pseudo_element_style(type);
+    if (!installed_style)
+        return;
+    Layout::ForcedReadScope read { document() };
+    if (auto* layout_node = pseudo_element_unsafe_layout_node(read, type))
+        layout_node->pin_style_record_for_cxx_consumers();
+    if (style_node_id() != 0 && *installed_style)
+        CSS::StyleEngineFFI::style_engine_set_held_pseudo_style_record(document().style_computer().style_engine().host(), style_node_id(), to_underlying(type), {}, 0, installed_style->record_pointer());
+    auto held_before = exchange(*installed_style, {});
+    republish_clip_path_references_if_needed(*this, type, held_before, *installed_style);
 }
 
 bool Element::supports_dimension_attributes() const
@@ -2765,36 +1967,8 @@ bool Element::supports_dimension_attributes() const
     if (auto const* input = as_if<HTML::HTMLInputElement>(*this))
         return HTML::input_type_state(*input) == HTML::InputTypeState::ImageButton;
     // https://html.spec.whatwg.org/multipage/embedded-content.html#the-img-element:dimension-attributes
-    return is<HTML::HTMLImageElement>(*this) || is_html_iframe_element();
-}
-
-void Element::clear_element_reference_pseudo_elements()
-{
-    auto* pseudo_element_data = this->pseudo_element_data();
-    if (!pseudo_element_data)
-        return;
-
-    for (auto i = to_underlying(CSS::first_element_reference_pseudo_element); i <= to_underlying(CSS::last_element_reference_pseudo_element); ++i)
-        pseudo_element_data->remove(static_cast<CSS::PseudoElement>(i));
-}
-
-SyntheticPseudoElement& Element::ensure_synthetic_pseudo_element(CSS::PseudoElement type) const
-{
-    auto& pseudo_element_data = ensure_element_rare_data().pseudo_element_data;
-    if (!pseudo_element_data)
-        pseudo_element_data = make<PseudoElementData>();
-
-    VERIFY(CSS::is_synthetic_pseudo_element(type));
-
-    if (!pseudo_element_data->get(type).has_value()) {
-        const_cast<Element&>(*this).set_element_core_flag(RustFFI::ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS, true);
-        if (is_pseudo_element_root(type))
-            pseudo_element_data->set(type, heap().allocate<SyntheticPseudoElementTreeNode>(type, const_cast<Element&>(*this)));
-        else
-            pseudo_element_data->set(type, heap().allocate<SyntheticPseudoElement>(type, const_cast<Element&>(*this)));
-    }
-
-    return as<SyntheticPseudoElement>(*pseudo_element_data->get(type).value());
+    // https://html.spec.whatwg.org/multipage/media.html#the-video-element:dimension-attributes
+    return is<HTML::HTMLImageElement>(*this) || is<HTML::HTMLVideoElement>(*this) || is_html_iframe_element();
 }
 
 void Element::set_custom_property_data(Optional<CSS::PseudoElement> pseudo_element, RefPtr<CSS::CustomPropertyData const> data)
@@ -2809,11 +1983,7 @@ void Element::set_custom_property_data(Optional<CSS::PseudoElement> pseudo_eleme
         }
         if (current->parent() == data)
             return;
-        OrderedHashMap<Utf16FlyString, CSS::StyleProperty> animated_values;
-        current->for_each_declared_value([&](Utf16FlyString const& name, CSS::StyleProperty const& property) {
-            animated_values.set(name, property);
-        });
-        install_custom_property_data(read, pseudo_element, CSS::CustomPropertyData::create_animation_overlay(move(animated_values), move(data)), CSS::IsAnimationOverlay::Yes);
+        install_custom_property_data(read, pseudo_element, current->animation_overlay_laid_over(data), CSS::IsAnimationOverlay::Yes);
         return;
     }
     install_custom_property_data(read, pseudo_element, move(data), CSS::IsAnimationOverlay::No);
@@ -2847,7 +2017,7 @@ void Element::install_custom_property_data(Layout::BegunRead const& read, Option
             return;
         }
         if (data)
-            (void)ensure_synthetic_pseudo_element(pseudo_element.value());
+            RustFFI::rust_dom_element_ensure_synthetic_pseudo_element(this, to_underlying(pseudo_element.value()));
         // An animation overlay names the environment it lies over, which the engine resolves the pseudo-element's own
         // custom properties over as the animated values replace theirs.
         auto const* base = is_animation_overlay == CSS::IsAnimationOverlay::Yes ? data->parent().ptr() : nullptr;
@@ -2875,8 +2045,8 @@ void Element::install_custom_property_data(Layout::BegunRead const& read, Option
     //        getComputedStyle, which would be fixed if we stored CustomPropertyData on the computed style
     //        instead of on the Element/PseudoElement directly. Chrome displays this same (presumably broken)
     //        behavior whereas Firefox includes the properties in getComputedStyle.
-    if (auto existing_pseudo_element = get_pseudo_element(pseudo_element.value()); existing_pseudo_element.has_value())
-        as<ElementReferencePseudoElement>(*existing_pseudo_element).referenced_element()->install_custom_property_data(read, {}, move(data), is_animation_overlay);
+    if (auto referenced_element = this->referenced_element(pseudo_element.value()))
+        referenced_element->install_custom_property_data(read, {}, move(data), is_animation_overlay);
 }
 
 RefPtr<CSS::CustomPropertyData const> Element::custom_property_data(Optional<CSS::PseudoElement> pseudo_element) const
@@ -2898,8 +2068,8 @@ RefPtr<CSS::CustomPropertyData const> Element::custom_property_data(Optional<CSS
         return reinterpret_cast<CSS::CustomPropertyData const*>(static_cast<FlatPtr>(installed_style(pseudo_element).custom_property_environment()));
     }
 
-    if (auto existing_pseudo_element = get_pseudo_element(pseudo_element.value()); existing_pseudo_element.has_value())
-        return as<ElementReferencePseudoElement>(*existing_pseudo_element).referenced_element()->custom_property_data({});
+    if (auto referenced_element = this->referenced_element(pseudo_element.value()))
+        return referenced_element->custom_property_data({});
 
     return nullptr;
 }
@@ -2916,185 +2086,10 @@ bool Element::custom_property_data_is_animation_overlay(Optional<CSS::PseudoElem
         return CSS::StyleEngineFFI::style_engine_custom_property_data_is_animation_overlay(document().style_computer().style_engine().host(), style_node.value(), pseudo_element.has_value() ? to_underlying(pseudo_element.value()) : NumericLimits<u8>::max());
     }
 
-    if (auto existing_pseudo_element = get_pseudo_element(pseudo_element.value()); existing_pseudo_element.has_value())
-        return as<ElementReferencePseudoElement>(*existing_pseudo_element).referenced_element()->custom_property_data_is_animation_overlay({});
+    if (auto referenced_element = this->referenced_element(pseudo_element.value()))
+        return referenced_element->custom_property_data_is_animation_overlay({});
 
     return false;
-}
-
-// https://drafts.csswg.org/cssom-view-1/#dom-element-checkvisibility
-bool Element::check_visibility(CheckVisibilityOptions const& options)
-{
-    // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    Layout::ForcedReadScope read { document() };
-    document().update_layout_if_needed_for_node(*this, UpdateLayoutReason::ElementCheckVisibility);
-
-    // 1. If this does not have an associated box, return false.
-    auto const* layout_node = this->layout_node(read);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return false;
-
-    // 2. If an ancestor of this in the flat tree has content-visibility: hidden, return false.
-    for (auto* element = flat_tree_parent_element(); element; element = element->flat_tree_parent_element()) {
-        if (static_cast<CSS::ContentVisibility>(element->style_group<CSS::ComputedValues::MiscLayoutValues>()->content_visibility) == CSS::ContentVisibility::Hidden)
-            return false;
-    }
-
-    // 3. If either the opacityProperty or the checkOpacity dictionary members of options are true, and this, or an
-    //    ancestor of this in the flat tree, has a computed opacity value of 0, return false.
-    if (options.opacity_property || options.check_opacity) {
-        for (auto* element = this; element; element = element->flat_tree_parent_element()) {
-            if (element->style_group<CSS::ComputedValues::EffectsValues>()->opacity == 0.0f)
-                return false;
-        }
-    }
-
-    // 4. If either the visibilityProperty or the checkVisibilityCSS dictionary members of options are true, and this
-    //    is invisible, return false.
-    if (options.visibility_property || options.check_visibility_css) {
-        if (CSS::visibility_from_inherited_bits(style_inherited_set_values()->bits) == CSS::Visibility::Hidden)
-            return false;
-    }
-
-    // 5. If the contentVisibilityAuto dictionary member of options is true and an ancestor of this in the flat tree
-    //    skips its contents due to content-visibility: auto, return false.
-    // FIXME: Currently we do not skip any content if content-visibility is auto: https://drafts.csswg.org/css-contain-2/#proximity-to-the-viewport
-    auto const skipped_contents_due_to_content_visibility_auto = false;
-    if (options.content_visibility_auto && skipped_contents_due_to_content_visibility_auto) {
-        for (auto* element = flat_tree_parent_element(); element; element = element->flat_tree_parent_element()) {
-            if (static_cast<CSS::ContentVisibility>(element->style_group<CSS::ComputedValues::MiscLayoutValues>()->content_visibility) == CSS::ContentVisibility::Auto)
-                return false;
-        }
-    }
-
-    // 6. Return true.
-    return true;
-}
-
-ProximityToTheViewport Element::proximity_to_the_viewport() const
-{
-    auto const* rare_data = element_rare_data();
-    return rare_data ? rare_data->proximity_to_the_viewport : ProximityToTheViewport::NotDetermined;
-}
-
-// https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
-void Element::determine_proximity_to_the_viewport(Layout::BegunRead const& read)
-{
-    // An element that has content-visibility: auto is in one of three states when it comes to its proximity to the viewport:
-
-    // - The element is close to the viewport: In this state, the element is considered "on-screen": its paint
-    //   containment box's overflow clip edge intersects with the viewport, or a user-agent defined margin around the
-    //   viewport.
-    auto viewport_rect = document().viewport_rect();
-    // NOTE: This margin is meant to allow the user agent to begin preparing for an element to be in the
-    // viewport soon. A margin of 50% is suggested as a reasonable default.
-    viewport_rect.inflate(viewport_rect.width(), viewport_rect.height());
-    // FIXME: We don't have paint containment or the overflow clip edge yet, so this is just using the absolute rect for now.
-    if (Painting::absolute_rect(*unsafe_layout_node(read)).intersects(viewport_rect)) {
-        ensure_element_rare_data().proximity_to_the_viewport = ProximityToTheViewport::CloseToTheViewport;
-        return;
-    }
-
-    // FIXME: If a filter (see [FILTER-EFFECTS-1]) with non local effects includes the element as part of its input, the user
-    //        agent should also treat the element as relevant to the user when the filter’s output can affect the rendering
-    //        within the viewport (or within the user-agent defined margin around the viewport), even if the element itself is
-    //        still off-screen.
-
-    // - The element is far away from the viewport: In this state, the element’s proximity to the viewport has been
-    //   computed and is not close to the viewport.
-    ensure_element_rare_data().proximity_to_the_viewport = ProximityToTheViewport::FarAwayFromTheViewport;
-
-    // - The element’s proximity to the viewport is not determined: In this state, the computation to determine the
-    //   element’s proximity to the viewport has not been done since the last time the element was connected.
-    // NOTE: This function is what does the computation to determine the element’s proximity to the viewport, so this is not the case.
-}
-
-// https://drafts.csswg.org/css-contain/#relevant-to-the-user
-bool Element::is_relevant_to_the_user()
-{
-    // An element is relevant to the user if any of the following conditions are true:
-
-    // The element is close to the viewport.
-    if (proximity_to_the_viewport() == ProximityToTheViewport::CloseToTheViewport)
-        return true;
-
-    // Either the element or its contents are focused, as described in the focus section of the HTML spec.
-    auto focused_area = document().focused_area();
-    if (focused_area && is_inclusive_ancestor_of(*focused_area))
-        return true;
-
-    // Either the element or its contents are selected, where selection is described in the selection API.
-    if (document().get_selection()->contains_node(*this, true))
-        return true;
-
-    bool has_relevant_contents = false;
-    for_each_in_inclusive_subtree_of_type<Element>([&](auto& element) {
-        // Either the element or its contents are placed in the top layer.
-        if (element.in_top_layer()) {
-            has_relevant_contents = true;
-            return TraversalDecision::Break;
-        }
-
-        // The element has a flat tree descendant that is captured in a view transition.
-        // FIXME: for_each_in_inclusive_subtree_of_type() doesn't walk the flat tree. For example, it doesn't walk from a slot to its assigned slottable.
-        if (&element != this && element.captured_in_a_view_transition()) {
-            has_relevant_contents = true;
-            return TraversalDecision::Break;
-        }
-
-        return TraversalDecision::Continue;
-    });
-    if (has_relevant_contents)
-        return true;
-
-    // NOTE: none of the above conditions are true, so the element is not relevant to the user.
-    return false;
-}
-
-bool Element::captured_in_a_view_transition() const
-{
-    auto const* rare_data = element_rare_data();
-    return rare_data && rare_data->captured_in_a_view_transition;
-}
-
-void Element::set_captured_in_a_view_transition(bool value)
-{
-    if (!value) {
-        if (auto* rare_data = element_rare_data())
-            rare_data->captured_in_a_view_transition = false;
-        return;
-    }
-    ensure_element_rare_data().captured_in_a_view_transition = true;
-}
-
-// https://drafts.csswg.org/css-contain-2/#skips-its-contents
-bool Element::skips_its_contents()
-{
-    // https://drafts.csswg.org/css-contain-2/#valdef-content-visibility-hidden
-    // The element skips its contents.
-    auto style = computed_style();
-    VERIFY(style);
-    if (style->content_visibility() == CSS::ContentVisibility::Hidden)
-        return true;
-
-    // https://drafts.csswg.org/css-contain-2/#valdef-content-visibility-auto
-    // If the element is not relevant to the user, it also skips its contents.
-    if (style->content_visibility() == CSS::ContentVisibility::Auto && !this->is_relevant_to_the_user()) {
-        return true;
-    }
-
-    return false;
-}
-
-void Element::schedule_list_item_renumber_for_list_owner()
-{
-    // NB: A list item's list is a flat tree ancestor, as layout builds the list from the flat tree.
-    for (auto* ancestor = flat_tree_parent_element(); ancestor; ancestor = ancestor->flat_tree_parent_element()) {
-        if (ancestor->is_html_ol_ul_menu_element()) {
-            document().schedule_list_item_renumber(*ancestor);
-            return;
-        }
-    }
 }
 
 bool Element::after_pseudo_element_style_depends_on_list_item_counter() const
@@ -3107,6 +2102,12 @@ bool Element::after_pseudo_element_style_depends_on_list_item_counter() const
         return true;
     auto facts = CSS::ComputedValuesFFI::rust_content_group_generated_content_facts(&CSS::style_record_group<CSS::ComputedValues::ContentValues>(groups));
     return (facts & (CSS::ComputedValuesFFI::GENERATED_CONTENT_SHOWS_LIST_ITEM_COUNTER | CSS::ComputedValuesFFI::GENERATED_CONTENT_DEFINES_LIST_ITEM_COUNTER)) != 0;
+}
+
+bool RustFFI::web_dom_element_numbers_list_items_forward_for_themselves(Node* list_owner)
+{
+    auto const& element = as<Element>(*list_owner);
+    return !element.after_pseudo_element_style_depends_on_list_item_counter() && CSS::innermost_list_item_counter_is_own_forward_counter(element);
 }
 
 static bool style_record_groups_content_uses_list_item_counter(CSS::ComputedValuesFFI::StyleRecordGroups const* groups)
@@ -3188,40 +2189,16 @@ bool web_rust_element_intersection_observer_registrations_is_empty(GC::ForeignCe
 bool Element::is_intersection_observation_target() const
 {
     auto const* rare_data = element_rare_data();
-    return rare_data && rare_data->additional_data && rare_data->additional_data->registered_intersection_observers && !web_rust_element_intersection_observer_registrations_is_empty(rare_data->additional_data->registered_intersection_observers.ptr());
-}
-
-GC::Ptr<GC::ForeignCell> Element::intersection_observer_registrations() const
-{
-    auto const* rare_data = element_rare_data();
-    return rare_data && rare_data->additional_data ? rare_data->additional_data->registered_intersection_observers : nullptr;
-}
-
-void Element::set_intersection_observer_registrations(GC::Ref<GC::ForeignCell> registrations)
-{
-    ensure_element_rare_data().ensure_additional_data().registered_intersection_observers = registrations;
-}
-
-GC::Ptr<GC::ForeignCell> Element::resize_observer_registrations() const
-{
-    auto const* rare_data = element_rare_data();
-    return rare_data && rare_data->additional_data ? rare_data->additional_data->registered_resize_observers : nullptr;
-}
-
-void Element::set_resize_observer_registrations(GC::Ref<GC::ForeignCell> registrations)
-{
-    ensure_element_rare_data().ensure_additional_data().registered_resize_observers = registrations;
+    return rare_data && rare_data->core.registered_intersection_observers && !web_rust_element_intersection_observer_registrations_is_empty(rare_data->core.registered_intersection_observers.ptr());
 }
 
 CSSPixelPoint Element::scroll_offset(Optional<CSS::PseudoElement> pseudo_element_type) const
 {
-    if (pseudo_element_type.has_value()) {
-        if (auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
-            return pseudo_element->scroll_offset();
-        return {};
-    }
     CSSPixelPoint offset;
-    RustFFI::rust_dom_element_scroll_offset(this, &offset);
+    if (pseudo_element_type.has_value())
+        RustFFI::rust_dom_element_pseudo_element_scroll_offset(this, to_underlying(*pseudo_element_type), &offset);
+    else
+        RustFFI::rust_dom_element_scroll_offset(this, &offset);
     return offset;
 }
 
@@ -3229,11 +2206,7 @@ bool Element::store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::Pse
 {
     if (!pseudo_element_type.has_value())
         return RustFFI::rust_dom_element_store_scroll_offset(this, offset);
-    if (scroll_offset(pseudo_element_type) == offset)
-        return false;
-    if (auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
-        pseudo_element->set_scroll_offset(offset);
-    return true;
+    return RustFFI::rust_dom_element_store_pseudo_element_scroll_offset(this, to_underlying(*pseudo_element_type), offset);
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-directionality
@@ -3253,170 +2226,46 @@ Optional<Element::Directionality> Element::directionality_unless_from_parent() c
     return static_cast<Directionality>(directionality);
 }
 
-// Whether the value of a blocking attribute has "render" among its blocking tokens.
-static bool blocking_tokens_contain_render(Utf16View tokens)
+void RustFFI::web_dom_element_set_inline_style_from_attribute(Node* element, size_t raw_value)
 {
-    size_t start = 0;
-    for (size_t i = 0; i <= tokens.length_in_code_units(); ++i) {
-        if (i != tokens.length_in_code_units() && !Infra::is_ascii_whitespace(tokens.code_unit_at(i)))
-            continue;
-        if (i > start && tokens.substring_view(start, i - start).equals_ignoring_ascii_case(u"render"sv))
-            return true;
-        start = i + 1;
-    }
-    return false;
+    // NB: The empty text stands in for a value the element takes no declarations from.
+    bool text_is_value = raw_value != 0;
+    auto value = text_is_value ? Utf16String::from_raw(raw_value) : Utf16String {};
+    as<Element>(*element).set_inline_style_declarations_from_text(value.utf16_view(), text_is_value);
 }
 
-// https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
-void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+void Element::set_inline_style_declarations_from_text(Utf16View text, bool text_is_value)
 {
-    // AD-HOC: Everything below requires that there is no namespace, so return early if there is one.
-    //         `xml:lang` is the one exception: it is the element's language exactly as a bare `lang`
-    //         is, and the style engine is told a language moved by being told, not by asking.
-    if (namespace_.has_value()) {
-        if (namespace_ == Namespace::XML && local_name == HTML::AttributeNames::lang)
-            CSS::StyleEngineFFI::style_engine_record_element_input_changed(this, CSS::StyleEngineFFI::ElementInputChange::Language);
+    if (m_element_core.inline_style) {
+        m_element_core.inline_style->set_declarations_from_text(text);
         return;
     }
-
-    // https://html.spec.whatwg.org/multipage/dom.html#render-blocking-mechanism
-    // Whenever a render-blocking element el becomes browsing-context disconnected, or el's blocking attribute's
-    // value is changed so that el is no longer potentially render-blocking, then unblock rendering on el.
-    // AD-HOC: An element that was not potentially render-blocking before the change is in the set for another reason,
-    //         which the change does not take away. See stylesheet_linked_resource_fetch_setup_steps() in Rust/src/html/link.rs.
-    if (local_name == HTML::AttributeNames::blocking
-        && document().is_render_blocking_element(*this)
-        && !is_potentially_render_blocking()
-        && old_value.has_value() && blocking_tokens_contain_render(old_value->utf16_view())) {
-        unblock_rendering();
-    }
-
-    auto value_or_empty = value.has_value() ? value->utf16_view() : u""sv;
-
-    switch (local_name.raw_identity()) {
-    case HTML::AttributeNames::id.raw_identity(): {
-        // NB: libweb_rust has already kept the element's new ID, and staged it with the style engine, see
-        //     Rust/src/dom/attributes.rs, so the old one is worked out from the old value.
-        Optional<Utf16FlyString> old_id;
-        if (old_value.has_value() && !old_value->is_empty())
-            old_id = Utf16FlyString::from_utf16(old_value->utf16_view());
-
-        // Setting the id an element already has moves nothing that is keyed by it.
-        if (id() != old_id) {
-            if (is_connected())
-                document().element_id_changed({}, *this, old_id);
-            CSS::record_element_id_changed(*this, id());
-        }
-        break;
-    }
-    case HTML::AttributeNames::name.raw_identity():
-        m_has_name = !value_or_empty.is_empty();
-        if (m_has_name) {
-            ensure_element_rare_data().name = Utf16FlyString::from_utf16(value_or_empty);
-        } else if (auto* rare_data = element_rare_data()) {
-            rare_data->name = {};
-        }
-        break;
-    case HTML::AttributeNames::class_.raw_identity():
-        // NB: libweb_rust has already parsed the classes, and staged those that joined or left with the style engine,
-        //     see Rust/src/dom/attributes.rs.
-        if (auto* rare_data = element_rare_data(); rare_data && rare_data->class_list)
-            rare_data->class_list->associated_attribute_changed();
-
-        if (style_node_id().value() == 0 && is_connected())
-            CSS::StyleEngineFFI::style_engine_record_waiting_element_classes_changed(this);
-        break;
-    case HTML::AttributeNames::style.raw_identity(): {
-        // https://drafts.csswg.org/cssom/#ref-for-cssstyledeclaration-updating-flag
-        if (m_inline_style && m_inline_style->is_updating())
-            return;
-        // The new declaration block has not replaced the old one yet, so this is the last point at
-        // which a deferred geometry-read boundary can commit its before-change style.
-        document().flush_deferred_style_change_event();
-        // NB: The text is the value of the attribute where `text_is_value` says so, and otherwise stands in for it.
-        auto set_inline_style_declarations_from_text = [&](Utf16View text, bool text_is_value) {
-            if (m_inline_style) {
-                m_inline_style->set_declarations_from_text(text);
-                return;
-            }
-            // NB: Elements that write the same text share its block, which an edit through the CSSOM replaces
-            //     rather than changes. The element's data keeps the block, see Rust/src/dom/element_core.rs, and says
-            //     whether it is the block every element that writes the value gets, which elements that adopt the data
-            //     take as theirs.
-            auto& inline_style_blocks = document().inline_style_blocks();
-            bool quirks = document().in_quirks_mode();
-            if (!text.is_empty()) {
-                if (auto* shared = inline_style_blocks.find(text, quirks)) {
-                    RustFFI::rust_dom_element_set_inline_declarations(this, shared, text_is_value);
-                    return;
-                }
-            }
-            CSS::Parser::ParsingParams parsing_params { document() };
-            parsing_params.rule_context.append(CSS::Parser::RuleContext::Style);
-            // NB: Only a block whose parse reported nothing is shared, so that a hit never hides a report.
-            bool parsed_cleanly = false;
-            auto* declarations = parse_css_property_declaration_block(parsing_params, text, &parsed_cleanly).leak_handle();
-            bool is_shared = false;
-            if (parsed_cleanly)
-                is_shared = text.is_empty() || inline_style_blocks.insert(text, quirks, *declarations);
-            RustFFI::rust_dom_element_set_inline_declarations(this, declarations, text_is_value && is_shared);
-        };
-        // https://html.spec.whatwg.org/multipage/dom.html#the-style-attribute
-        // However, if the Should element's inline behavior be blocked by Content Security Policy? algorithm returns
-        // "Blocked" when executed upon the attribute's element, "style attribute", and the attribute's value, then
-        // the style rules defined in the attribute's value must not be applied to the element.
-        // NB: The internal elements of a user agent shadow tree get their style attribute before they are inserted
-        //     into it, and are styled by the user agent rather than the document. So the check is made when an
-        //     element that is not connected becomes connected, and the resources its declarations use are fetched then.
-        if (value.has_value() && !is_connected()) {
-            m_style_attribute_awaits_content_security_policy_check = true;
-            // OPTIMIZATION: An element that adopted the data of another element with the same attributes, as the
-            //               fragment parser has it do, has the declarations that the other got from the same value,
-            //               which every element of the document gets from it. Every write of an attribute leaves the
-            //               element with data of its own before this runs, so data that others hold too is adopted.
-            if (!m_inline_style && m_element_core.data.holder_count() > 1 && m_element_core.data.inline_declarations_are_shareable())
-                return;
-            set_inline_style_declarations_from_text(*value, true);
+    // NB: Elements that write the same text share its block, which an edit through CSSOM replaces rather than changes.
+    auto& inline_style_blocks = document().inline_style_blocks();
+    bool quirks = document().in_quirks_mode();
+    if (!text.is_empty()) {
+        if (auto* shared = inline_style_blocks.find(text, quirks)) {
+            RustFFI::rust_dom_element_set_inline_declarations(this, shared, text_is_value);
             return;
         }
-        m_style_attribute_awaits_content_security_policy_check = false;
-        if (!value.has_value()) {
-            set_inline_style_declarations_from_text({}, false);
-            return;
-        }
-        if (style_attribute_is_blocked_by_content_security_policy(*this, *value)) {
-            set_inline_style_declarations_from_text({}, false);
-            return;
-        }
-        set_inline_style_declarations_from_text(*value, true);
-        break;
     }
-    case HTML::AttributeNames::dir.raw_identity():
-        // NB: libweb_rust reads the state of the dir attribute from its value, see Rust/src/html/directionality.rs.
-        CSS::StyleEngineFFI::style_engine_record_element_input_changed(this, CSS::StyleEngineFFI::ElementInputChange::DirAttribute);
-        break;
-    case HTML::AttributeNames::lang.raw_identity():
-        CSS::StyleEngineFFI::style_engine_record_element_input_changed(this, CSS::StyleEngineFFI::ElementInputChange::Language);
-        break;
-    case HTML::AttributeNames::part.raw_identity():
-        // NB: libweb_rust parses the part names of the element before it publishes them, see
-        //     Rust/src/css/style/element_parts.rs.
-        CSS::StyleEngineFFI::style_engine_record_element_input_changed(this, CSS::StyleEngineFFI::ElementInputChange::Part);
-        break;
-    case HTML::AttributeNames::exportparts.raw_identity():
-        CSS::StyleEngineFFI::style_engine_record_element_input_changed(this, CSS::StyleEngineFFI::ElementInputChange::ExportParts);
-        break;
-    }
+    CSS::Parser::ParsingParams parsing_params { document() };
+    parsing_params.rule_context.append(CSS::Parser::RuleContext::Style);
+    // NB: Only a block whose parse reported nothing is shared, so that a hit never hides a report.
+    bool parsed_cleanly = false;
+    auto* declarations = parse_css_property_declaration_block(parsing_params, text, &parsed_cleanly).leak_handle();
+    bool is_shared = false;
+    if (parsed_cleanly)
+        is_shared = text.is_empty() || inline_style_blocks.insert(text, quirks, *declarations);
+    RustFFI::rust_dom_element_set_inline_declarations(this, declarations, text_is_value && is_shared);
 }
 
 Optional<Utf16FlyString> Element::name() const
 {
-    if (!m_has_name)
+    auto name = get_attribute_ns({}, HTML::AttributeNames::name);
+    if (!name.has_value() || name->is_empty())
         return {};
-    auto const* rare_data = element_rare_data();
-    VERIFY(rare_data);
-    VERIFY(rare_data->name.has_value());
-    return rare_data->name;
+    return Utf16FlyString::from_utf16(name->utf16_view());
 }
 
 Optional<Utf16FlyString> Element::is_value() const
@@ -3442,70 +2291,6 @@ bool Element::not_rendered(Layout::BegunRead const& read) const
         return true;
 
     return false;
-}
-
-// https://drafts.csswg.org/css-contain-2/#content-visibility
-// content-visibility applies to elements for which size containment can apply, so a content-visibility: hidden element
-// skips its contents only if it has a principal box that is not an internal table or ruby box (except a table cell),
-// and not a non-atomic inline-level box.
-// https://drafts.csswg.org/css-contain-2/#containment-size
-static bool content_visibility_hidden_skips_contents(Element const& element)
-{
-    auto const* misc_layout_values = element.style_group<CSS::ComputedValues::MiscLayoutValues>();
-    if (!misc_layout_values || static_cast<CSS::ContentVisibility>(misc_layout_values->content_visibility) != CSS::ContentVisibility::Hidden)
-        return false;
-
-    auto const* box_values = element.style_group<CSS::ComputedValues::BoxValues>();
-    if (!box_values)
-        return false;
-    auto display = CSS::display_from_ffi_display(box_values->display);
-    if (display.is_none() || display.is_contents())
-        return false;
-    if (display.is_internal() && !display.is_table_cell())
-        return false;
-    if (display.is_inline_outside() && display.is_flow_inside())
-        return false;
-    return true;
-}
-
-bool is_in_content_visibility_hidden_skipped_contents(Element const& element)
-{
-    for (auto const* ancestor = element.flat_tree_parent_element(); ancestor; ancestor = ancestor->flat_tree_parent_element()) {
-        if (content_visibility_hidden_skips_contents(*ancestor))
-            return true;
-    }
-    return false;
-}
-
-bool Element::meets_focusable_area_rendering_requirements() const
-{
-    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-    // Elements can only be focusable areas if they are being rendered, delegating their rendering to
-    // their children, or being used as relevant canvas fallback content. Reject display: none
-    // subtrees without forcing layout; display: contents is intentionally allowed by this check.
-    if (!is_connected())
-        return false;
-
-    if (!const_cast<Element&>(*this).document().update_style_for_element(AbstractElement { *this }, Document::StyleUpdateMode::StopAtDisplayNone))
-        return false;
-
-    // NB: Elements whose boxes are not visible cannot be focused.
-    auto const* values = style_inherited_set_values();
-    if (!values || CSS::visibility_from_inherited_bits(values->bits) != CSS::Visibility::Visible)
-        return false;
-
-    // NB: Skipped contents of a content-visibility: hidden element are not focusable, as in a closed details element.
-    if (is_in_content_visibility_hidden_skipped_contents(*this))
-        return false;
-
-    // Nothing in a child navigable's document is rendered while its container isn't (an iframe in a display: none
-    // subtree, e.g.).
-    if (auto navigable = document().navigable()) {
-        if (auto container = navigable->container(); container && !container->meets_focusable_area_rendering_requirements())
-            return false;
-    }
-
-    return true;
 }
 
 // https://drafts.csswg.org/css-view-transitions-1/#document-scoped-view-transition-name
@@ -3596,90 +2381,9 @@ void Element::play_or_cancel_animations_after_display_property_change()
     play_or_pause_css_animations_as_their_play_state_asks();
 }
 
-// https://drafts.csswg.org/selectors/#indicate-focus
-bool Element::should_indicate_focus() const
-{
-    // NB: When focus() moved focus with a focusVisible option, that option decides, ahead of every heuristic below.
-    // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
-    if (auto requested_focus_visibility = document().requested_focus_visibility_for(*this); requested_focus_visibility.has_value())
-        return *requested_focus_visibility;
-
-    // User agents can choose their own heuristics for when to indicate focus; however, the following (non-normative)
-    // suggestions can be used as a starting point for when to indicate focus on the currently focused element:
-
-    // FIXME: * If the user has expressed a preference (such as via a system preference or a browser setting) to always see a
-    //   visible focus indicator, indicate focus regardless of any other factors. (Another option may be for the user
-    //   agent to show its own focus indicator regardless of author styles.)
-
-    // * If the element which supports keyboard input (such as an input element, or any other element that would
-    //   triggers a virtual keyboard to be shown on focus if a physical keyboard were not present), indicate focus.
-    if (is<HTML::HTMLTextAreaElement>(this) || is_editable_or_editing_host())
-        return true;
-    if (auto const* input = as_if<HTML::HTMLInputElement>(this); input && HTML::input_has_type_fact(*input, RustFFI::INPUT_FACT_HAS_SELECTABLE_TEXT | RustFFI::INPUT_FACT_HAS_DATE_PICKER))
-        return true;
-    // INTEROP: A select element takes keyboard input to pick an option, and indicates focus when clicked.
-    if (is<HTML::HTMLSelectElement>(this))
-        return true;
-
-    // * If the user interacts with the page via keyboard or some other non-pointing device, indicate focus. (This means
-    //   keyboard usage may change whether this pseudo-class matches even if it doesn’t affect :focus).
-    if (document().last_focus_trigger() == HTML::FocusTrigger::Key)
-        return true;
-
-    // * If the user interacts with the page via a pointing device (mouse, touchscreen, etc.) and the focused element
-    //   does not support keyboard input, don’t indicate focus.
-    // NB: Keyboard use while the element stays focused brings the indication back, per the suggestion above.
-    if (document().last_focus_trigger() == HTML::FocusTrigger::Click)
-        return !document().last_user_focus_was_by_pointer();
-
-    // * If the previously-focused element indicated focus, and a script causes focus to move elsewhere, indicate focus
-    //   on the newly focused element.
-    //   Conversely, if the previously-focused element did not indicate focus, and a script causes focus to move
-    //   elsewhere, don’t indicate focus on the newly focused element.
-    // AD-HOC: Focus that a script moves follows how the user last moved focus, rather than whether the previously-
-    //         focused element indicated it: It isn't indicated if the user last moved focus with a pointing device and
-    //         hasn't used the keyboard since, even when the element clicked was a text control that indicated focus.
-    //         But focus that a script moves before the user has moved focus at all (while a page loads) is indicated.
-    if (document().last_focus_trigger() == HTML::FocusTrigger::Script)
-        return !document().last_user_focus_was_by_pointer();
-
-    // FIXME: * If a newly-displayed element automatically gains focus (such as an action button in a freshly opened dialog),
-    //   that element should indicate focus.
-
-    return false;
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
 bool Element::is_focusable() const
 {
-    if (is_html_element())
-        return RustFFI::rust_html_element_is_focusable(this);
-    if (is_svg_element())
-        return RustFFI::rust_svg_is_focusable(this);
-    return RustFFI::rust_html_is_focusable_by_tabindex(this);
-}
-
-void Element::did_receive_focus()
-{
-    if (is_html_element())
-        RustFFI::rust_html_editing_host_focus_changed(this, true);
-}
-
-void Element::did_lose_focus()
-{
-    if (is_html_element())
-        RustFFI::rust_html_editing_host_focus_changed(this, false);
-}
-
-void Element::set_had_duplicate_attribute_during_tokenization(Badge<HTML::HTMLParser>)
-{
-    ensure_element_rare_data().had_duplicate_attribute_during_tokenization = true;
-}
-
-bool Element::had_duplicate_attribute_during_tokenization() const
-{
-    auto const* rare_data = element_rare_data();
-    return rare_data && rare_data->had_duplicate_attribute_during_tokenization;
+    return RustFFI::rust_html_is_focusable(this);
 }
 
 // The element to inherit style from.
@@ -3705,76 +2409,10 @@ GC::Ptr<Element const> Element::element_to_inherit_style_from(Optional<CSS::Pseu
     return parent_or_shadow_host_element();
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#block-rendering
-void Element::block_rendering()
-{
-    // 1. Let document be el's node document.
-    auto& document = this->document();
-
-    // 2. If document allows adding render-blocking elements, then append el to document's render-blocking element set.
-    if (document.allows_adding_render_blocking_elements()) {
-        document.add_render_blocking_element(*this);
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering
-void Element::unblock_rendering()
-{
-    // 1. Let document be el's node document.
-    auto& document = this->document();
-
-    // 2. Remove el from document's render-blocking element set.
-    document.remove_render_blocking_element(*this);
-}
-
-// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#potentially-render-blocking
-bool Element::is_potentially_render_blocking()
-{
-    // An element is potentially render-blocking if its blocking tokens set contains "render", or if it is
-    // implicitly potentially render-blocking, which will be defined at the individual elements.
-    if (is_html_link_element() && RustFFI::rust_html_link_is_implicitly_potentially_render_blocking(this))
-        return true;
-    if (is_html_script_element() && RustFFI::rust_html_script_is_implicitly_potentially_render_blocking(this))
-        return true;
-    if (is_html_style_element() && RustFFI::rust_html_style_is_implicitly_potentially_render_blocking(this))
-        return true;
-    if (namespace_uri() != Namespace::HTML || !local_name().is_one_of(HTML::TagNames::link, HTML::TagNames::script, HTML::TagNames::style))
-        return false;
-    auto value = attribute(HTML::AttributeNames::blocking);
-    return value.has_value() && blocking_tokens_contain_render(value->utf16_view());
-}
-
 // NB: A plain HTML element can run the rest of its removing steps in Rust, see Rust/src/dom/steps.rs.
 void RustFFI::web_dom_element_run_pointer_lock_removing_steps(Node* element)
 {
     PointerLock::removing_steps(as<Element>(*element));
-}
-
-// NB: What setting the focused area asks of elements, see Rust/src/html/focus.rs.
-void RustFFI::web_dom_element_did_lose_focus(Node* element)
-{
-    as<Element>(*element).did_lose_focus();
-}
-
-// NB: What the script elements ask of elements, see Rust/src/html/script.rs.
-bool RustFFI::web_dom_element_is_potentially_render_blocking(Node* element)
-{
-    return as<Element>(*element).is_potentially_render_blocking();
-}
-
-bool RustFFI::web_dom_element_is_render_blocking(Node* element)
-{
-    return element->document().is_render_blocking_element(as<Element>(*element));
-}
-
-void RustFFI::web_dom_element_block_rendering(Node* element)
-{
-    as<Element>(*element).block_rendering();
-}
-
-void RustFFI::web_dom_element_unblock_rendering(Node* element)
-{
-    as<Element>(*element).unblock_rendering();
 }
 
 void scroll_element_into_view(Element& element, Bindings::ScrollBehavior behavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_)
@@ -3807,6 +2445,35 @@ void web_dom_element_queue_a_microtask_to_process_the_backup_element_queue(DOM::
     HTML::queue_a_microtask(&element.document(), GC::create_function(GC::Heap::the(), GC::captures(element), [](DOM::Element&) {
         rust_html_process_the_backup_element_queue();
     }));
+}
+
+void web_dom_document_blob_url_entry_origin(Node* document, void const* rust_url, void* context, ReceiveLentValue receive)
+{
+    URL::URL url;
+    url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(rust_url));
+    if (auto entry = FileAPI::blob_url_entry_in_the_user_agent_store(as<Document>(*document).page(), url); entry.has_value())
+        URL::RustIntegration::lend_origin_to_ffi(entry->origin, [&](auto const& ffi_origin) { receive(context, &ffi_origin); });
+}
+
+bool web_html_fire_a_download_request_navigate_event(Node* source_element, void const* rust_url, UserNavigationInvolvement user_involvement, size_t filename)
+{
+    URL::URL destination_url;
+    destination_url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(rust_url));
+    auto& element = as<Element>(*source_element);
+    return element.document().window()->navigation()->fire_a_download_request_navigate_event(destination_url, static_cast<HTML::UserNavigationInvolvement>(user_involvement), element, Utf16String::from_raw(filename));
+}
+
+void web_dom_document_request_hyperlink_download(Node* node, void const* rust_url, size_t raw_proposed_filename, size_t referrer_policy)
+{
+    auto& document = as<Document>(*node);
+    URL::URL url;
+    url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(rust_url));
+    Optional<ByteString> proposed_filename;
+    if (raw_proposed_filename) {
+        auto filename = Utf16String::from_raw(raw_proposed_filename);
+        proposed_filename = filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
+    }
+    document.page().client().page_did_request_hyperlink_download(document.relevant_settings_object().serialize(), url, proposed_filename, static_cast<ReferrerPolicy::ReferrerPolicy>(referrer_policy));
 }
 
 }

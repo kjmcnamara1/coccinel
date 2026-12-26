@@ -195,6 +195,8 @@ impl ContextState {
         scroll_state.point(stretch.x as f64, stretch.y as f64);
         scroll_state.key("scrollerIsInUse");
         scroll_state.boolean(self.scrollers_in_use.scrollers().any(|in_use| in_use == scroller));
+        scroll_state.key("transformsInMotion");
+        scroll_state.number(self.scene.count_of_transforms_in_motion() as f64);
         scroll_state.key("visualViewportScale");
         scroll_state.number(self.scene.visual_viewport_scale().unwrap_or(1.0) as f64);
         let visual_viewport_offset = visual_viewport_scroll_offset(&self.scene.visual_viewport_transform());
@@ -311,6 +313,7 @@ impl ContextState {
             return false;
         }
         self.visibility = visibility;
+        self.released_surfaces_while_hidden = false;
         if visibility == ContextVisibility::Hidden {
             self.end_keyboard_scroll_gesture();
             self.elastic_overscroll_controller.forget();
@@ -339,6 +342,7 @@ impl ContextState {
         choose: impl FnOnce(&mut ContextScene, IntRect, &[FloatPoint]) -> R,
     ) -> R {
         self.tell_scene_the_scrollers_in_use();
+        self.tell_scene_the_transforms_in_motion(viewport);
         // A plan holds wherever the document's scroller, the scrollers in use and the sticky nodes are, and is made for
         // the scroll offset that a frame presents of every other scroll node.
         let stretched_scroll_state_snapshot = self.scroll_state_snapshot_stretched_by_elastic_overscrolls();

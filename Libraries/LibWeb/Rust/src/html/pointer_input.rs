@@ -10,12 +10,13 @@
 use core::ptr::NonNull;
 
 use crate::css::css_pixels::CssPixelPoint;
+use crate::css::element_states;
 use crate::css::style::arrival_walk::record_hover;
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::tree::StyleNodeID;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::cssom_view::{MouseEventGeometry, document_and_host, forced_read, layout_node};
-use crate::dom::hooks::{self, GeometryRead};
+use crate::dom::document::{self, UpdateLayoutReason};
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::visual_viewport;
@@ -25,6 +26,7 @@ pub use crate::html::input_interaction::{
 };
 use crate::html::offset_parent::flat_tree_parent_element;
 pub use crate::html::popover::LightDismissEventType;
+pub use crate::html::select_rendering::{choose_pressed_list_box_option, report_list_box_choice};
 use crate::html::{dialog, focus, mouse_selection, press_targets};
 use crate::layout::node_data::{
     GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, NodeKind, NodeSlotId,
@@ -166,7 +168,12 @@ fn event_dispatch_target(
 /// committed box of its viewport.
 pub fn update_layout(cx: impl OnMainThread, document: &NodeCell) -> bool {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
-    hooks::prepare_geometry_read(&mut main_thread, document, GeometryRead::MouseSelection).is_rendered
+    document::update_layout(
+        &mut main_thread,
+        document,
+        UpdateLayoutReason::EventHandlerHandleMouseDown,
+    );
+    document.cpp_flags().is_rendered()
 }
 
 /// What a hit test finds under a pointer.
@@ -317,9 +324,8 @@ pub fn position_in_content_navigable(
     slot: NodeSlotId,
     position: CssPixelPoint,
 ) -> Option<CssPixelPoint> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
-    let facts = hooks::prepare_geometry_read(&mut main_thread, document, GeometryRead::DocumentState);
-    let geometry = MouseEventGeometry::of_document(&main_thread, document, &facts);
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    let geometry = MouseEventGeometry::of_document(&main_thread, document);
     geometry.position_in_content_navigable(slot, position)
 }
 
@@ -381,6 +387,18 @@ pub fn document_element(cx: impl OnMainThread, document: &NodeCell) -> Option<No
 pub fn focused_area_of(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<NodeCell>> {
     let (_, document) = main_thread_and_node(cx, document);
     focus::focused_area(document).map(|node| NonNull::from(node.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
+pub fn set_being_activated(cx: impl OnMainThread, element: &NodeCell, active: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    element_states::set_being_activated(&mut main_thread, element, active);
+}
+
+/// https://drafts.csswg.org/selectors-4/#useraction-pseudos
+pub fn set_node_and_ancestors_being_activated(cx: impl OnMainThread, node: &NodeCell, active: bool) {
+    let (mut main_thread, node) = main_thread_and_node(cx, node);
+    element_states::set_node_and_ancestors_being_activated(&mut main_thread, Some(node), active);
 }
 
 /// Whether `node` is in a link, as the flat tree has it.

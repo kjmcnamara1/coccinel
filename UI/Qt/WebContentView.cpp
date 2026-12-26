@@ -1589,11 +1589,6 @@ void WebContentView::did_change_whether_page_host_shows_view()
 #endif
 }
 
-void WebContentView::did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect)
-{
-    (void)damage_rect;
-}
-
 #if !defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
 void WebContentView::paintEvent(QPaintEvent*)
 {
@@ -2492,6 +2487,7 @@ void WebContentView::did_open_view()
     update_viewport_size();
     set_system_visibility_state(isVisible() ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
     set_has_system_focus(hasFocus());
+    emit view_opened_on_retry();
 }
 
 void WebContentView::update_viewport_size()

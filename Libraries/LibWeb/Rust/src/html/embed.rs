@@ -32,10 +32,11 @@ use super::presentational_hints::{attribute, has_attribute};
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style::element_facts::{ELEMENT_FACTS_BOX_KIND, record_element_facts};
 use crate::dom::dispatch::{LOAD, fire_an_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
-use crate::dom::hooks::{self, IsSubtreeRoot};
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -272,7 +273,7 @@ fn update_representation(main_thread: &mut MainThread<'_>, embed: NodeRef) {
 
 /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element-setup-steps
 fn queue_setup_steps(main_thread: &mut MainThread<'_>, embed: NodeRef) {
-    if !embed.is_connected() || !hooks::is_fully_active(main_thread, embed.document()) {
+    if !embed.is_connected() || !is_fully_active(embed.document()) {
         return;
     }
     let core = embed_core(&embed);
@@ -312,7 +313,7 @@ fn is_potentially_active(main_thread: &mut MainThread<'_>, embed: NodeRef) -> bo
     //         https://dom.spec.whatwg.org/#in-a-document
     //         So an embed in a shadow tree counts once it's connected, the same as one in the document tree.
     // - The element's node document is fully active.
-    if !embed.is_connected() || !hooks::is_fully_active(main_thread, embed.document()) {
+    if !embed.is_connected() || !is_fully_active(embed.document()) {
         return false;
     }
 
@@ -464,7 +465,11 @@ pub unsafe extern "C" fn rust_html_embed_element_process_response(
     }
 
     // NB: A type that names neither an image nor a type of document that can be loaded is null, as above.
-    if !can_load_document_with_type(&type_) {
+    //     The navigation below goes by the type of the response, whatever type the element declares, and an XML document
+    //     that is not displayed would be downloaded.
+    let response_is_undisplayed_xml = navigable_container::parse_lent_mime_type(response.content_type)
+        .is_some_and(|type_| type_.essence().is_xml() && !can_load_document_with_type(&type_));
+    if response_is_undisplayed_xml || !can_load_document_with_type(&type_) {
         stop_loading(main_thread, embed);
         return;
     }

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize, CssPixels};
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
 use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge, OppositeRun};
@@ -298,6 +298,15 @@ pub(crate) fn committed_transform_reference_box(rows: &impl PaintRead, slot: Nod
     ))
 }
 
+/// The size of the transform reference box of the box in `slot`, where the box was laid out.
+pub(crate) fn committed_transform_reference_box_size(rows: &impl PaintRead, slot: NodeSlotId) -> Option<CssPixelSize> {
+    if !rows.paintable_row_is_populated(slot) {
+        return None;
+    }
+    let style = rows.node_style_if_live(slot)?;
+    Some(crate::painting::visual_context::node_values::transform_reference_box_size(style, rows, slot))
+}
+
 pub(crate) fn physical_overflow_directions(
     host: &DocumentHost,
     paintable: NodeSlotId,
@@ -406,24 +415,6 @@ pub extern "C" fn render_state_visible_rect_in_containing_blocks(
             viewport_mapping.visible_rect_in_ancestor(rows, slot, rect.into(), NodeSlotId::INVALID, space, |clip| clip);
         visible.into()
     });
-}
-
-/// Hands `push_box` the boxes with 'content-visibility: auto' that the last layout tree change collected.
-///
-/// # Safety
-///
-/// `push_box` is called synchronously with `context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_boxes_with_auto_content_visibility(
-    host: &DocumentHost,
-    context: *mut c_void,
-    push_box: unsafe extern "C" fn(*mut c_void, NodeSlotId),
-) {
-    let boxes = host.host_tables().boxes_with_auto_content_visibility.borrow().clone();
-    for slot in boxes {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { push_box(context, slot) };
-    }
 }
 
 #[unsafe(no_mangle)]

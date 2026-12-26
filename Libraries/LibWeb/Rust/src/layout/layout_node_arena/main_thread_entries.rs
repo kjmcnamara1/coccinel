@@ -19,7 +19,7 @@ crate::stage::main_thread_ffi_entries!();
 mod tests {
     use super::render_state_node_shell_if_live;
     use crate::css::style::tree::StyleNodeID;
-    use crate::layout::layout_changes::render_state_detach_remaining_rows_for_removal;
+    use crate::layout::layout_changes::queue_detach_for_removal;
     use crate::layout::node_data::{GENERATED_FOR_BEFORE, NodeKind, NodeSlotId};
     use crate::render_state::{ScriptForcedRead, TestHost};
 
@@ -55,8 +55,7 @@ mod tests {
 
         // The removed element's pseudo-element boxes go with the queued detach, while the host still holds the layout
         // node of its ::before box.
-        let style_nodes = [child_node.raw()];
-        render_state_detach_remaining_rows_for_removal(host, ak::Span::new(&style_nodes));
+        queue_detach_for_removal(host, Box::new([child_node.raw()]));
         // A recording can still name the ::before box. Resolving it must apply the detach before answering.
         let resolved = render_state_node_shell_if_live(host, read, before);
         let shell_was_destroyed = !host.host_tables().shells.borrow().contains_key(&before);
@@ -111,17 +110,6 @@ pub(crate) fn render_state_node_is_live(
     id: NodeSlotId,
 ) -> bool {
     live_row(host, read, id).is_some()
-}
-
-/// The row takes the derived style record `record` its layout node made.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `record` a live record.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_adopt_derived_node_style(host: &DocumentHost, node: NodeSlotId, record: u64) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { write_and_pay(host, node_read(), LayoutWrite::AdoptDerivedNodeStyle { node, record }) };
 }
 
 /// The style record the render side installed in the box `node` ahead of the host with the style update the host

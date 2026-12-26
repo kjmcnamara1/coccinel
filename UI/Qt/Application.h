@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/Optional.h>
@@ -31,6 +32,7 @@
 #include <QPointer>
 #include <QSet>
 #include <QString>
+#include <QUrl>
 
 class QAction;
 class QActionGroup;
@@ -155,7 +157,9 @@ public:
     // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
     Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     void open_file();
-    static Optional<URL::URL> choose_file_to_open(QWidget*, WebView::IsPrivate);
+    static void choose_file_to_open(QWidget*, WebView::IsPrivate, Function<void(URL::URL)> on_chosen);
+    // A picker goes away with its parent, unanswered.
+    static void show_open_file_picker(QWidget* parent, QString const& title, QString const& name_filter, WebView::IsPrivate, Function<void(QUrl const&)> on_chosen);
     static void remember_open_file(QString const& path, WebView::IsPrivate);
 
     void restart_private_browsing_session();
@@ -407,6 +411,14 @@ private:
     WebView::BrowserOptions m_browser_options;
     Optional<int> m_exit_status_if_done;
     Core::Platform::ProcessStatistics m_ui_process_statistics;
+    // What this process used when it was last measured off the main thread. Only the main thread reads or writes
+    // its members.
+    struct MemoryInUse : public AtomicRefCounted<MemoryInUse> {
+        Optional<u64> bytes;
+        Optional<MonotonicTime> measured_at;
+        bool is_pending { false };
+    };
+    NonnullRefPtr<MemoryInUse> m_ui_memory_in_use { make_ref_counted<MemoryInUse>() };
 #if defined(AK_OS_MACOS)
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
 #endif

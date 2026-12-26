@@ -6,7 +6,6 @@
 
 #include <AK/ByteString.h>
 #include <AK/NeverDestroyed.h>
-#include <LibIPC/Connection.h>
 #include <LibIPC/TransportHandleFFI.h>
 #include <LibWeb/MediaClient/Client.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
@@ -30,24 +29,6 @@ bool RustFFI::media_client_connect_to_server(LadybirdIPCTransportHandle client)
         return false;
     (*s_server_connector)(move(end));
     return true;
-}
-
-RustFFI::CancellableWaitStart RustFFI::media_client_begin_cancellable_wait(void* context, void (*cancel)(void* context))
-{
-    switch (IPC::SyncRequestCanceller::begin_wait_on_this_thread(context, cancel)) {
-    case IPC::SyncRequestCanceller::WaitStart::NoCancellerInstalled:
-        return RustFFI::CancellableWaitStart::NoCancellerInstalled;
-    case IPC::SyncRequestCanceller::WaitStart::MayWait:
-        return RustFFI::CancellableWaitStart::MayWait;
-    case IPC::SyncRequestCanceller::WaitStart::AlreadyCancelled:
-        return RustFFI::CancellableWaitStart::AlreadyCancelled;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-void RustFFI::media_client_end_cancellable_wait()
-{
-    IPC::SyncRequestCanceller::end_wait_on_this_thread();
 }
 
 ErrorOr<NonnullRefPtr<Client>, ByteString> Client::acquire()
@@ -84,11 +65,6 @@ bool Client::did_server_start() const
 void Client::shutdown()
 {
     RustFFI::media_client_shutdown(m_client);
-}
-
-RustFFI::MediaSupport Client::query_file_media_support(StringView type, StringView subtype, Optional<StringView> codecs_parameter)
-{
-    return RustFFI::media_client_query_file_media_support(m_client, type.bytes(), subtype.bytes(), codecs_parameter.has_value(), codecs_parameter.value_or({}).bytes());
 }
 
 Optional<Vector<DemuxedVideoFrame>> Client::demux_video_frames(ReadonlyBytes media)

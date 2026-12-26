@@ -393,6 +393,10 @@ function(_rust_crate_sync_ffi_headers)
     cmake_parse_arguments(PARSE_ARGV 0 ARG "" "CRATE_NAME;CARGO_OUTPUT;FFI_OUTPUT_DIR;OUTPUT_VAR" "FFI_HEADERS")
 
     get_filename_component(cargo_output_dir "${ARG_CARGO_OUTPUT}" DIRECTORY)
+    set(out_dir_file "")
+    if (LADYBIRD_CARGO_REPLAY)
+        set(out_dir_file "${ARG_CARGO_OUTPUT}.out-dir")
+    endif()
     set(ffi_output "")
     set(sync_ffi_header_commands "")
     foreach(ffi_header IN LISTS ARG_FFI_HEADERS)
@@ -401,6 +405,7 @@ function(_rust_crate_sync_ffi_headers)
             COMMAND
                 ${CMAKE_COMMAND}
                     -DCARGO_BUILD_SCRIPT_DIR=${cargo_output_dir}/build
+                    -DCARGO_OUT_DIR_FILE=${out_dir_file}
                     -DCRATE_NAME=${ARG_CRATE_NAME}
                     -DFFI_HEADER=${ffi_header}
                     -DFFI_OUTPUT_DIR=${ARG_FFI_OUTPUT_DIR}
@@ -414,7 +419,7 @@ function(_rust_crate_sync_ffi_headers)
     add_custom_command(
         OUTPUT ${ffi_output}
         ${sync_ffi_header_commands}
-        DEPENDS "${ARG_CARGO_OUTPUT}"
+        DEPENDS "${ARG_CARGO_OUTPUT}" ${out_dir_file}
         COMMAND_EXPAND_LISTS
     )
     set(${ARG_OUTPUT_VAR} ${ffi_output} PARENT_SCOPE)
@@ -882,8 +887,9 @@ function(_rust_crate_add_tests)
             list(GET test 1 binary)
             set(run "${binary}")
             if (APPLE)
-                # cargo test raises the limit on open files, which on macOS is too low for some of the tests.
-                set(run /bin/sh -c "ulimit -n 10240 2>/dev/null; exec \"$0\"" "${binary}")
+                # cargo test raises the limit on open files, which on macOS is too low for some of the tests. CMake
+                # would split the command at a semicolon.
+                set(run /bin/sh -c "ulimit -n 10240 2>/dev/null || true && exec \"$0\"" "${binary}")
             endif()
             add_test(NAME Rust/${crate}/${name} COMMAND ${run} WORKING_DIRECTORY "${package_dir}")
             # Like cargo test, which runs each test binary on its own with as many threads as there are cores.
@@ -894,6 +900,7 @@ function(_rust_crate_add_tests)
         add_custom_target(${crate}-test ${run_commands}
             WORKING_DIRECTORY "${package_dir}"
             USES_TERMINAL
+            VERBATIM
         )
         add_dependencies(${crate}-test ${crate}-test-binaries)
     endforeach()

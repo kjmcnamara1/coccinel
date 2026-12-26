@@ -151,11 +151,16 @@ pub(super) unsafe fn node(cell: &NodeCell) -> NodeRef {
     NodeRef::from_cell(cell, &unsafe { main_thread() })
 }
 
-pub(super) fn flush_deferred_style_change_event(document: NodeRef) {
+pub(crate) fn flush_deferred_style_change_event(document: NodeRef) {
     if document.document_core().may_have_deferred_style_change_event() {
         // SAFETY: The document is live.
         unsafe { web_css_flush_deferred_style_change_event(document.cell()) };
     }
+}
+
+pub(crate) fn take_in_pending_style_arrivals(document: NodeRef) {
+    // SAFETY: The document is live.
+    unsafe { web_css_take_in_pending_style_arrivals(document.cell()) };
 }
 
 pub(crate) fn flush_style_engine(document: NodeRef) {
@@ -352,8 +357,7 @@ fn compile_rules_into(
 ) {
     // An implicit scope is named by its root's identity, which a root still waiting to arrive takes first.
     if crate::css::rule::read::rule_list_has_implicit_scope(sheet.rules()) {
-        // SAFETY: The document is live.
-        unsafe { web_css_take_in_pending_style_arrivals(document.cell()) };
+        take_in_pending_style_arrivals(document);
     }
     let compilation = CompilationHost {
         implicit_scope_root: &implicit_scope_root,
@@ -559,6 +563,14 @@ fn for_each_engine_copy(sheet: &NativeStyleSheet, mut change: impl FnMut(&Docume
     });
 }
 
+/// Whether the first owner of `sheet` is of the document of `document_or_shadow_root`, which does not own the sheet yet.
+/// A shadow root that brings its sheets along from another document owns them already.
+fn another_scope_of_document_owns(sheet: &NativeStyleSheet, document_or_shadow_root: NodeRef) -> bool {
+    sheet.position_of_owner(document_or_shadow_root).is_none()
+        && !sheet.engine.owners.is_empty()
+        && sheet.engine.owners.get(0).document() == document_or_shadow_root.document()
+}
+
 pub(super) fn record_stylesheet_attached(
     sheet: &NativeStyleSheet,
     document_or_shadow_root: NodeRef,
@@ -609,8 +621,13 @@ pub(super) fn record_stylesheet_attached(
     // A constructed sheet can be configured before anything adopts it, so attachment is its first opportunity to
     // publish the condition state.
     if sheet.constructed() {
-        // SAFETY: The state of an attaching sheet is live, as is the document.
-        evaluate_media_queries(sheet, document);
+        // OPTIMIZATION: What the media queries in a sheet hold is the same for every scope of the document. Once a scope
+        //               of it has the sheet, each change of the media environment or of the sheet evaluates them again.
+        // NB: Whether the media list of the sheet itself matches is kept once for all documents. So, another document can
+        //     have evaluated it last, unless the list is empty, which matches in every document.
+        if sheet.media().length() != 0 || !another_scope_of_document_owns(sheet, document_or_shadow_root) {
+            evaluate_media_queries(sheet, document);
+        }
         let conditions_hold = sheet.conditions_hold();
         if conditions_hold != conditions_at_attachment || sheet_id == 0 {
             queue_style_change(
@@ -635,18 +652,21 @@ pub(super) fn record_stylesheet_attached(
     // this either. A sheet in a style sheet list is announced by the list, which does this for itself.
     // A sheet's rules belong to the sheet, not to an attachment. Compiling them again when the same sheet is adopted
     // into a second scope, or moved from one to another, would give it two copies of every rule.
-    if !first_attachment || sheet.shares_compiled_style_sheet() {
+    if !first_attachment {
         return;
     }
-    compile_rules_into(
-        host,
-        document,
-        sheet_id,
-        sheet,
-        0,
-        NativeCompilationPurpose::Rules,
-        MayNameLayers::Yes,
-    );
+    // NB: The rules of a sheet that shares its program were compiled as it began to share it.
+    if !sheet.shares_compiled_style_sheet() {
+        compile_rules_into(
+            host,
+            document,
+            sheet_id,
+            sheet,
+            0,
+            NativeCompilationPurpose::Rules,
+            MayNameLayers::Yes,
+        );
+    }
 
     // OPTIMIZATION: Until a document's first style update, the render owner has nothing else to do for it, so it takes
     //               each sheet's rules in as the sheet arrives, beside the parser, rather than the first style update
@@ -1254,6 +1274,20 @@ pub fn rules_changed(_: impl OnMainThread, sheet: &NativeStyleSheet) {
     recalculate_rule_caches(sheet, None);
 }
 
+/// Whether `rule` is a `@media` rule, or holds one at any depth.
+fn holds_media_rule(rule: RuleRef<'_>) -> bool {
+    rule.rule_type() == NativeRuleType::Media
+        || rule
+            .visit_children(&mut |child| {
+                if holds_media_rule(child) {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+}
+
 /// `rule` arrived in the rules of `sheet`.
 pub fn rule_inserted(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &NativeRule) {
     let sheet = &*sheet.retained();
@@ -1262,6 +1296,8 @@ pub fn rule_inserted(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &Nati
     // OPTIMIZATION: A style rule or a keyframes rule arriving in a style element's own sheet changes only which rules
     //               the scope holds, so dropping the rule cache is enough. Anything else can change what the sheet as
     //               a whole contributes, which is what invalidate_owners() reads anew.
+    // NB: The media queries of a `@media` rule nested in the style rule are evaluated now, as the sheet's are: a later
+    //     evaluation tells what changed by what they evaluated to before it.
     // OPTIMIZATION: A style rule that holds no rule defines nothing the rule cache of a scope collects, so the cache
     //               stands. A page that makes its style rules as it runs inserts one such rule after another.
     let style_element_sheet = !sheet.constructed()
@@ -1274,6 +1310,7 @@ pub fn rule_inserted(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &Nati
             RuleRef::Materialized(rule).rule_type(),
             NativeRuleType::Keyframes | NativeRuleType::Style
         )
+        || holds_media_rule(RuleRef::Materialized(rule))
     {
         invalidate_owners(sheet);
     } else if !crate::css::rule::is_style_rule_without_child_rules(rule) {
@@ -1438,6 +1475,9 @@ pub unsafe extern "C" fn rust_sheet_record_non_author_sheets(
     unsafe {
         super::non_author_sheets::record_non_author_sheets(host, key, &identities, context, prepare, &mut attach);
     };
+    if origins.contains(&FfiCascadeOrigin::User) {
+        super::scope_sheets::publish_cascade_layer_order(document, None);
+    }
 }
 
 /// The sheet the engine of `host` names `identity` as the source of rules of.

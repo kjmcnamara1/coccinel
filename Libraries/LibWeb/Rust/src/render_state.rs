@@ -193,11 +193,11 @@ impl RenderState {
                 has_size_containers_needing_evaluation_after_layout: engine
                     .has_size_containers_needing_evaluation_after_layout(),
                 may_have_styles_decided_by_size_containers: engine.may_have_styles_decided_by_size_containers(),
+                may_have_elements_remembering_size: engine.may_have_elements_remembering_size(),
             },
             arena: ArenaFacts {
                 layout_is_up_to_date_unless_built: arena.layout_is_up_to_date(false),
-                rendering_preparation_pending: crate::painting::paint_passes::rendering_preparation_pending(arena)
-                    .is_some(),
+                rendering_preparation_pending: crate::painting::paint_passes::is_rendering_preparation_pending(arena),
                 may_have_auto_content_visibility: arena.may_have_auto_content_visibility(),
                 may_have_position_options: arena.may_have_position_options(),
             },
@@ -353,6 +353,7 @@ pub(crate) struct EngineFacts {
     pub(crate) has_deferred_element_style_inputs: bool,
     pub(crate) has_size_containers_needing_evaluation_after_layout: bool,
     pub(crate) may_have_styles_decided_by_size_containers: bool,
+    pub(crate) may_have_elements_remembering_size: bool,
 }
 
 /// What the arena answers of itself as a job or a frame leaves it, which a write to the engine or the arena may move (see
@@ -519,6 +520,7 @@ impl ArenaChange {
         Moves {
             rows: self.row_write(),
             engine_facts,
+            deferred_element_style_inputs: engine_facts && !self.never_defers_element_style_input(),
             arena_facts,
             selectors: matches!(
                 self,
@@ -528,6 +530,17 @@ impl ArenaChange {
                 }
             ),
         }
+    }
+
+    /// Whether the change is one of the writes a node makes as it leaves the document which may move another fact of
+    /// the engine, but never defer the style input of an element.
+    fn never_defers_element_style_input(&self) -> bool {
+        use crate::css::style::boundary::StyleChange;
+        use crate::css::style::engine_calls::EngineWrite;
+        matches!(
+            self,
+            Self::Style(StyleChange::ConsumeElementStyleInput { .. }) | Self::Engine(EngineWrite::RetireTexts(_))
+        )
     }
 
     /// How far the change may write the rows.
@@ -621,6 +634,8 @@ struct Moves {
     rows: RowWrite,
     /// A fact of the engine (see [`EngineFacts`]).
     engine_facts: bool,
+    /// Whether the engine defers style inputs of elements, by adding one.
+    deferred_element_style_inputs: bool,
     /// A fact of the arena (see [`ArenaFacts`]).
     arena_facts: bool,
     /// What the engine's selectors ask of the host, which only a rule write that publishes selectors adds to.
@@ -631,6 +646,16 @@ impl ChangeQueue {
     /// Whether no write waits, queued or set aside, not counting the held style writes.
     fn is_empty(&self) -> bool {
         self.queued.borrow().is_empty() && self.set_aside.borrow().is_empty()
+    }
+
+    /// Whether a write that may move the facts of the engine waits, queued or held.
+    fn has_style_writes(&self) -> bool {
+        self.moves().engine_facts
+            || self
+                .held_style
+                .borrow()
+                .iter()
+                .any(|change| change.moves().engine_facts)
     }
 
     /// How many writes are queued, not counting those held or set aside.
@@ -668,6 +693,7 @@ impl ChangeQueue {
         self.moves.set(Moves {
             rows: moves.rows.max(change.rows),
             engine_facts: moves.engine_facts || change.engine_facts,
+            deferred_element_style_inputs: moves.deferred_element_style_inputs || change.deferred_element_style_inputs,
             arena_facts: moves.arena_facts || change.arena_facts,
             selectors: moves.selectors || change.selectors,
         });

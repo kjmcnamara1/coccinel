@@ -17,9 +17,9 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libjs_rust::api::{GcRefCell, RecordedCell, Trace, Vm};
 use libweb_rust::dom::bindings as dom_bindings;
-use libweb_rust::dom::bindings::TrackElementAttribute;
+use libweb_rust::dom::bindings::{TimeMarchesOnReason, TrackElementAttribute};
 use libweb_rust::dom::node::NodeCell;
 
 use crate::bindings::WebIdlResult;
@@ -32,7 +32,7 @@ use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::html::text_track_cue::AnyTextTrackCue;
 use crate::html::text_track_cue_list::TextTrackCueList;
-use crate::html::text_track_list::{TextTrackList, TimeMarchesOnReason};
+use crate::html::text_track_list::TextTrackList;
 use crate::web_vtt::parser::{ParsedCue, parse_webvtt_file};
 use crate::web_vtt::vtt_cue::VTTCue;
 
@@ -96,7 +96,7 @@ pub(crate) enum ReadinessState {
 #[derive(Trace)]
 pub(crate) struct TextTrack {
     event_target: CppEventTarget,
-    this: Cell<Option<Ref<TextTrack>>>,
+    this: RecordedCell<Option<Ref<TextTrack>>>,
 
     // https://html.spec.whatwg.org/multipage/media.html#text-track-kind
     #[gc(untraced = "an enum holds no cells")]
@@ -211,7 +211,7 @@ impl TextTrack {
     pub(crate) fn create(vm: &Vm, track_element: Option<CppCell>) -> Ref<TextTrack> {
         let track = allocate(vm, |_| TextTrack {
             event_target: CppEventTarget::new(),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             kind: Cell::new(TextTrackKind::Subtitles),
             label: RefCell::default(),
             language: RefCell::default(),

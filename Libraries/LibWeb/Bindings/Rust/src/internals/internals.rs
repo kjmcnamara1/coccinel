@@ -34,9 +34,7 @@ use libweb_rust::html::pointer_input;
 use crate::animations::animation::{Animation, existing_animation_object};
 use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record};
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::{
-    BufferSource, ByteString, CppInterface, UsvString, window_proxy_cell, window_proxy_from_object,
-};
+use crate::bindings::conversions::{BufferSource, ByteString, CppInterface, UsvString, window_proxy_from_object};
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::dom_node::{
     DomNode, dom_exception, hook_exception, wrap_node_in_realm, wrap_wrappable, wrapped_cpp_object,
@@ -53,7 +51,8 @@ use crate::bindings::promise::{OnceSteps, promise_from_abi, promise_object};
 use crate::bindings::world::{
     self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue, ValueOfOtherWorlds, with_call_context,
 };
-use crate::bindings::world_realms::principal_realm_of_window;
+use crate::bindings::world_realms::{principal_realm_of_window, realm_execution_context_of_world_for_window};
+use crate::bindings::wrapper_world::extension_world;
 use crate::css::font_computer::FontComputerRef;
 use crate::css::font_face::FontFace;
 use crate::dom::document::CppDocument;
@@ -70,17 +69,17 @@ use crate::geometry::dom_rect::DOMRect;
 use crate::html::animation_frame_callbacks::web_html_global_scope_has_animation_frame_callbacks;
 use crate::html::console_input_completion;
 use crate::html::devtools_object_table::{DebuggerObjectProperties, LoggedObjects, OwnedObjectTable, PropertiesError};
-use crate::html::environments::realm_execution_context_of_cell;
 use crate::html::message_port::MessagePort;
 use crate::html::navigable::CppBrowsingContext;
 use crate::html::scripts::javascript_state_of;
 use crate::html::timers::{GlobalTimersRef, timers_of, timers_of_window_if_any, unsafe_shared_current_time};
-use crate::html::window_proxy::web_html_window_proxy_window;
+use crate::html::window_proxy::{window_in_this_process, window_proxy_core};
 use crate::infra::json::utf16_string_of_utf8;
 use crate::internals::byte_stream::stream_of_bytes;
 use crate::internals::internal_animation_timeline::InternalAnimationTimeline;
 use crate::internals::internal_gamepad::InternalGamepad;
 use crate::internals::session_history;
+use crate::loader::source_highlighter::highlight_source;
 use crate::media_capture::media_stream_track::AnyMediaStreamTrack;
 use crate::media_session::media_session::MediaSessionAction;
 use crate::notifications_api::notification::Notification;
@@ -235,10 +234,6 @@ unsafe extern "C" {
         on_answer: unsafe extern "C" fn(*mut c_void, usize),
     );
 
-    /// The RealmExecutionContext cell of the realm that the window of the Internals object has in the world of the
-    /// name, which the window keeps alive.
-    fn web_internals_world_realm_execution_context(window: *mut c_void, world_name: usize) -> NonNull<c_void>;
-
     /// A classic script of the source, an AK::Utf16String that the caller gives up, of the realm, which the global
     /// object of the settings object has in a wrapper world other than the main one.
     fn web_internals_create_world_script(
@@ -254,9 +249,6 @@ unsafe extern "C" {
         document: *mut c_void,
         relevant_settings_object: *mut c_void,
     ) -> bool;
-
-    /// The HTML::Window of the HTML::WindowProxy, if it is not null, or else the wrappable if it is a Window, or null.
-    fn web_internals_window_of(window_proxy: *mut c_void, wrappable: *mut c_void) -> *mut c_void;
 
     /// Whether the wrappable, a global object, is a Window whose associated document has been destroyed.
     fn web_internals_window_has_destroyed_document(global: NonNull<c_void>) -> bool;
@@ -439,7 +431,6 @@ unsafe extern "C" {
     fn web_internals_flush_session_history_traversal_queue(window: *mut c_void) -> *mut c_void;
     fn web_internals_exhaust_navigation_rate_limit(window: *mut c_void);
     fn web_internals_document_source(document: *mut c_void) -> usize;
-    fn web_internals_highlighted_source(document: *mut c_void) -> usize;
     fn web_internals_debugger_sources(
         document: *mut c_void,
         sources: *mut c_void,
@@ -518,6 +509,7 @@ unsafe extern "C" {
     fn web_internals_viewport_overflow_x(window: *mut c_void) -> usize;
     fn web_internals_dictionary_lookup_at(window: *mut c_void, x: f64, y: f64) -> usize;
     safe fn web_internals_gc();
+    safe fn web_internals_gc_young();
     safe fn web_internals_disconnect_image_decoder();
     safe fn web_internals_release_memory();
     fn web_internals_gc_async(move_cells: bool, promise: *mut c_void);
@@ -841,19 +833,20 @@ fn properties_text<F: FnMut(&DebuggerObjectProperties) -> PropertiesError>(
     }
 }
 
-/// The HTML::Window of the object, a WindowProxy or a Window, if it has one.
-fn window_of_object(object: Gc<Object>) -> Option<NonNull<c_void>> {
-    let window_proxy = window_proxy_from_object(object).map_or(core::ptr::null_mut(), window_proxy_cell);
-    let wrappable = wrappable_of(&object).map_or(core::ptr::null_mut(), NonNull::as_ptr);
-    // SAFETY: The object keeps its WindowProxy or its wrappable alive.
-    NonNull::new(unsafe { web_internals_window_of(window_proxy, wrappable) })
+/// The Window of the object, a WindowProxy or a Window, if it has one.
+fn window_of_object(object: Gc<Object>) -> Option<CppWindow> {
+    let Some(window_proxy) = window_proxy_from_object(object) else {
+        return window_from_global_object(object);
+    };
+    // SAFETY: The WindowProxy keeps its Window alive.
+    window_proxy_core(&window_proxy)
+        .window()
+        .map(|window| unsafe { CppWindow::from_raw(window.as_ptr()) })
 }
 
 /// The timers of the window of the object, a WindowProxy or a Window, if it has one that armed any.
 fn timers_of_window_object(vm: &Vm, object: Gc<Object>) -> Option<GlobalTimersRef> {
-    let window = window_of_object(object)?;
-    // SAFETY: The object keeps its window alive.
-    timers_of_window_if_any(vm, &unsafe { CppWindow::from_raw(window.as_ptr()) })
+    timers_of_window_if_any(vm, &window_of_object(object)?)
 }
 
 /// The timers of the Window of the Internals object.
@@ -1776,17 +1769,16 @@ impl Internals {
         source: Utf16String,
     ) -> WebIdlResult<ValueOfOtherWorlds> {
         let vm = cx.vm();
-        // SAFETY: The window is live, and the name is lent for the call.
-        let cell =
-            unsafe { web_internals_world_realm_execution_context(self.window.as_ptr(), world_name.raw_identity()) };
-        // SAFETY: LibWeb returns the RealmExecutionContext cell of the world, which the window of the Internals object
-        // keeps
-        //         alive.
-        let execution_context = unsafe { realm_execution_context_of_cell(cell) };
-        // SAFETY: The window keeps the context and its realm alive.
-        let realm = unsafe { execution_context.as_ref() }
-            .realm()
-            .expect("a realm execution context has a realm");
+        // SAFETY: The window is live.
+        let realm_execution_context = unsafe {
+            realm_execution_context_of_world_for_window(
+                vm,
+                extension_world(vm, &world_name),
+                NonNull::new_unchecked(self.window.as_ptr()),
+            )
+        };
+        let execution_context = realm_execution_context.context();
+        let realm = realm_execution_context.realm();
         // NB: The script is a classic script of the world, as the content script of an extension is, which is the
         //     referencing script of what it imports.
         let settings_object = settings_object_of_realm(vm, realm);
@@ -1906,8 +1898,7 @@ impl Internals {
         _cx: &BrandedCallContext<'_>,
         window: CppInterface,
     ) -> WebIdlResult<bool> {
-        // SAFETY: The WindowProxy object keeps its WindowProxy alive.
-        Ok(!unsafe { web_html_window_proxy_window(window_proxy_cell(window)) }.is_null())
+        Ok(window_in_this_process(window_proxy_core(&window)).is_some())
     }
 
     pub(crate) fn force_parallel_layout(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
@@ -3515,9 +3506,15 @@ impl Internals {
         _: &BrandedCallContext<'_>,
         document: CppInterface,
     ) -> WebIdlResult<UsvString> {
-        // SAFETY: The document is live, and the callee gives up the source.
-        let source = unsafe { Utf16String::from_raw_owned(web_internals_highlighted_source(document.cell().as_ptr())) };
-        Ok(UsvString::from_utf16_string(&source))
+        // SAFETY: The document is live, and the callee gives up the string.
+        let source = unsafe { Utf16String::from_raw_owned(web_internals_document_source(document.cell().as_ptr())) };
+        // SAFETY: The document is live.
+        let document = unsafe { CppDocument::from_raw(document.cell().as_ptr()) };
+        Ok(highlight_source(
+            source.as_units().into(),
+            &document.url(),
+            &document.base_url(),
+        ))
     }
 
     pub(crate) fn debugger_sources(
@@ -4284,6 +4281,11 @@ impl Internals {
 
     pub(crate) fn gc(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         web_internals_gc();
+        Ok(())
+    }
+
+    pub(crate) fn gc_young(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        web_internals_gc_young();
         Ok(())
     }
 

@@ -46,7 +46,7 @@ use crate::html::structured_serialize::cpp::SerializedTransferRecord;
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::transfer_data_holder::{TransferDataHolder, TransferPayload};
 use crate::html::structured_serialize::transfer_record::TransferRecord;
-use crate::html::{close_watcher, file_input, form_submission};
+use crate::html::{close_watcher, file_input, form_submission, html_media_element};
 use crate::storage_api::storage_key::StorageKey;
 
 /// `frame` is a Gfx::DecodedImageFrame that the caller lends for the call, which the ImageBitmap keeps a copy of as its
@@ -226,6 +226,7 @@ pub extern "C" fn web_rust_create_agent_vm() {
     file_input::register();
     form_submission::register();
     highlight_registry::register();
+    html_media_element::register();
     // SAFETY: The caller's thread has no VM.
     unsafe { js_embedder_create_vm() };
 }
@@ -260,6 +261,7 @@ pub extern "C" fn web_rust_shut_down_agent() {
     MessagePort::shut_down_ports_of_agent(vm);
     crate::html::broadcast_channel::forget_broadcast_channels_of_agent();
     crate::html::event_source::forget_event_sources_of_agent();
+    crate::html::window::forget_windows_of_agent();
     crate::web_gl::context_loss::forget_contexts_of_agent();
     crate::web_sockets::web_socket::forget_web_sockets_of_agent();
     crate::service_worker::shut_down_service_workers_of_agent();
@@ -304,13 +306,6 @@ pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
         },
     });
     BroadcastChannel::deliver_message_locally(vm, message, None);
-}
-
-/// Loads the map of the Storage object now rather than on first access, so changes other processes make start
-/// arriving.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_storage_connect(storage: &InterfaceCell) {
-    storage.implementation::<Storage>().map().connect();
 }
 
 /// Calls `on_item` with each key of the map of the Storage object and its value, raw AK::Utf16Strings that Rust lends

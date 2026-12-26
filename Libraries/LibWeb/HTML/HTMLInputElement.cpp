@@ -176,13 +176,17 @@ bool run_input_step(HTMLInputElement& input, DOM::RustFFI::InputStep step, bool 
 
         // Checkedness decides value-missing validity: for a checkbox its own, and for a radio button
         // that of every member of its radio button group.
-        CSS::Invalidation::invalidate_style_after_validity_change(input);
+        CSS::StyleEngineFFI::style_engine_invalidate_after_validity_change(&input);
 
         Painting::push_form_control_paint_facts(input);
         input.set_needs_repaint(InvalidateDisplayList::PaintCommands);
         return false;
     case DOM::RustFFI::InputStep::IndeterminatenessChanged:
         CSS::StyleEngineFFI::style_engine_record_element_state(&input, CSS::StyleEngineFFI::FfiStateFact::Indeterminate);
+        Painting::push_form_control_paint_facts(input);
+        input.set_needs_repaint(InvalidateDisplayList::PaintCommands);
+        return false;
+    case DOM::RustFFI::InputStep::BeingActivatedChanged:
         Painting::push_form_control_paint_facts(input);
         input.set_needs_repaint(InvalidateDisplayList::PaintCommands);
         return false;
@@ -196,7 +200,6 @@ bool run_input_step(HTMLInputElement& input, DOM::RustFFI::InputStep step, bool 
         input.publish_dom_paint_facts();
         if (flag)
             CSS::republish_presentational_hints(input);
-        input.clear_element_reference_pseudo_elements();
         return false;
     }
     VERIFY_NOT_REACHED();

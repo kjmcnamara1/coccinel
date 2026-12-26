@@ -10,7 +10,9 @@
 //! C++ builds that shadow tree, styles it, and queues and fires the toggle events, which the steps here reach through
 //! hooks.
 
+use crate::css::selector::PseudoElementType;
 use crate::dom::entry_node::EntryNode;
+use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use core::cell::Cell;
 
@@ -28,7 +30,6 @@ use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
 use crate::dom::hooks::DetailsStep;
-use crate::dom::hooks::ShadowHostPseudoElement;
 use crate::dom::hooks::ToggleTaskTracker;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
@@ -312,11 +313,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
         //   This element is expected to match the '::details-content' pseudo-element.
         let descendants_slot = element_factory::create_html_element(main_thread, document, CreatedElementName::Slot);
         append(main_thread, shadow_root, descendants_slot);
-        hooks::set_associated_shadow_host_pseudo_element(
-            main_thread,
-            descendants_slot,
-            ShadowHostPseudoElement::DetailsContent,
-        );
+        set_associated_shadow_host_pseudo_element(main_thread, descendants_slot, PseudoElementType::DetailsContent);
 
         let core = details_core(&inserted_node);
         core.summary_slot.set(Some(summary_slot.pointer()));
@@ -331,8 +328,16 @@ pub(crate) fn children_changed_steps(
     details: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     update_shadow_tree_slots(main_thread, details);
+}
+
+/// Whether `node` is slotted into the second slot of `details`, a details element.
+pub(super) fn is_slotted_into_second_slot(node: NodeRef, details: NodeRef) -> bool {
+    // SAFETY: The element keeps its slot alive.
+    let descendants_slot = unsafe { NodeRef::from_member(&details_core(&details).descendants_slot) };
+    descendants_slot.is_some() && node.assigned_slot() == descendants_slot
 }
 
 /// Assigns the first summary element child of `details` to the summary slot of its internal shadow tree, and its other

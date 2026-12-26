@@ -33,7 +33,10 @@ use core::ffi::c_void;
 
 use libgc_api::Trace;
 use libgc_api::member::store_member;
+use libgc_api::visitor::EdgeStores;
 
+use super::element_core::ElementRareCore;
+use super::element_core::RARE_DATA_ELEMENT_CORE_OFFSET;
 use super::hooks;
 use super::node::NodeCell;
 use super::node::heap_region_base;
@@ -353,6 +356,13 @@ pub struct RareDataField(Cell<*mut u8>);
 unsafe impl Trace for RareDataField {
     #[inline(always)]
     fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        if self.is_null() {
+            return;
+        }
+        // NB: C++ and Rust store into the rare data all over, which is outside the heap, so a node that has some stays
+        //     remembered. Whatever gives a node its rare data dirties it for the first time.
+        // SAFETY: The field is in a live node, which is traced on the thread that owns its heap once it has rare data.
+        unsafe { libgc_api::member::remember(self) };
         if let Some(list) = self.registered_observer_list() {
             // SAFETY: See above.
             unsafe { visitor.visit_owned_slots(list) };
@@ -360,6 +370,11 @@ unsafe impl Trace for RareDataField {
         if let Some(extras) = self.extras_field() {
             extras.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: trace() dirties the field while there is rare data, so every minor collection visits such a node.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -408,6 +423,22 @@ impl RareDataField {
         }
         // SAFETY: Node::RareData keeps the member at the offset, which Node.cpp asserts, and lives as long as its node.
         Some(unsafe { &*rare_data.add(offset).cast() })
+    }
+
+    /// The core of the rare data of an element, or none where it has no rare data.
+    ///
+    /// # Safety
+    ///
+    /// The field must be that of an element.
+    #[inline(always)]
+    pub(super) unsafe fn element_rare_core<'a>(&self) -> Option<&'a ElementRareCore> {
+        let rare_data = self.0.get();
+        if rare_data.is_null() {
+            return None;
+        }
+        // SAFETY: Element::RareData keeps the core at the offset, which Element.cpp asserts, and lives as long as its
+        //         element.
+        Some(unsafe { &*rare_data.add(RARE_DATA_ELEMENT_CORE_OFFSET).cast() })
     }
 
     /// Points the field at `rare_data`, for a test tree, which owns it.

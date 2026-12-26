@@ -4,13 +4,10 @@ set(SOURCES
     Animations/Animatable.cpp
     Animations/AnimationEffect.cpp
     Animations/RecordHandles.cpp
-    Bindings/HostDefined.cpp
     Bindings/MainThreadVM.cpp
-    Bindings/PlatformObject.cpp
     Bindings/RustBindingsServices.cpp
     Bindings/RustEventTarget.cpp
     Bindings/Testing.cpp
-    Bindings/PrincipalHostDefined.cpp
     Bindings/Wrappable.cpp
     Bindings/WrapperWorld.cpp
     Clipboard/Clipboard.cpp
@@ -20,10 +17,6 @@ set(SOURCES
     Compositor/NavigablePresenter.cpp
     Compositor/RenderClock.cpp
     ContentSecurityPolicy/BlockingAlgorithms.cpp
-    ContentSecurityPolicy/Directives/HTMLIntegration.cpp
-    ContentSecurityPolicy/Directives/KeywordTrustedTypes.cpp
-    ContentSecurityPolicy/SecurityPolicyViolationEvent.cpp
-    ContentSecurityPolicy/Violation.cpp
     CookieStore/CookieStore.cpp
     Crypto/Crypto.cpp
     Crypto/CryptoKey.cpp
@@ -72,11 +65,9 @@ set(SOURCES
     CSS/StyleValues/LengthStyleValue.cpp
     CSS/StyleValues/StyleValue.cpp
     CSS/Supports.cpp
-    CSS/SyntaxHighlighter/SyntaxHighlighter.cpp
     CSS/URL.cpp
     CSS/UpdateStyle.cpp
     DOM/AbortController.cpp
-    DOM/AbortSignal.cpp
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
     DOM/AccessibilityTree.cpp
@@ -89,7 +80,6 @@ set(SOURCES
     DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
-    DOM/DOMEventListener.cpp
     DOM/DOMImplementation.cpp
     DOM/DOMTokenList.cpp
     DOM/Element.cpp
@@ -107,12 +97,10 @@ set(SOURCES
     DOM/NodeList.cpp
     DOM/NodeObjects.cpp
     DOM/Position.cpp
-    DOM/PseudoElement.cpp
     DOM/QualifiedName.cpp
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
     DOM/StaticRange.cpp
-    DOM/SubtreeInsertionScope.cpp
     DOM/Utils.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
@@ -147,8 +135,8 @@ set(SOURCES
     Geometry/DOMRect.cpp
     Geometry/DOMRectReadOnly.cpp
     HighResolutionTime/TimeOrigin.cpp
+    HTML/AudioTrackList.cpp
     HTML/AutoplaySettings.cpp
-    HTML/BarProp.cpp
     HTML/BeforeUnloadEvent.cpp
     HTML/BroadcastChannel.cpp
     HTML/BrowsingContext.cpp
@@ -165,9 +153,9 @@ set(SOURCES
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/DecodedImageData.cpp
     HTML/DedicatedWorkerGlobalScope.cpp
+    HTML/DirectiveState.cpp
     HTML/DocumentState.cpp
     HTML/DOMParser.cpp
-    HTML/DOMStringList.cpp
     HTML/DragDataStore.cpp
     HTML/DragEvent.cpp
     HTML/ErrorEvent.cpp
@@ -182,7 +170,6 @@ set(SOURCES
     HTML/FormControlInfrastructure.cpp
     HTML/FormDataEvent.cpp
     HTML/GlobalScopeBindingsExports.cpp
-    HTML/HashChangeEvent.cpp
     HTML/History.cpp
     HTML/HistoryExecutor.cpp
     HTML/HTMLCanvasElement.cpp
@@ -207,8 +194,6 @@ set(SOURCES
     HTML/LocalTraversableNavigable.cpp
     HTML/Location.cpp
     HTML/MediaError.cpp
-    HTML/MediaStreamPlayback.cpp
-    HTML/MediaTrackBase.cpp
     HTML/MessageEvent.cpp
     HTML/MessagePort.cpp
     HTML/Navigable.cpp
@@ -223,14 +208,12 @@ set(SOURCES
     HTML/NavigatorBeacon.cpp
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
-    HTML/PageTransitionEvent.cpp
     HTML/Parser/HTMLEncodingDetection.cpp
     HTML/Parser/HTMLParser.cpp
     HTML/Parser/IncrementalDocumentParser.cpp
     HTML/Parser/TokenDump.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
-    HTML/PopStateEvent.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
     HTML/SanitizerConfiguration.cpp
@@ -251,7 +234,6 @@ set(SOURCES
     HTML/Scripting/SimilarOriginWindowAgent.cpp
     HTML/Scripting/TemporaryExecutionContext.cpp
     HTML/Scripting/WindowEnvironmentSettingsObject.cpp
-    HTML/Scripting/WindowRealm.cpp
     HTML/Scripting/WorkerAgent.cpp
     HTML/Scripting/WorkerEnvironmentSettingsObject.cpp
     HTML/Scripting/WorkletEnvironmentSettingsObject.cpp
@@ -264,13 +246,13 @@ set(SOURCES
     HTML/StructuredSerialize.cpp
     HTML/StructuredSerializeRustIntegration.cpp
     HTML/SubmitEvent.cpp
-    HTML/SyntaxHighlighter/SyntaxHighlighter.cpp
     HTML/TextTrack.cpp
     HTML/TextTrackList.cpp
     HTML/TimeRanges.cpp
     HTML/ToggleEvent.cpp
     HTML/TrackEvent.cpp
     HTML/UserNavigationInvolvement.cpp
+    HTML/VideoTrackList.cpp
     HTML/VisibilityStateEntry.cpp
     HTML/Window.cpp
     HTML/WindowOrWorkerGlobalScope.cpp
@@ -283,7 +265,6 @@ set(SOURCES
     IndexedDB/IndexedDBClient.cpp
     IndexedDB/Inspection.cpp
     IndexedDB/RustIntegration.cpp
-    Infra/JSON.cpp
     Internals/Internals.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
@@ -300,8 +281,6 @@ set(SOURCES
     MediaClient/RemoteAudioEncoder.cpp
     MediaClient/RemoteLiveAudioSource.cpp
     MediaClient/RemoteLivePictureSource.cpp
-    MediaClient/RemoteLiveSource.cpp
-    MediaClient/RemoteMediaStream.cpp
     MediaClient/RemotePlaybackManager.cpp
     MediaClient/RemoteVideoEncoder.cpp
     MediaClient/StreamFormatTracker.cpp
@@ -322,7 +301,6 @@ set(SOURCES
     MediaSession/MediaSession.cpp
     MediaSourceExtensions/MediaSource.cpp
     MixedContent/SettingsObject.cpp
-    NavigationTiming/PerformanceNavigationTiming.cpp
     NotificationsAPI/Notification.cpp
     Page/EventHandler.cpp
     Page/Page.cpp
@@ -344,8 +322,7 @@ set(SOURCES
     PointerLock/PointerLock.cpp
     Platform/EventLoopPlugin.cpp
     Platform/FontPlugin.cpp
-    Platform/ImageCodecPlugin.cpp
-    Platform/RemoteImageCodecPlugin.cpp
+    Platform/ImageDecoder.cpp
     Platform/ThreadPoolWork.cpp
     Platform/Timer.cpp
     RequestIdleCallback/IdleDeadline.cpp
@@ -364,12 +341,6 @@ set(SOURCES
     SVG/SVGGeometryElement.cpp
     SVG/SVGLength.cpp
     SVG/SVGResourceDocument.cpp
-    TrustedTypes/InjectionSink.cpp
-    TrustedTypes/RequireTrustedTypesForDirective.cpp
-    TrustedTypes/TrustedHTML.cpp
-    TrustedTypes/TrustedScript.cpp
-    TrustedTypes/TrustedScriptURL.cpp
-    TrustedTypes/TrustedTypePolicy.cpp
     UIEvents/InputEvent.cpp
     UIEvents/InputTypes.cpp
     UIEvents/KeyboardEvent.cpp
@@ -463,7 +434,7 @@ target_sources(LibWeb PRIVATE $<TARGET_OBJECTS:LibJSObjects>)
 target_compile_definitions(LibWeb PRIVATE LibJS_EXPORTS)
 target_link_libraries(LibWeb PUBLIC LibCompositing LibFetch LibWebCommon LibJSHeaders)
 
-target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibSyntax LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaCodecs LibXML LibURL LibRequests LibGC LibImageDecoderClient LibThreading)
+target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaCodecs LibXML LibURL LibRequests LibGC LibThreading)
 
 # libweb_rust writes the prefix of a node, and the id of its class in the cell header, before C++ constructs the node
 # over them with a constructor that leaves them as they are (see DOM::RustMadePrefix and GC::Cell's
@@ -540,7 +511,7 @@ generate_rust_ffi_headers(
         StyleEngineRustFFI.h
         Layout/TreeBuilderRustFFI.h
         Layout/LayoutRustFFI.h
-        Compositor/RenderClockRustFFI.h
+        Compositor/CompositorRustFFI.h
         Animations/RustFFI.h
         DOM/RustFFI.h
         DOM/Attr.h
@@ -593,6 +564,7 @@ generate_rust_ffi_headers(
         HTML/HTMLLinkElement.h
         HTML/HTMLMapElement.h
         HTML/HTMLMarqueeElement.h
+        HTML/HTMLMediaElement.h
         HTML/HTMLMenuElement.h
         HTML/HTMLMetaElement.h
         HTML/HTMLMeterElement.h
@@ -629,6 +601,7 @@ generate_rust_ffi_headers(
         HTML/HTMLTrackElement.h
         HTML/HTMLUListElement.h
         HTML/HTMLUnknownElement.h
+        HTML/HTMLVideoElement.h
         HTML/NavigableContainer.h
         MathML/MathMLAnchorElement.h
         MathML/MathMLElement.h

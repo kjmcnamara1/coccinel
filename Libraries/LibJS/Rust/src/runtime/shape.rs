@@ -16,7 +16,7 @@ use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::{EdgeStores, Trace, Visitor};
 use crate::gc::weak::GcWeak;
 use crate::interpreter::vm::Vm;
 use crate::jit::dependencies::{CellId, Dependency};
@@ -88,6 +88,11 @@ unsafe impl Trace for DictionaryPropertyTable {
         for property_key in unsafe { self.table.borrow_for_trace() }.keys() {
             property_key.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Every change of the table borrows the GcRefCell mutably or dirties the table.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -397,6 +402,11 @@ unsafe impl Trace for ShapeStorage {
             extra.trace(visitor);
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Whatever changes the extra, which is outside the heap, dirties the shape.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 // SAFETY: Visits the keys.
@@ -442,18 +452,19 @@ unsafe impl Trace for RareData {
 
 define_cell!(Shape, Other);
 
-// SAFETY: Visits the realm, the prototype, the validity, the previous shape, the descriptors or property table and what
-// the storage owns.
-unsafe impl Trace for Shape {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.realm.trace(visitor);
-        self.prototype.trace(visitor);
-        self.prototype_chain_validity.trace(visitor);
-        self.previous.trace(visitor);
-        self.property_storage.trace(visitor);
-        self.storage.trace(visitor);
-    }
-}
+// SAFETY: The other fields are numbers and flags.
+libgc_api::trace_fields!(unsafe Shape {
+    realm,
+    prototype,
+    prototype_chain_validity,
+    previous,
+    property_storage,
+    storage;
+    untraced: header,
+    flags,
+    property_count,
+    dictionary_generation,
+});
 
 fn prototype_address(prototype: Option<Gc<Object>>) -> usize {
     prototype.map_or(0, |prototype| prototype.as_ptr().addr())
@@ -1068,8 +1079,26 @@ impl Shape {
         new_shape
     }
 
+    /// The shape that this one was made from by adding the property, if that made it.
+    fn shape_before_adding(&self, property_key: &PropertyKey) -> Option<Gc<Shape>> {
+        let previous = self.previous.get()?;
+        // NB: Only adding a property makes a shape with one more, which is its last one. The shape of a prototype
+        //     belongs to that object alone.
+        (previous.property_count() + 1 == self.property_count()
+            && !previous.is_dictionary()
+            && !self.is_prototype_shape()
+            && !previous.is_prototype_shape()
+            && self.lookup(property_key)?.offset == previous.property_count())
+        .then_some(previous)
+    }
+
     pub fn create_delete_transition(&self, vm: &Vm, property_key: &PropertyKey) -> Gc<Shape> {
         self.mark_unstable(vm);
+        // OPTIMIZATION: Without the property that was added last, the object has the shape it had before that. An object
+        //               that gets and loses a property again and again then needs no more shapes.
+        if let Some(previous) = self.shape_before_adding(property_key) {
+            return previous;
+        }
         if let Some(existing_shape) = self.get_or_prune_cached_delete_transition(vm, property_key) {
             return existing_shape;
         }

@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libcompositing_rust::css_pixels::CssPixelPoint;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, RecordedCell, Trace, Vm};
 use libweb_rust::dom::bindings::{self as dom_bindings, event_target_of_node};
 use libweb_rust::dom::event::EventKind;
 use libweb_rust::dom::node_class::NodeClassId;
@@ -28,10 +28,11 @@ use libweb_rust::html::drag_and_drop as dom_steps;
 use super::drag_data_store::{DragDataStore, DragImage, FileBytes, NativeFileBytes};
 use super::drag_event::DragEvent;
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::event_target::{current_high_resolution_time_of_node_document, web_bindings_dispatch_event};
-use crate::bindings::interface::{Ref, cell_into_abi};
+use crate::bindings::event_target::current_high_resolution_time_of_node_document;
+use crate::bindings::interface::Ref;
 use crate::bindings::lent_string::LentUtf16String;
 use crate::dom::event::EventInterface;
+use crate::dom::event_target;
 use crate::ui_events::mouse_event::MouseEvent;
 use crate::ui_events::platform_event::PlatformPointerInput;
 use crate::ui_events::ui_event::{UIEvent, UIEventData};
@@ -116,9 +117,9 @@ pub(crate) struct DragAndDropOperation {
     /// https://html.spec.whatwg.org/multipage/dnd.html#source-node
     source_node: Option<DomNode>,
     /// https://html.spec.whatwg.org/multipage/dnd.html#immediate-user-selection
-    immediate_user_selection: Cell<Option<DomNode>>,
+    immediate_user_selection: RecordedCell<Option<DomNode>>,
     /// https://html.spec.whatwg.org/multipage/dnd.html#current-target-element
-    current_target_element: Cell<Option<DomNode>>,
+    current_target_element: RecordedCell<Option<DomNode>>,
     /// https://html.spec.whatwg.org/multipage/dnd.html#current-drag-operation
     #[gc(untraced)]
     current_drag_operation: RefCell<Utf16FlyString>,
@@ -220,8 +221,7 @@ impl DragAndDropOperation {
 
         // 12. Dispatch event at the specified target element.
         if let Some(target) = target {
-            // SAFETY: The target and the event are live.
-            unsafe { web_bindings_dispatch_event(target.as_ptr(), cell_into_abi(drag_event)) };
+            event_target::dispatch(vm, event_target_of_node(target.cell()), drag_event.into());
         }
 
         drag_event.finish(vm);
@@ -688,8 +688,8 @@ pub(crate) fn start_drag_and_drop(
         drag_data_store: RefCell::new(Some(drag_data_store)),
         feedback_document,
         source_node,
-        immediate_user_selection: Cell::new(None),
-        current_target_element: Cell::new(None),
+        immediate_user_selection: RecordedCell::new(None),
+        current_target_element: RecordedCell::new(None),
         current_drag_operation: RefCell::new(none()),
         iteration_running: Cell::new(false),
         deferred_end: Cell::new(None),

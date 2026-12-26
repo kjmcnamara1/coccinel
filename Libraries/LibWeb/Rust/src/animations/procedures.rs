@@ -10,7 +10,9 @@
 //! A procedure changes the records it runs on and records what it asks the host to do as `HostEffects`, in the order
 //! its steps ask for them, which the host performs once it has returned.
 
-use super::animation::{AnimationCell, AnimationHandle, AnimationKind, AnimationRecord, CssAnimationFlag};
+use super::animation::{
+    AnimationCell, AnimationHandle, AnimationKind, AnimationRecord, CssAnimationFlag, WaitsForUpdate,
+};
 use super::composite_order::{TreeOrder, composite_order};
 use super::effect::{EffectFlag, EffectHandle};
 use super::host_effects::{HostEffectKind, HostEffects, PlaybackEventType};
@@ -53,6 +55,9 @@ pub(crate) enum SynchronouslyNotify {
 pub(crate) enum Invalidate {
     No,
     Yes,
+    /// The effect produces the same style as before, but the animation may no longer run as the last rendering update
+    /// planned it.
+    PlanOnly,
 }
 
 /// https://www.w3.org/TR/web-animations-1/#playing-an-animation-section
@@ -589,8 +594,10 @@ impl Procedures<'_> {
             self.animation.borrow_mut().disassociation_from_target_pending = true;
         }
 
-        if invalidate == Invalidate::Yes {
-            self.invalidate_effect();
+        match invalidate {
+            Invalidate::No => {}
+            Invalidate::Yes => self.invalidate_effect(),
+            Invalidate::PlanOnly => self.emit(HostEffectKind::InvalidateEffectPlan),
         }
     }
 
@@ -1245,6 +1252,27 @@ impl Procedures<'_> {
             .map(TimeValue::milliseconds)
     }
 
+    /// The progress that decides the values the effect of a CSS transition on an element produces, where it produces
+    /// any. Unresolved for any other animation.
+    fn output_progress_of_transition(&self) -> Option<f64> {
+        let animation = self.animation.borrow();
+        if !matches!(animation.kind(), AnimationKind::CssTransition(_)) {
+            return None;
+        }
+        let effect = animation.effect()?.borrow();
+        if effect.pseudo_element().is_some() {
+            return None;
+        }
+        let timing = effect.timing();
+        let resolved = timing::resolve_timing(
+            &timing,
+            self.current_time(),
+            Some(animation.playback()),
+            self.timeline.as_ref().map(|timeline| &timeline.sample),
+        );
+        timing::transformed_progress(&timing, &resolved, effect.timing_function().as_easing())
+    }
+
     /// Whether the animation is a CSS transition a compositor animation runs.
     fn is_compositor_driven_transition(&self) -> bool {
         let animation = self.animation.borrow();
@@ -1270,6 +1298,9 @@ impl Procedures<'_> {
             self.timeline_time()
                 .expect("an animation is ready only on an active timeline")
         });
+
+        // NB: The style may show an earlier time of an animation that is running, but not of one that holds its time.
+        let held_output_progress = self.hold_time().and_then(|_| self.output_progress_of_transition());
 
         // 3. Perform the steps corresponding to the first matching condition below, if any:
 
@@ -1332,8 +1363,12 @@ impl Procedures<'_> {
         // OPTIMIZATION: A new CSS transition can already have a provisional compositor descriptor anchored to its style
         //               change event time. Keep that descriptor so resolving this task does not restart its visual
         //               time.
+        // OPTIMIZATION: The style change that starts a CSS transition samples it, and its clock mostly starts running
+        //               from the time of that sample, so sampling the transition again would give the same style.
         let invalidate = if self.is_compositor_driven_transition() {
             Invalidate::No
+        } else if held_output_progress.is_some() && self.output_progress_of_transition() == held_output_progress {
+            Invalidate::PlanOnly
         } else {
             Invalidate::Yes
         };
@@ -1545,10 +1580,17 @@ impl Procedures<'_> {
             }
         }
 
-        // NB: Act on the pending play or pause task.
-        self.run_pending_play_task_if_ready();
+        // NB: Act on the pending play or pause task, unless the update that would have created the animation is this one,
+        //     whose style update comes after this.
+        let waits = matches!(
+            self.animation.borrow().waits_for_update,
+            WaitsForUpdate::EndOfNext | WaitsForUpdate::EndOfNextOnly
+        );
+        if !waits {
+            self.run_pending_play_task_if_ready();
+        }
 
-        if self.playback().has_pending_pause_task && self.is_ready_to_run_pending_pause_task() {
+        if !waits && self.playback().has_pending_pause_task && self.is_ready_to_run_pending_pause_task() {
             self.set_has_pending_pause_task(false);
             self.run_pending_pause_task();
         }

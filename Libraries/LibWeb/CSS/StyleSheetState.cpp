@@ -14,7 +14,6 @@
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -221,18 +220,6 @@ Optional<RustRule> StyleSheetState::parse_rule(Utf16View rule) const
 RustRuleList StyleSheetState::parse_rules(Utf16View text) const
 {
     return Parser::Parser { make_parsing_params() }.parse_as_stylesheet_contents(text);
-}
-
-void StyleSheetState::for_each_effective_rule_data(TraversalOrder order, Function<void(RustRuleView const&, Utf16View)> const& callback) const
-{
-    Parser::ValueParserFFI::rust_style_sheet_visit_effective_rule_data(
-        m_native_sheet.handle(),
-        order == TraversalOrder::Preorder ? Parser::ValueParserFFI::FfiRuleTraversalOrder::Preorder : Parser::ValueParserFFI::FfiRuleTraversalOrder::Postorder,
-        &callback,
-        [](void const* context, Parser::ValueParserFFI::NativeRuleView const* rule, Parser::ValueParserFFI::FfiUtf16View prefix) {
-            (*static_cast<Function<void(RustRuleView const&, Utf16View)> const*>(context))(
-                RustRuleView { *rule }, { reinterpret_cast<char16_t const*>(prefix.utf16), prefix.length });
-        });
 }
 
 void StyleSheetState::set_disabled(bool disabled)
@@ -521,13 +508,6 @@ void StyleSheetState::set_parent_css_style_sheet(StyleSheetState* parent)
 namespace Web {
 
 // NB: What the style elements ask of C++, see Rust/src/html/style_element.rs.
-bool DOM::RustFFI::web_html_style_element_inline_behavior_is_blocked_by_csp(DOM::Node* element, size_t source_text)
-{
-    using ContentSecurityPolicy::Directives::Directive;
-    auto source = Utf16String::from_raw(source_text);
-    return ContentSecurityPolicy::should_elements_inline_type_behavior_be_blocked_by_content_security_policy(as<DOM::Element>(*element), Directive::InlineType::Style, source.utf16_view()) == Directive::Result::Blocked;
-}
-
 void* DOM::RustFFI::web_html_style_element_parse_a_style_sheet(DOM::Node* element, size_t text)
 {
     auto source = Utf16String::from_raw(text);

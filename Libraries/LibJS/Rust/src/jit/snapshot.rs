@@ -10,7 +10,6 @@
 use core::num::NonZeroU64;
 use libjs_abi::Builtin;
 use libjs_abi::host_member::HostMember;
-use std::collections::HashMap;
 
 use libjs_jit::bytecode::{EnvironmentCoordinate, ExceptionHandler, FrameLayout, OpCode};
 use libjs_jit::code::ExitKind;
@@ -36,6 +35,7 @@ use crate::bytecode::executable::{Executable, PropertyLookupCacheEntryData, Prop
 use crate::bytecode::feedback::{CallFeedbackForwarding, CallSite, call_feedback_flags, keyed_feedback_bits};
 use crate::bytecode::instruction::instruction_length_from_bytes;
 use crate::bytecode::{instruction_at, op};
+use crate::fast_hash::HashMap;
 use crate::gc::class::Extends;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::root::MarkedVec;
@@ -60,7 +60,6 @@ use crate::runtime::module_namespace_object::ModuleNamespaceObject;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::attributes_for;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::reflect_object::ReflectObject;
@@ -71,6 +70,7 @@ use crate::runtime::shared_function_instance_data::FunctionKind;
 use crate::runtime::shared_function_instance_data::ThisMode;
 use crate::runtime::source_text_module::SourceTextModule;
 use crate::runtime::typed_array::typed_array_constructor_kind;
+use crate::runtime::value::{inherits_has_instance_from, own_prototype_data_property};
 
 /// Candidates with at most this many bytecode instructions are always inlined, without counting against the inlining
 /// budget.
@@ -157,6 +157,19 @@ fn instruction_count(executable: &Executable, limit: u32) -> u32 {
     count
 }
 
+/// The function `target` if JIT code could inline it by its size, but does not yet as it still warms up, which leaves
+/// it without feedback.
+pub(super) fn small_callee_without_feedback(vm: &Vm, target: Gc<CellHeader>) -> Option<Gc<EcmascriptFunctionObject>> {
+    let limit = vm.jit.options.inline_max_size;
+    ecmascript_function(Some(target)).filter(|function| {
+        function.can_inline_call() && {
+            let executable = function.inline_call_executable();
+            executable.interpreter_tier() == super::InterpreterTier::WarmingUp
+                && instruction_count(&executable, limit) <= limit
+        }
+    })
+}
+
 pub(crate) fn ecmascript_function(cell: Option<Gc<CellHeader>>) -> Option<Gc<EcmascriptFunctionObject>> {
     as_ecmascript_function_object(cell?.downcast::<Object>()?)
 }
@@ -178,17 +191,15 @@ fn builtin_inlining_candidate(
 
 /// The intrinsic the compiler knows an object as, if it is one.
 fn intrinsic_of(vm: &Vm, cell: Option<Gc<CellHeader>>) -> Option<Intrinsic> {
-    let cell = cell?;
-    if let Some(intrinsic) = constructor_intrinsic(cell) {
+    // NB: Every intrinsic is a native function, while most of the cells asked about are not.
+    let function = cell?.downcast::<NativeFunction>()?;
+    if let Some(intrinsic) = constructor_intrinsic(function) {
         return Some(intrinsic);
     }
-    if cell
-        .downcast::<Object>()
-        .is_some_and(|object| typed_array_constructor_kind(&object).is_some())
-    {
+    if typed_array_constructor_kind(&function).is_some() {
         return Some(Intrinsic::TypedArrayConstructor);
     }
-    let function = cell.downcast::<RawNativeFunction>()?;
+    let function = function.downcast::<RawNativeFunction>()?;
     if let Some(intrinsic) = function.builtin().and_then(builtin_intrinsic) {
         return Some(intrinsic);
     }
@@ -293,7 +304,7 @@ fn prototype_property_value(entry: &PropertyLookupCacheEntryData) -> Option<Valu
 /// The function of the accessor an entry calls: for a GetPropertyInPrototypeChain
 /// entry, the getter of the accessor its prototype holds in the property, for a ChangePropertyInPrototypeChain entry
 /// its setter, and for a GetOwnProperty entry the getter the interpreter last called.
-fn entry_accessor_function(entry: &PropertyLookupCacheEntryData) -> Option<Gc<FunctionObject>> {
+pub(super) fn entry_accessor_function(entry: &PropertyLookupCacheEntryData) -> Option<Gc<FunctionObject>> {
     let (accessor, setter) = match entry.entry_type {
         PropertyLookupCacheEntryType::GetOwnProperty if entry.key == 0 => return entry.getter,
         entry_type => {
@@ -765,30 +776,37 @@ impl SnapshotBuilder<'_> {
     }
 
     /// How `instanceof` with `value` on its right-hand side runs, if `value` is a function that inherits the
-    /// `@@hasInstance` of `%Function.prototype%` of `realm`, which is neither writable nor configurable: its shape, which
-    /// tells that while the function keeps it, and where its `prototype` property is.
+    /// `@@hasInstance` of `%Function.prototype%` of `realm`, which is neither writable nor configurable: its shape, where
+    /// its `prototype` property is, and what tells that the objects it inherits through still have no `@@hasInstance`.
     fn ordinary_has_instance(&mut self, value: Value, realm: Gc<Realm>) -> Option<OrdinaryHasInstanceSnapshot> {
         if !value.is_function() || value.as_function().downcast::<BoundFunction>().is_some() {
             return None;
         }
         let function = value.as_object();
         let shape = function.shape();
-        let has_instance = PropertyKey::from(self.vm.well_known_symbols().has_instance);
-        if !function.has_ordinary_get_own_property_for(&has_instance)
-            || shape.prototype() != Some(realm.function_prototype())
-            || shape.lookup(&has_instance).is_some()
-        {
+        let function_prototype = realm.function_prototype();
+        if !inherits_has_instance_from(self.vm, function, function_prototype) {
             return None;
         }
-        // NB: ECMAScript functions create their prototype property lazily, but one in their shape is the one they have.
-        let prototype = shape.lookup(&NAMES.prototype)?;
-        if function.get_direct(prototype.offset).is_accessor() {
-            return None;
-        }
+        // NB: The shape of the function tells its prototype. A function that does not inherit from %Function.prototype%
+        //     directly, like a derived class, finds the method past the objects in between only while they and their
+        //     prototypes stay as they are, which the prototype chain validity of the first of them tells.
+        let prototype_chain_validity = match shape.prototype() {
+            Some(prototype) if prototype == function_prototype => None,
+            Some(prototype) => Some(
+                prototype
+                    .shape()
+                    .prototype_chain_validity()
+                    .filter(|validity| validity.is_valid())?,
+            ),
+            None => return None,
+        };
+        let (prototype_offset, _) = own_prototype_data_property(function)?;
         Some(OrdinaryHasInstanceSnapshot {
             shape: self.cell(shape),
             dictionary_generation: shape.is_dictionary().then(|| shape.dictionary_generation()),
-            prototype_offset: prototype.offset,
+            prototype_chain_validity: self.optional_cell(prototype_chain_validity),
+            prototype_offset,
         })
     }
 
@@ -1479,8 +1497,7 @@ impl SnapshotBuilder<'_> {
             layout: FrameLayout {
                 number_of_registers: executable.number_of_registers(),
                 registers_and_locals_count: executable.registers_and_locals_count(),
-                number_of_constants: u32::try_from(executable.constants().len())
-                    .expect("the constant count fits in u32"),
+                number_of_constants: executable.constant_count(),
                 number_of_arguments: executable.number_of_arguments(),
             },
             constants: {
@@ -1846,7 +1863,7 @@ pub(super) fn capture_snapshot<'d>(
             realm,
             depth: 0,
         }],
-        indices: HashMap::new(),
+        indices: HashMap::default(),
         target,
         compiled_function_fields,
         closure_templates: List::empty(),
@@ -1855,8 +1872,8 @@ pub(super) fn capture_snapshot<'d>(
         environment_templates: Vec::new(),
         bound_arguments: Vec::new(),
         lexical_environment_templates: List::empty(),
-        construct_this_shapes: HashMap::new(),
-        super_constructors: HashMap::new(),
+        construct_this_shapes: HashMap::default(),
+        super_constructors: HashMap::default(),
         iterator_kinds: 0,
     };
     if let Some(function) = function {

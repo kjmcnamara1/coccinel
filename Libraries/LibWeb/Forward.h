@@ -71,7 +71,6 @@ struct RemoteInputEventTarget;
 namespace Web::Compositor {
 
 class CompositorConnection;
-class EncodedImage;
 class CompositorContextHandle;
 class CompositorHost;
 class NavigablePresenter;
@@ -101,16 +100,8 @@ namespace Web::Bindings {
 class Intrinsics;
 enum class NamedPropertyDeletionResult : u8;
 class Wrappable;
-class WrapperWorld;
-
-enum class WrapperWorldType : u8 {
-    Main,
-    Internal,
-    Extension,
-};
 
 enum class AudioContextLatencyCategory : u8;
-enum class CanPlayTypeResult : u8;
 enum class CanvasColorType : u8;
 enum class CanvasFillRule : u8;
 enum class CanvasDirection : u8;
@@ -178,7 +169,6 @@ namespace Web::ContentSecurityPolicy {
 
 class Policy;
 class PolicyList;
-class Violation;
 
 }
 
@@ -218,7 +208,6 @@ class Percentage;
 class PercentageStyleValue;
 class PropertyNameAndID;
 class StyleComputer;
-class StylePropertyMap;
 class StyleScope;
 class StyleSheetImport;
 class StyleValue;
@@ -316,6 +305,7 @@ namespace Web::DOM::RustFFI {
 enum class SelectionAlteration : u8;
 enum class SelectionDirection : u8;
 enum class SelectionGranularity : u8;
+enum class UpdateLayoutReason : u8;
 struct PageHoverLink;
 
 }
@@ -336,7 +326,6 @@ class DocumentFragment;
 class DocumentLoadEventDelayer;
 class DocumentObserver;
 class DocumentType;
-class DOMEventListener;
 class DOMTokenList;
 class Element;
 class Event;
@@ -350,18 +339,15 @@ class NodeList;
 class ParentNode;
 class Position;
 class ProcessingInstruction;
-class PseudoElement;
 class Range;
 class ShadowRoot;
 class StaticRange;
-class SubtreeInsertionScope;
-class SyntheticPseudoElement;
 class Text;
 class XMLDocument;
 
 enum class QuirksMode;
 enum class SetNeedsLayoutReason;
-enum class UpdateLayoutReason;
+using UpdateLayoutReason = RustFFI::UpdateLayoutReason;
 
 }
 
@@ -553,7 +539,6 @@ class LocalNavigable;
 class LocalTraversableNavigable;
 class Location;
 class MediaError;
-class MediaStreamPlayback;
 class MessagePort;
 class Navigable;
 class NavigableContainer;
@@ -598,7 +583,6 @@ enum class SelectionDirection : u8;
 
 struct Agent;
 class ScriptAbortHandle;
-struct Environment;
 struct EnvironmentSettingsObject;
 struct NavigationParams;
 struct PreparedNavigation;
@@ -850,14 +834,5 @@ class FormData;
 class XMLHttpRequest;
 
 struct FormDataEntry;
-
-}
-
-namespace Web::TrustedTypes {
-
-class TrustedHTML;
-class TrustedScript;
-class TrustedScriptURL;
-class TrustedTypePolicy;
 
 }

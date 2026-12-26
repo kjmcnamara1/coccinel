@@ -10,6 +10,7 @@
 //! An input element keeps its value and its flags in the TextControlCore of html/text_control.rs, and what applies to
 //! it in each type attribute state is ladybird_input_type_facts, which C++ reads too.
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::clone::CloneError;
@@ -18,7 +19,6 @@ use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_FILE_UPLOAD;
-use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
 use crate::dom::element_core::INPUT_TYPE_STATE_NUMBER;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
@@ -27,8 +27,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks;
-use crate::dom::hooks::FocusStep;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::strings::BorrowedString;
@@ -447,7 +445,7 @@ pub(crate) fn set_relevant_value(main_thread: &mut MainThread<'_>, input: NodeRe
 
     // AD-HOC: Changing the value may change which validity pseudo-classes match.
     if core.value != old_value {
-        hooks::invalidate_style_after_validity_change(main_thread, input);
+        invalidate_after_validity_change(main_thread, input);
     }
 
     input_shadow_tree::update_text_input_decorations(main_thread, input);
@@ -508,7 +506,7 @@ fn set_value_impl(
             //     stays the same, as it does for fields that do not yet make a value.
             date_time_fields::forget_shown_value(input);
             input_shadow_tree::update_shadow_tree(main_thread, input);
-            hooks::invalidate_style_after_validity_change(main_thread, input);
+            invalidate_after_validity_change(main_thread, input);
             return Ok(());
         }
         input_shadow_tree::show_value_set_by_script(main_thread, input, changed);
@@ -680,7 +678,7 @@ fn reset_algorithm_of(main_thread: &mut MainThread<'_>, input: NodeRef, reset_in
     // OPTIMIZATION: Only a connected element records a state for the style engine, so the invalidation does nothing
     //               for an element that is not connected and has no form owner, such as one the parser just made.
     if input.is_connected() || form_owner(input).is_some() {
-        hooks::invalidate_style_after_validity_change(main_thread, input);
+        invalidate_after_validity_change(main_thread, input);
     }
 }
 
@@ -776,13 +774,6 @@ pub(crate) fn is_mutable(main_thread: &MainThread<'_>, input: NodeRef, facts: u3
     !is_disabled_form_control(main_thread, input)
         && !(facts & INPUT_FACT_READONLY_APPLIES != 0
             && has_attribute(as_element(main_thread, input), ak::fly_string_raw!("readonly")))
-}
-
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
-    type_state(input) != INPUT_TYPE_STATE_HIDDEN
-        && !is_disabled_form_control(main_thread, input)
-        && hooks::focus_step(main_thread, input, FocusStep::MeetsFocusableAreaRenderingRequirements).0
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#file-upload-state-(type%3Dfile)%3Asuffering-from-being-missing

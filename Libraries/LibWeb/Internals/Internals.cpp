@@ -31,16 +31,13 @@
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
-#include <LibWeb/Compositor/EncodedImage.h>
-#include <LibWeb/Compositor/RenderClock.h>
+#include <LibWeb/Compositor/CompositorRustFFI.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
@@ -74,7 +71,6 @@
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Internals/Internals.h>
@@ -82,7 +78,6 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/Loader/ResourceLoader.h>
-#include <LibWeb/Loader/SourceHighlighter.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/MediaClient/Client.h>
@@ -97,7 +92,7 @@
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/PermissionsAPI/Permissions.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
-#include <LibWeb/Platform/RemoteImageCodecPlugin.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/ServiceWorker/ServiceWorker.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/Streams/ReadableStream.h>
@@ -221,7 +216,9 @@ static String decoded_image_frame_size(DOM::Element& element)
     auto frame = shown_image->current_frame();
     auto size = frame.has_value() ? frame->size() : Gfx::IntSize {};
     if (auto* compositor = compositor_connection_of(image->document().page()); compositor && shown_image->data) {
-        if (auto size_in_compositor = compositor->still_image_pixels_for_testing(shown_image->data->still_image_id()); size_in_compositor.width() > size.width())
+        Gfx::IntSize size_in_compositor;
+        Compositor::RustFFI::compositor_connection_still_image_pixels_for_testing(compositor, shown_image->data->still_image_id(), &size_in_compositor);
+        if (size_in_compositor.width() > size.width())
             size = size_in_compositor;
     }
     if (size.is_empty())
@@ -320,9 +317,9 @@ static Optional<CSSPixelRect> drag_image_for_testing(HTML::Window& window, Gfx::
 {
     auto& document = window.associated_document();
     auto navigable = document.navigable();
-    if (!navigable || !navigable->has_compositor_context() || !document.page().has_compositor_host())
+    if (!navigable || !navigable->has_compositor_context())
         return {};
-    auto rect = document.page().compositor_host().drag_image_for_testing(navigable->compositor_context().id(), pixel, pixel_color);
+    auto rect = navigable->compositor_context().drag_image_for_testing(pixel, pixel_color);
     if (!rect.has_value())
         return {};
     auto device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel();
@@ -409,7 +406,7 @@ static void spoof_current_url(HTML::Window& window, Utf16String const& url_strin
 
     window.associated_document().set_url(url.value());
     window.associated_document().set_origin(origin);
-    HTML::relevant_settings_object(window.associated_document()).creation_url = url.release_value();
+    HTML::relevant_settings_object(window.associated_document()).set_creation_url(url.release_value());
     window.page().client().page_did_spoof_document_origin_for_testing(window.associated_document().relevant_settings_object(), origin);
 }
 
@@ -810,7 +807,7 @@ static void set_highlighted_node(HTML::Window& window, GC::Ptr<DOM::Node> node)
 
 static void set_environments_top_level_url(HTML::Window& window, Utf16String const& url)
 {
-    window.associated_document().relevant_settings_object().top_level_creation_url = URL::Parser::basic_parse(url.utf16_view());
+    window.associated_document().relevant_settings_object().set_top_level_creation_url(URL::Parser::basic_parse(url.utf16_view()));
 }
 
 static Utf16String permission_state_to_string(PermissionsAPI::PermissionState state)
@@ -974,10 +971,8 @@ static void inject_rendering_opportunity(HTML::Window& window, double frame_time
 static Utf16String frame_scheduler_state()
 {
     auto const& event_loop = HTML::main_thread_event_loop();
-    if (event_loop.lays_out_rendering_update_in_flight())
-        return "laying-out"_utf16;
     if (event_loop.has_frame_in_flight())
-        return "in-flight"_utf16;
+        return event_loop.lays_out_rendering_update_in_flight() ? "laying-out"_utf16 : "in-flight"_utf16;
     if (event_loop.has_rendering_update_in_flight())
         return "landed"_utf16;
     return "idle"_utf16;
@@ -1017,11 +1012,6 @@ static void set_preferred_color_scheme(HTML::Window& window, Utf16String const& 
         preferred_color_scheme_override = preferred_color_scheme;
     window.page().set_preferred_color_scheme_override_for_testing(preferred_color_scheme_override);
     window.page().invalidate_style_for_preference_change();
-}
-
-static String highlighted_source(DOM::Document const& document)
-{
-    return highlight_source(document.url(), document.base_url(), document.source().to_utf8(), Syntax::Language::HTML);
 }
 
 static Vector<Utf16String> debugger_sources(DOM::Document const& document)
@@ -1069,18 +1059,18 @@ static WebIDL::ExceptionOr<JsonObject> image_animation_state_for_url(HTML::Windo
 
     JsonObject object;
 
-    auto const& image = *static_cast<Compositor::EncodedImage const*>(facts.image);
-    Compositor::AnimatedImageState state;
+    Compositor::RustFFI::AnimatedImageState state {};
     if (auto* compositor = compositor_connection_of(document.page()))
-        state = compositor->animated_image_state_for_testing(image);
+        Compositor::RustFFI::compositor_connection_animated_image_state_for_testing(compositor, facts.image, &state);
     object.set("isAnimating"sv, state.is_animating);
-    object.set("imageID"sv, static_cast<double>(image.id()));
+    object.set("imageID"sv, static_cast<double>(state.image_id));
     object.set("frameIndex"sv, state.frame_index);
     object.set("shownFrameIndex"sv, state.shown_frame_index);
-    object.set("frameCount"sv, image.animation().frame_durations_in_milliseconds.size());
+    object.set("frameCount"sv, facts.frame_count);
     object.set("loopsCompleted"sv, state.loops_completed);
     object.set("isOpenInDecoder"sv, state.is_open_in_decoder);
-    object.set("loopCount"sv, image.animation().loop_count);
+    object.set("shownFrameSize"sv, MUST(String::formatted("{}x{}", state.shown_frame_size.width(), state.shown_frame_size.height())));
+    object.set("loopCount"sv, facts.loop_count);
     object.set("clientCount"sv, facts.client_count);
 
     return object;
@@ -1153,18 +1143,9 @@ void web_internals_active_media_session_state(HTML::Window&, void* context, WebD
 void web_internals_now_playing_state_for_testing(HTML::Window&, void* context, WebDriver::JSONNodeSteps);
 FlatPtr web_internals_json_text(void* context, WebDriver::JSONCloneSteps);
 FlatPtr web_internals_devtools_properties_text(void* context, DevToolsPropertiesSteps, bool with_prototype);
-GC::Cell* web_internals_world_realm_execution_context(HTML::Window&, FlatPtr world_name);
 GC::Cell* web_internals_create_world_script(HTML::EnvironmentSettingsObject&, GC::Cell& world_realm, FlatPtr source);
 bool web_internals_has_pending_activity(Bindings::Wrappable&, DOM::Document*, HTML::EnvironmentSettingsObject&);
-HTML::Window* web_internals_window_of(HTML::WindowProxy*, Bindings::Wrappable*);
 bool web_internals_window_has_destroyed_document(Bindings::Wrappable&);
-}
-
-// The realm execution context of the realm that the window has in the world of the name, made on first use.
-GC::Cell* web_internals_world_realm_execution_context(HTML::Window& window, FlatPtr world_name)
-{
-    auto& wrapper_world = HTML::relevant_agent(window).extension_world(Utf16String::from_raw(world_name));
-    return Bindings::realm_execution_context_of_wrapper_world_for_window(window, wrapper_world).ptr();
 }
 
 // A classic script of the source, which the caller gives up, of the realm that the global object of the settings object
@@ -1182,13 +1163,6 @@ bool web_internals_has_pending_activity(Bindings::Wrappable& wrappable, DOM::Doc
     if (document)
         return document->window() && HTML::has_pending_activity(document->window()->relevant_settings_object(), *target);
     return HTML::has_pending_activity(relevant_settings_object, *target);
-}
-
-HTML::Window* web_internals_window_of(HTML::WindowProxy* window_proxy, Bindings::Wrappable* wrappable)
-{
-    if (window_proxy)
-        return window_proxy->window().ptr();
-    return wrappable ? as_if<HTML::Window>(*wrappable) : nullptr;
 }
 
 bool web_internals_window_has_destroyed_document(Bindings::Wrappable& global)
@@ -1362,7 +1336,6 @@ void web_internals_documents_in_this_process(void* urls, void (*append)(void*, F
 WebIDL::Promise* web_internals_flush_session_history_traversal_queue(HTML::Window&);
 void web_internals_exhaust_navigation_rate_limit(HTML::Window&);
 FlatPtr web_internals_document_source(GC::Cell& document);
-FlatPtr web_internals_highlighted_source(GC::Cell& document);
 void web_internals_debugger_sources(GC::Cell& document, void* sources, void (*append)(void*, FlatPtr));
 void web_internals_pump_gamepad_events(HTML::Window&);
 void web_internals_begin_rendering_trace();
@@ -1422,6 +1395,7 @@ FlatPtr web_internals_canvas_color_scheme(HTML::Window&);
 FlatPtr web_internals_viewport_overflow_x(HTML::Window&);
 FlatPtr web_internals_dictionary_lookup_at(HTML::Window&, double x, double y);
 void web_internals_gc();
+void web_internals_gc_young();
 void web_internals_release_memory();
 void web_internals_gc_async(bool move_cells, WebIDL::Promise&);
 u32 web_internals_worker_agent_count();
@@ -1784,7 +1758,7 @@ bool web_internals_audio_capture_is_pending()
 
 bool web_internals_media_element_is_fetching(GC::Cell& element)
 {
-    return as<HTML::HTMLMediaElement>(element).is_fetching();
+    return HTML::is_media_fetching(as<HTML::HTMLMediaElement>(element));
 }
 
 WebIDL::Promise* web_internals_wait_for_media_session_artwork(HTML::Window& window)
@@ -1824,7 +1798,7 @@ void web_internals_tab_audibility_transitions(HTML::Window& window, void* transi
 
 bool web_internals_media_element_video_sink_is_ticking(GC::Cell& element)
 {
-    return as<HTML::HTMLMediaElement>(element).video_sink_is_ticking_for_testing();
+    return HTML::video_sink_is_ticking_for_testing(as<HTML::HTMLMediaElement>(element));
 }
 
 void web_internals_disconnect_media_server()
@@ -1888,11 +1862,6 @@ FlatPtr web_internals_document_source(GC::Cell& document)
     return as<DOM::Document>(document).source().into_raw();
 }
 
-FlatPtr web_internals_highlighted_source(GC::Cell& document)
-{
-    return Utf16String::from_utf8(highlighted_source(as<DOM::Document>(document))).into_raw();
-}
-
 void web_internals_debugger_sources(GC::Cell& document, void* sources, void (*append)(void*, FlatPtr))
 {
     for (auto const& source : debugger_sources(as<DOM::Document>(document)))
@@ -1918,10 +1887,10 @@ void web_internals_set_manual_rendering_opportunities(HTML::Window& window, bool
 {
     // A test that injects its rendering opportunities injects its clock ticks too: the clock lanes tick with the display
     // no more, and the frame in flight reaches the compositor first.
-    Compositor::RenderClock::the().set_manual_for_testing(enabled);
+    Compositor::RustFFI::render_clock_set_ticked_by_hand_for_testing(enabled);
     if (enabled) {
         // A lane armed before ticks with the display until it declines a tick, at the compositor's own scroll offsets.
-        Compositor::RenderClock::the().disarm_all_for_testing();
+        Compositor::RustFFI::render_clock_disarm_all_for_testing();
         if (auto* navigable = as_if<HTML::LocalNavigable>(window.associated_document().navigable().ptr()))
             (void)navigable->presenter();
     }
@@ -1938,7 +1907,7 @@ void web_internals_inject_rendering_opportunity(HTML::Window& window, double fra
 
 void web_internals_disconnect_image_decoder()
 {
-    static_cast<Platform::RemoteImageCodecPlugin&>(Platform::ImageCodecPlugin::the()).disconnect_client();
+    Platform::disconnect_image_decoder();
 }
 
 void web_internals_note_animated_content_moved_under_pointer(HTML::Window& window, double frame_time_ms)
@@ -2216,7 +2185,7 @@ void web_internals_send_mismatched_visual_context_tree_update_to_compositor(HTML
 u64 web_internals_discard_pixels_of_still_images(HTML::Window& window, bool includes_needed_pixels)
 {
     auto* compositor = compositor_connection_of(window.page());
-    return compositor ? compositor->discard_pixels_of_still_images_for_testing(includes_needed_pixels) : 0;
+    return compositor ? Compositor::RustFFI::compositor_connection_discard_pixels_of_still_images_for_testing(compositor, includes_needed_pixels) : 0;
 }
 
 void web_internals_set_delay_before_decoding_still_images_smaller(HTML::Window& window, u32 milliseconds)
@@ -2235,7 +2204,7 @@ bool web_internals_has_pending_image_loads(HTML::Window& window)
     }
     // An image that is decoded once it is drawn is shown once it is decoded.
     auto* compositor = compositor_connection_of(window.associated_document().page());
-    return compositor && compositor->still_images_await_pixels_for_testing();
+    return compositor && Compositor::RustFFI::compositor_connection_still_images_await_pixels_for_testing(compositor);
 }
 
 u64 web_internals_describe_owners_of_visual_context_nodes(HTML::Window& window)
@@ -2342,6 +2311,11 @@ FlatPtr web_internals_dictionary_lookup_at(HTML::Window& window, double x, doubl
 void web_internals_gc()
 {
     GC::Heap::the().collect_garbage();
+}
+
+void web_internals_gc_young()
+{
+    GC::Heap::the().collect_garbage(GC::Heap::CollectionType::CollectYoungGarbage);
 }
 
 void web_internals_release_memory()

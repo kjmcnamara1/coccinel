@@ -661,9 +661,7 @@ pub extern "C" fn rust_accessibility_invalidate(node: EntryNode<'_>) {
 }
 
 /// Drops the records of every node of `document`, for a change that could alter any of them.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_accessibility_forget_records(document: EntryNode<'_>) {
-    let (_, document) = document.enter();
+pub(crate) fn forget_records(document: NodeRef) {
     if let Some(state) = document.document_core().accessibility().get() {
         state.kept.borrow_mut().forget_records();
     }
