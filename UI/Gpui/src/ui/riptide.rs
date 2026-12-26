@@ -37,9 +37,10 @@ use crate::modal::{
     generate_completions, parse_key,
 };
 use crate::page_bridge::{
-    AccessibilityActionValue, CaretMotion, DeltaApplyResult, HintKeyOutcome, HintResolution, HintsConfig, HintsSession,
-    PageBridgeState, ScrollConfig, ScrollDirection as BridgeScrollDir, ScrollKey, ScrollPlan, find_paging_link,
-    nth_editable_input, scroll_direction, scroll_key, scroll_page, scroll_px, scroll_to_perc, strip_ignored_params,
+    A11yTree, AccessibilityActionValue, CaretMotion, DeltaApplyResult, HintKeyOutcome, HintResolution, HintsConfig,
+    HintsSession, PageBridgeState, ScrollConfig, ScrollDirection as BridgeScrollDir, ScrollKey, ScrollPlan,
+    find_paging_link, nth_editable_input, scroll_direction, scroll_key, scroll_page, scroll_px, scroll_to_perc,
+    strip_ignored_params,
 };
 use crate::types::{MouseEvent, MouseEventType, ViewId};
 use crate::ui::Shell;
@@ -475,6 +476,8 @@ pub(super) struct RiptideState {
     last_url: String,
     active_hint_request_id: Option<u64>,
     pending_a11y: Option<PendingA11y>,
+    /// The view whose accessibility tree arrived for the pending request and is not used yet.
+    fresh_a11y_view: Option<ViewId>,
 }
 
 impl RiptideState {
@@ -523,6 +526,7 @@ impl RiptideState {
             last_url: String::new(),
             active_hint_request_id: None,
             pending_a11y: None,
+            fresh_a11y_view: None,
         }
     }
 }
@@ -1839,6 +1843,19 @@ impl Shell {
         }
     }
 
+    /// Returns the view's accessibility tree if it arrived for this request, or requests one and runs `pending` on arrival.
+    /// Bounds in a kept tree go stale when the page scrolls, and scrolling sends no tree change.
+    fn fresh_accessibility_tree(&mut self, view: ViewId, pending: PendingA11y) -> Option<A11yTree> {
+        if self.riptide.fresh_a11y_view.take() == Some(view)
+            && let Some(tree) = self.riptide.page_bridge.trees.tree(view)
+        {
+            return Some(tree.clone());
+        }
+        self.riptide.pending_a11y = Some(pending);
+        self.hub.request_accessibility_tree(view);
+        None
+    }
+
     fn start_hints_now(
         &mut self,
         group: HintGroup,
@@ -1851,14 +1868,15 @@ impl Shell {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
-        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
-            self.riptide.pending_a11y = Some(PendingA11y::Hint {
-                group,
+        let Some(tree) = self.fresh_accessibility_tree(
+            view,
+            PendingA11y::Hint {
+                group: group.clone(),
                 target,
                 rapid,
                 request_id,
-            });
-            self.hub.request_accessibility_tree(view);
+            },
+        ) else {
             return;
         };
         let url = self.active_url();
@@ -1873,6 +1891,8 @@ impl Shell {
             let _ = self.riptide.modal.enter_mode(Mode::Hint);
             self.sync_views(window);
         } else {
+            // The engine entered hint mode when the key was pressed; with nothing to pick, leave it.
+            let _ = self.riptide.modal.enter_mode(Mode::Normal);
             self.push_status_message(MessageLevel::Info, "hints", "No matching hints on page");
         }
         cx.notify();
@@ -2042,9 +2062,7 @@ impl Shell {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
-        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
-            self.riptide.pending_a11y = Some(PendingA11y::Caret { line });
-            self.hub.request_accessibility_tree(view);
+        let Some(tree) = self.fresh_accessibility_tree(view, PendingA11y::Caret { line }) else {
             return;
         };
         let viewport = self.active_viewport_css();
@@ -3357,9 +3375,7 @@ impl Shell {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
-        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
-            self.riptide.pending_a11y = Some(PendingA11y::PagingLink { next });
-            self.hub.request_accessibility_tree(view);
+        let Some(tree) = self.fresh_accessibility_tree(view, PendingA11y::PagingLink { next }) else {
             return;
         };
         let regexes = {
@@ -3390,9 +3406,7 @@ impl Shell {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
-        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
-            self.riptide.pending_a11y = Some(PendingA11y::FocusInput { count });
-            self.hub.request_accessibility_tree(view);
+        let Some(tree) = self.fresh_accessibility_tree(view, PendingA11y::FocusInput { count }) else {
             return;
         };
         let viewport = self.active_viewport_css();
@@ -4129,6 +4143,7 @@ impl Shell {
         match event {
             PageBridgeEvent::AccessibilityTreeReceived { view, sequence, nodes } => {
                 self.riptide.page_bridge.trees.update_tree(view, nodes, sequence);
+                self.riptide.fresh_a11y_view = Some(view);
                 if self.panes.get(self.active).is_some_and(|pane| pane.view == view)
                     && let Some(pending) = self.riptide.pending_a11y.take()
                 {
