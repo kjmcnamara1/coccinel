@@ -131,7 +131,8 @@ pub fn format_tab_title(format: &str, tab: &TabSummary, total: usize) -> String 
     while let Some(open) = rest.find('{') {
         rendered.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('}') else {
+        // A stray `{` before a field, as in `a { {host}`, stays literal and the field still expands.
+        let Some(close) = after_open.find('}').filter(|&close| !after_open[..close].contains('{')) else {
             rendered.push('{');
             rest = after_open;
             continue;

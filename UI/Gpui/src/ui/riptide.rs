@@ -345,20 +345,30 @@ pub(super) fn resolve_open_url(config: &Config, raw: &str) -> String {
             default_page.to_owned()
         };
     }
+    if !trimmed.contains(char::is_whitespace)
+        && config.get_bool("url.open_base_url")
+        && let Some(template) = config.search_engines().and_then(|engines| engines.get(trimmed))
+        && let Some(base) = navigate_root_url(template)
+    {
+        return base;
+    }
     if let Some((prefix, query)) = trimmed.split_once(char::is_whitespace)
         && let Some(engines) = config.search_engines()
         && let Some(template) = engines.get(prefix)
     {
         return format_search_template(template, query.trim());
     }
-    if let Some(url) = input::url_from_text(trimmed) {
-        return url;
-    }
     let auto_search = config
         .get("url.auto_search")
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| "naive".to_owned());
-    if auto_search == "none" {
+    // `schemeless` searches all text that does not name its scheme, such as `example.com`.
+    if let Some(url) = input::url_from_text(trimmed)
+        && (auto_search != "schemeless" || url == trimmed)
+    {
+        return url;
+    }
+    if auto_search == "never" {
         return format!("https://{trimmed}");
     }
     if let Some(engines) = config.search_engines()
@@ -534,11 +544,16 @@ fn riptide_key_to_hub_event(key_name: &str) -> Option<crate::types::KeyEvent> {
     }
     let (code, code_point, should_insert_text) = match key.code {
         crate::modal::KeyCode::Char(ch) => (0u8, ch as u32, !key.modifiers.ctrl && !key.modifiers.alt),
-        crate::modal::KeyCode::Return => (0x01, b'\n' as u32, true),
-        crate::modal::KeyCode::Tab => (0x02, b'\t' as u32, false),
-        crate::modal::KeyCode::BackTab => (0x02, b'\t' as u32, false),
-        crate::modal::KeyCode::BackSpace => (0x03, 0, false),
-        crate::modal::KeyCode::Delete => (0x04, 0, false),
+        // Key codes are those of Web::UIEvents::KeyCode, as in `input::named_key`.
+        crate::modal::KeyCode::Return => (0x0d, b'\n' as u32, true),
+        crate::modal::KeyCode::Tab => (0x09, b'\t' as u32, false),
+        // `<S-Tab>` parses to BackTab without modifiers, but the page must still see Shift.
+        crate::modal::KeyCode::BackTab => {
+            modifiers |= input::MOD_SHIFT;
+            (0x09, b'\t' as u32, false)
+        }
+        crate::modal::KeyCode::BackSpace => (0x08, 0, false),
+        crate::modal::KeyCode::Delete => (0x2e, 0, false),
         crate::modal::KeyCode::Escape => (0x1b, 0, false),
         crate::modal::KeyCode::PageUp => (0x21, 0, false),
         crate::modal::KeyCode::PageDown => (0x22, 0, false),
@@ -549,8 +564,10 @@ fn riptide_key_to_hub_event(key_name: &str) -> Option<crate::types::KeyEvent> {
         crate::modal::KeyCode::Right => (0x27, 0, false),
         crate::modal::KeyCode::Down => (0x28, 0, false),
         crate::modal::KeyCode::Space => (0x20, b' ' as u32, !key.modifiers.ctrl && !key.modifiers.alt),
-        crate::modal::KeyCode::Insert => (0x2d, 0, false),
-        crate::modal::KeyCode::Function(n) => (0x70u8.saturating_add(n.saturating_sub(1)), 0, false),
+        crate::modal::KeyCode::Insert => (0x7e, 0, false),
+        crate::modal::KeyCode::Function(n @ 1..=12) => (0x70 + n - 1, 0, false),
+        crate::modal::KeyCode::Function(n @ 13..=19) => (0xb6 + n - 13, 0, false),
+        crate::modal::KeyCode::Function(_) => return None,
         crate::modal::KeyCode::Named(_) => return None,
     };
     Some(crate::types::KeyEvent {
@@ -611,22 +628,18 @@ fn navigate_root_url(url: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}/"))
 }
 
-fn incdec_url(url: &str, delta: i64) -> Option<String> {
-    let mut last_span: Option<(usize, usize)> = None;
-    let bytes = url.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            last_span = Some((start, i));
-        } else {
-            i += 1;
-        }
-    }
-    let (start, end) = last_span?;
+/// Adds `delta` to the last number in the URL parts that `segments` (`url.incdec_segments`) names.
+fn incdec_url(url: &str, delta: i64, segments: &[String]) -> Option<String> {
+    let (start, end) = url_segment_ranges(url)
+        .into_iter()
+        .filter(|(name, _)| segments.iter().any(|segment| segment == name))
+        .filter_map(|(_, range)| {
+            let part = &url[range.clone()];
+            let run_end = part.rfind(|c: char| c.is_ascii_digit())? + 1;
+            let run_start = part[..run_end].trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            Some((range.start + run_start, range.start + run_end))
+        })
+        .max()?;
     let value: i64 = url[start..end].parse().ok()?;
     let next = (value + delta).max(0);
     let width = end - start;
@@ -636,6 +649,32 @@ fn incdec_url(url: &str, delta: i64) -> Option<String> {
         next.to_string()
     };
     Some(format!("{}{formatted}{}", &url[..start], &url[end..]))
+}
+
+/// Splits a URL into the byte ranges of its host, port (with its colon), path, query and anchor.
+fn url_segment_ranges(url: &str) -> [(&'static str, std::ops::Range<usize>); 5] {
+    let authority_start = url.find("://").map_or(0, |index| index + 3);
+    let anchor_start = url.find('#').unwrap_or(url.len());
+    let query_start = url[..anchor_start].find('?').unwrap_or(anchor_start);
+    let path_start = url[authority_start..query_start]
+        .find('/')
+        .map_or(query_start, |index| authority_start + index);
+    let host_start = url[authority_start..path_start]
+        .rfind('@')
+        .map_or(authority_start, |index| authority_start + index + 1);
+    // A colon inside an IPv6 literal does not start the port.
+    let host_and_port = &url[host_start..path_start];
+    let port_start = host_and_port
+        .rfind(':')
+        .filter(|&index| !host_and_port[index..].contains(']'))
+        .map_or(path_start, |index| host_start + index);
+    [
+        ("host", host_start..port_start),
+        ("port", port_start..path_start),
+        ("path", path_start..query_start),
+        ("query", query_start..anchor_start),
+        ("anchor", anchor_start..url.len()),
+    ]
 }
 
 impl Shell {
@@ -2193,7 +2232,14 @@ impl Shell {
             }
             BrowserCommand::UrlIncDec { delta, target } => {
                 let url = self.active_url();
-                if let Some(next) = incdec_url(&url, delta) {
+                let segments = self
+                    .riptide
+                    .app
+                    .borrow()
+                    .config
+                    .get_string_list("url.incdec_segments")
+                    .to_vec();
+                if let Some(next) = incdec_url(&url, delta, &segments) {
                     self.open_url_with_target(&next, target, window, cx);
                 }
             }
@@ -4364,6 +4410,9 @@ impl Shell {
         }
     }
 }
+
+#[cfg(test)]
+mod riptide_tests;
 
 #[cfg(test)]
 mod tests {
