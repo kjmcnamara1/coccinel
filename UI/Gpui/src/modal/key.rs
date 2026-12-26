@@ -661,3 +661,6 @@ mod tests {
         assert_eq!(remap_key_with_map(&ctrl_bracket, &map), parse_key("<Escape>").unwrap());
     }
 }
+
+#[cfg(test)]
+mod key_tests;

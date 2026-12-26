@@ -713,3 +713,6 @@ mod tests {
         assert!(normal.iter().all(|b| b.mode == Mode::Normal));
     }
 }
+
+#[cfg(test)]
+mod keymap_tests;

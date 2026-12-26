@@ -263,3 +263,6 @@ mod tests {
         assert_eq!(search.prev(&cfg, url).unwrap().direction, SearchDirection::Forward);
     }
 }
+
+#[cfg(test)]
+mod search_tests;
