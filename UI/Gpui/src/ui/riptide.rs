@@ -327,6 +327,14 @@ pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptio
 }
 
 /// Resolves a user-supplied open target using configured search engines, `url.auto_search`, and `input`.
+/// Splits a command line text into its sigil (`:`, `/` or `?`, `:` if missing) and the text after it.
+fn split_command_sigil(text: &str) -> (&str, &str) {
+    match text.chars().next() {
+        Some(sigil @ (':' | '/' | '?')) => text.split_at(sigil.len_utf8()),
+        _ => (":", text),
+    }
+}
+
 pub(super) fn resolve_open_url(config: &Config, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1244,12 +1252,7 @@ impl Shell {
                 false
             }
             ModalOutcome::EnterCommand { prefix } => {
-                let (is_search, backward) = match prefix.as_str() {
-                    "/" => (true, false),
-                    "?" => (true, true),
-                    _ => (false, false),
-                };
-                self.open_command_overlay(&prefix, "", is_search, backward, window, cx);
+                self.open_command_overlay_with_text(&prefix, window, cx);
                 false
             }
             ModalOutcome::CommandChanged { text, .. } => {
@@ -1432,6 +1435,17 @@ impl Shell {
         }
         self.emit_lua_event(LuaEvent::Command, before_fields, window, cx);
         cx.notify();
+    }
+
+    /// Opens the overlay for a text such as `:open ` or `/fox`, whose sigil becomes the prefix label.
+    fn open_command_overlay_with_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (prefix, initial) = split_command_sigil(text);
+        let (is_search, backward) = match prefix {
+            "/" => (true, false),
+            "?" => (true, true),
+            _ => (false, false),
+        };
+        self.open_command_overlay(prefix, initial, is_search, backward, window, cx);
     }
 
     fn open_command_overlay(
@@ -3174,7 +3188,7 @@ impl Shell {
                 } else {
                     text
                 };
-                self.open_command_overlay(":", &initial, false, false, window, cx);
+                self.open_command_overlay_with_text(&initial, window, cx);
             }
             BrowserCommand::CompletionFocus { next, mark } => {
                 self.move_command_completion(next, mark, cx);
@@ -4366,6 +4380,16 @@ mod tests {
         fs::create_dir_all(dir.join("config")).unwrap();
         fs::create_dir_all(dir.join("data")).unwrap();
         dir
+    }
+
+    #[test]
+    fn command_text_from_bindings_keeps_the_command_in_the_field() {
+        // `o` is bound to `cmd-set-text -s :open`, whose text must stay editable, not become the label.
+        assert_eq!(split_command_sigil(":open "), (":", "open "));
+        assert_eq!(split_command_sigil(":"), (":", ""));
+        assert_eq!(split_command_sigil("/fox"), ("/", "fox"));
+        assert_eq!(split_command_sigil("?"), ("?", ""));
+        assert_eq!(split_command_sigil("open "), (":", "open "));
     }
 
     #[test]

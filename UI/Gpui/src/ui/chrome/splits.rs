@@ -599,7 +599,6 @@ fn render_single_pane_container<S: 'static>(
         .relative()
         .size_full()
         .overflow_hidden()
-        .bg(color(theme.page_bg))
         .when(!is_active && multiple, |el| {
             el.on_mouse_down(
                 MouseButton::Left,

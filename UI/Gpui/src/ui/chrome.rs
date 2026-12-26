@@ -255,12 +255,10 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(color(theme.page_bg))
+        // No background or rounding: the page surface lies under this window and shows through here.
         .when(inset > 0.0, |el| {
-            el.rounded(px(10.0))
-                .border_1()
-                .border_color(color(theme.frame_border))
-                .shadow_sm()
+            // No shadow either: it would darken the clear page area.
+            el.border_1().border_color(color(theme.frame_border))
         })
         .child(split_area);
 
@@ -289,7 +287,17 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .flex_col()
         .min_w_0()
         .min_h_0()
-        .child(div().flex().flex_1().min_w_0().min_h_0().p(px(inset)).child(page_frame))
+        .child(
+            // The inset is a border, not padding, so that it is painted while the page area stays clear.
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .border(px(inset))
+                .border_color(color(theme.window_bg))
+                .child(page_frame),
+        )
         .children(bottom_panels);
 
     let show_left_sidebar = show_tabs && model.config.tab_position == TabPosition::Left;
@@ -387,7 +395,6 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .flex_col()
         .size_full()
         .overflow_hidden()
-        .bg(color(theme.window_bg))
         .font_family(theme.font_family.clone())
         .text_size(px(ui_font_size(theme)))
         .text_color(color(theme.text))
