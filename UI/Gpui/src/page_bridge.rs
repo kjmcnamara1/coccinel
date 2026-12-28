@@ -35,8 +35,8 @@ pub use hints::{
 };
 pub use scroll::{
     KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RIGHT, KEY_UP, ScrollConfig,
-    ScrollDirection, ScrollKey, ScrollPlan, ScrollStep, key_press_events, scroll_direction, scroll_key, scroll_page,
-    scroll_px, scroll_to_perc, wheel_scroll_steps,
+    ScrollDirection, ScrollKey, ScrollPlan, ScrollStep, blend_scroll_deltas, key_press_events, scroll_direction,
+    scroll_key, scroll_page, scroll_px, scroll_to_perc, wheel_scroll_steps,
 };
 pub use settings_sync::{EngineSettingsPatch, EngineSettingsSync, canonicalize_host};
 

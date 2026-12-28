@@ -267,6 +267,43 @@ fn dict_entries_must_be_scalars() {
 }
 
 #[test]
+fn structured_url_searchengines_tables_parse_and_render() {
+    let toml_text = r#"
+[url.searchengines]
+DEFAULT = "https://search.brave.com/search?q=$s"
+
+[url.searchengines.Google]
+keywords = ["g", "goog"]
+url = "https://www.google.com/search?q=$s"
+blank = "https://www.google.com"
+
+[url.searchengines.Arch]
+keywords = "a"
+url = "https://archlinux.org/packages/?q=$s"
+"#;
+    let layer = parse_config_toml(toml_text).unwrap();
+    assert!(layer.warnings.is_empty(), "{:?}", layer.warnings);
+    assert_eq!(layer.search_engines.len(), 3);
+    let default_e = layer.search_engines.iter().find(|e| e.name == "DEFAULT").unwrap();
+    assert_eq!(default_e.keywords, ["DEFAULT"]);
+    let google = layer.search_engines.iter().find(|e| e.name == "Google").unwrap();
+    assert_eq!(google.keywords, ["g", "goog"]);
+    assert_eq!(google.blank.as_deref(), Some("https://www.google.com"));
+    let arch = layer.search_engines.iter().find(|e| e.name == "Arch").unwrap();
+    assert_eq!(arch.keywords, ["a"]);
+
+    let rendered = render_toml_layer_with_engines(
+        "",
+        &BTreeMap::new(),
+        &layer.search_engines,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    let reparsed = parse_config_toml(&rendered).unwrap();
+    assert_eq!(reparsed.search_engines, layer.search_engines);
+}
+
+#[test]
 fn per_domain_sections_collect_validated_overrides_per_pattern() {
     let layer = parse_config_toml(
         "[per_domain.\"*.example.com\"]\n\"content.javascript.enabled\" = false\n\
@@ -361,7 +398,7 @@ fn load_toml_file_returns_none_for_missing_file_and_errors_on_bad_syntax() {
 // Rendering
 
 #[test]
-fn render_writes_header_then_sorted_quoted_settings() {
+fn render_writes_header_then_nested_unquoted_tables() {
     let mut settings = BTreeMap::new();
     settings.insert("tabs.width".to_owned(), SettingValue::Int(300));
     settings.insert("hints.chars".to_owned(), string("asdf"));
@@ -376,10 +413,13 @@ fn render_writes_header_then_sorted_quoted_settings() {
     assert_eq!(
         body,
         [
-            "\"hints.chars\" = \"asdf\"",
-            "\"hints.uppercase\" = true",
-            "\"tabs.width\" = 300",
-            "\"url.start_pages\" = [\"https://a.test\"]",
+            "[hints]",
+            "chars = \"asdf\"",
+            "uppercase = true",
+            "[tabs]",
+            "width = 300",
+            "[url]",
+            "start_pages = [\"https://a.test\"]",
         ]
     );
 }

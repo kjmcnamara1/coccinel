@@ -851,7 +851,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "content.blocking.adblock.lists",
         r#"StringList"#,
-        r#"StringList(["https://easylist.to/easylist/easylist.txt", "https://easylist.to/easylist/easyprivacy.txt", "https://ublockorigin.github.io/uAssets/filters/filters.min.txt", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt"])"#,
+        r#"StringList(["https://easylist.to/easylist/easylist.txt", "https://easylist.to/easylist/easyprivacy.txt", "https://ublockorigin.github.io/uAssets/filters/filters.min.txt", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt", "https://ublockorigin.github.io/uAssets/filters/privacy.min.txt", "https://ublockorigin.github.io/uAssets/filters/unbreak.min.txt"])"#,
         "None",
         "None",
     ),
@@ -1677,6 +1677,12 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
     ),
     ("tabs.tooltips", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    ("tabs.tooltips.max_width", r#"Int"#, r#"Int(280)"#, "Some(120)", "None"),
+    ("tabs.tooltips.show_memory", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    ("tabs.tooltips.show_preview", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    ("tabs.tooltips.show_status", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    ("tabs.tooltips.show_title", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    ("tabs.tooltips.show_url", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
     ("tabs.undo_stack_size", r#"Int"#, r#"Int(100)"#, "Some(-1)", "None"),
     ("tabs.width", r#"Int"#, r#"Int(220)"#, "Some(1)", "None"),
     ("tabs.wrap", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
@@ -1724,7 +1730,6 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
         "None",
     ),
-    ("url.open_base_url", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
     ("url.searchengines", r#"StringMap"#, r#"StringMap({})"#, "None", "None"),
     ("url.start_pages", r#"StringList"#, r#"StringList([])"#, "None", "None"),
     (
@@ -1757,6 +1762,7 @@ fn settings_without_effect_are_settings() {
     for name in NO_EFFECT_YET {
         assert!(setting_meta(name).is_some(), "{name} is not a setting");
     }
-    assert!(!has_effect("confirm_quit"));
+    assert!(has_effect("confirm_quit"));
+    assert!(!has_effect("content.proxy"));
     assert!(has_effect("fonts.hints"));
 }

@@ -266,7 +266,7 @@ fn successive_full_patches_send_only_differences_and_nulls_for_removals() {
     let patch = sync.build_full_patch(&config, &BTreeMap::new());
     assert_eq!(
         json_of(&patch),
-        json!({ "contentBlockers": Value::Null, "content": { "forceDarkPerHost": Value::Null } })
+        json!({ "contentBlockers": Value::Null, "backgroundNetworking": Value::Null, "content": { "forceDarkPerHost": Value::Null } })
     );
 }
 
@@ -463,6 +463,22 @@ fn filter_lists_turn_on_the_engine_lists_and_subscribe_to_others() {
         json!("https://ublockorigin.github.io/uAssets/filters/filters.min.txt")
     );
     assert!(custom[0]["identifier"].as_str().unwrap().starts_with("list-"));
+}
+
+#[test]
+fn enabling_content_blocking_enables_filter_list_updates() {
+    let mut sync = EngineSettingsSync::new();
+    let patch = sync.build_single_setting_patch("content.blocking.enabled", &b(true), None, false);
+    assert_eq!(
+        json_of(&patch),
+        json!({
+            "contentBlockers": { "enabled": true },
+            "backgroundNetworking": {
+                "enabled": true,
+                "features": { "contentBlockerSubscriptionUpdates": true },
+            },
+        })
+    );
 }
 
 #[test]

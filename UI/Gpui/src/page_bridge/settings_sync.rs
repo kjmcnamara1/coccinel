@@ -239,6 +239,15 @@ impl EngineSettingsSync {
 
         if let Some(enabled) = config.get("content.blocking.enabled").and_then(|v| v.as_bool()) {
             insert_nested(&mut target, "contentBlockers", "enabled", json!(enabled));
+            if enabled {
+                insert_nested(&mut target, "backgroundNetworking", "enabled", json!(true));
+                insert_nested(
+                    &mut target,
+                    "backgroundNetworking",
+                    "features",
+                    json!({ "contentBlockerSubscriptionUpdates": true }),
+                );
+            }
         }
         if let Some(rules) = config.get("content.blocking.adblock.rules")
             && let Some(list) = rules.as_string_list()
@@ -290,6 +299,16 @@ impl EngineSettingsSync {
         }
         if let Some(policy) = config.get("content.autoplay").and_then(|v| map_autoplay_policy(&v)) {
             insert_nested(&mut target, "autoplay", "policy", json!(policy));
+        }
+        if config.get("tabs.tooltips").and_then(|v| v.as_bool()) == Some(true)
+            && config.get("tabs.tooltips.show_memory").and_then(|v| v.as_bool()) == Some(true)
+        {
+            insert_nested(
+                &mut target,
+                "configVariables",
+                "debug.ui.show_tab_performance_monitor",
+                json!(true),
+            );
         }
 
         let diff = diff_objects(&self.last_json, &target);
@@ -347,6 +366,13 @@ impl EngineSettingsSync {
                 if let Some(enabled) = parse_bool_setting(value) {
                     insert_nested(&mut changes, "contentBlockers", "enabled", json!(enabled));
                     insert_nested(&mut self.last_json, "contentBlockers", "enabled", json!(enabled));
+                    if enabled {
+                        let features = json!({ "contentBlockerSubscriptionUpdates": true });
+                        insert_nested(&mut changes, "backgroundNetworking", "enabled", json!(true));
+                        insert_nested(&mut self.last_json, "backgroundNetworking", "enabled", json!(true));
+                        insert_nested(&mut changes, "backgroundNetworking", "features", features.clone());
+                        insert_nested(&mut self.last_json, "backgroundNetworking", "features", features);
+                    }
                 }
             }
             name if pattern.is_none() && PLAIN_ENGINE_SETTINGS.contains(&name) => {
@@ -541,6 +567,10 @@ mod tests {
                 "contentBlockers": {
                     "enabled": true,
                     "disabledSites": ["example.com"],
+                },
+                "backgroundNetworking": {
+                    "enabled": true,
+                    "features": { "contentBlockerSubscriptionUpdates": true },
                 },
                 "content": {
                     "enableForceDark": true,

@@ -360,6 +360,7 @@ pub fn render_statusbar<S: 'static>(
     is_private: bool,
     position: StatusbarPosition,
     widgets: &[String],
+    padding: (f32, f32, f32, f32),
     data: &StatusbarData,
     location: Option<(&Entity<TextField>, Option<LocationBounds>)>,
     theme: &ResolvedTheme,
@@ -466,8 +467,11 @@ pub fn render_statusbar<S: 'static>(
         .flex_none()
         .items_center()
         .gap(px(10.0))
-        .h(px(26.0))
-        .px(px(6.0))
+        .min_h(px(26.0))
+        .pt(px(padding.0))
+        .pr(px(padding.1))
+        .pb(px(padding.2))
+        .pl(px(padding.3))
         .w_full()
         .overflow_hidden()
         .bg(color(theme.tab_bar_bg))

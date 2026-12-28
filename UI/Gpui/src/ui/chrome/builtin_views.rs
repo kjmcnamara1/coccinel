@@ -459,8 +459,13 @@ fn setting_row(entry: &SettingEntry) -> Row {
         anchor(&entry.name),
         escape(&entry.name)
     );
+    let control_class = if matches!(entry.control, SettingControl::List | SettingControl::Map) {
+        "control has-textarea"
+    } else {
+        "control"
+    };
     row.tail = format!(
-        "<div class=\"control\">{control}<button class=\"reset\" title=\"Reset to the default\">Reset</button></div>\
+        "<div class=\"{control_class}\">{control}<button class=\"reset\" title=\"Reset to the default\">Reset</button></div>\
          <div class=\"error\"></div>"
     );
     row
@@ -564,8 +569,8 @@ header{position:sticky;top:0;z-index:2;height:var(--header);padding:0 28px;backg
 h1{margin:0;font-size:18px;font-weight:600;flex:none}
 #filter{flex:1;min-width:0}
 #count{flex:none;color:var(--muted);font-size:12px}
-.toggle{flex:none;display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px;white-space:nowrap;cursor:pointer}
-.toggle input{margin:0;accent-color:var(--accent)}
+.toggle{flex:none;display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;white-space:nowrap;cursor:pointer}
+.toggle label{cursor:pointer}
 .tabs{display:flex;gap:2px;height:calc(var(--header) - 53px);max-width:1180px;margin:0 auto;overflow-x:auto;scrollbar-width:none}
 .tabs a{flex:none;display:flex;align-items:center;padding:0 12px;color:var(--muted);white-space:nowrap;border-bottom:2px solid transparent}
 .tabs a:hover{color:var(--fg)}
@@ -590,10 +595,11 @@ section:first-child h2{margin-top:0}
 [data-modified] .title::after{content:" modified";color:var(--yellow);font-size:11px}
 [data-inert] .title::before{content:"no effect yet ";color:var(--muted);font-size:11px;border:1px solid var(--surface2);border-radius:3px;padding:0 4px;margin-right:6px}
 .control{flex:0 1 380px;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.control.has-textarea{flex:0 1 auto;min-width:min(380px,100%);max-width:100%}
 .error{flex-basis:100%;color:var(--red);font-size:12px}
 .error:empty{display:none}
 input[type=text],input[type=number],input[type=search],select,textarea{width:100%;min-width:0;padding:5px 8px;border:1px solid var(--surface3);border-radius:4px;background:var(--bg);color:var(--fg);font:13px ui-monospace,monospace}
-textarea{resize:vertical}
+textarea{resize:both;max-width:100%}
 input:focus,select:focus,textarea:focus,button:focus{outline:1px solid var(--accent);outline-offset:1px}
 button{flex:none;padding:4px 10px;border:1px solid var(--surface3);border-radius:4px;background:var(--surface);color:var(--fg);font:inherit;font-size:12px;cursor:pointer}
 button:hover{background:var(--surface2)}
@@ -624,8 +630,10 @@ const valueOf = (row) => {
   case "radio": { const checked = row.querySelector("input:checked"); return checked ? checked.value : ""; }
   case "list": return JSON.stringify(lines(control(row).value));
   case "map": {
+    const raw = control(row).value;
+    if (row.dataset.name === "url.searchengines") return raw;
     const map = {};
-    for (const line of lines(control(row).value)) {
+    for (const line of lines(raw)) {
       const at = line.indexOf(" = ");
       if (at < 0) map[line] = ""; else map[line.slice(0, at).trim()] = line.slice(at + 3).trim();
     }
@@ -643,11 +651,12 @@ const show = (row, value) => {
   const swatch = row.querySelector(".swatch");
   if (swatch) swatch.style.background = value;
 };
+const isChangedOnly = () => changedOnly !== null && changedOnly.getAttribute("aria-checked") === "true";
 const settle = (row, answer) => {
   row.querySelector(".error").textContent = answer.ok ? "" : answer.error;
   if (!answer.ok) return;
   if (answer.modified) row.setAttribute("data-modified", ""); else row.removeAttribute("data-modified");
-  if (changedOnly && changedOnly.checked) refilter();
+  if (isChangedOnly()) refilter();
   if (typeof answer.value === "string") show(row, answer.value);
   if (answer.css) document.documentElement.style.cssText = answer.css;
 };
@@ -685,7 +694,7 @@ const sections = [...document.querySelectorAll("section")].map((section) => ({
 const total = sections.reduce((sum, section) => sum + section.rows.length, 0);
 const refilter = () => {
   const words = filter.value.toLowerCase().split(/\s+/).filter((word) => word.length > 0);
-  const onlyChanged = changedOnly !== null && changedOnly.checked;
+  const onlyChanged = isChangedOnly();
   let shown = 0;
   for (const group of sections) {
     let any = false;
@@ -704,7 +713,10 @@ const refilter = () => {
 };
 let pending = 0;
 filter.addEventListener("input", () => { if (!pending) pending = requestAnimationFrame(() => { pending = 0; refilter(); }); });
-if (changedOnly) changedOnly.addEventListener("change", refilter);
+if (changedOnly) changedOnly.addEventListener("click", () => {
+  changedOnly.setAttribute("aria-checked", isChangedOnly() ? "false" : "true");
+  refilter();
+});
 refilter();
 "##;
 
@@ -755,7 +767,8 @@ pub fn render_page(
     let header_button = match view {
         BuiltinView::Messages if !data.messages.is_empty() => "<button data-op=\"clear-messages\">Clear</button>",
         BuiltinView::Settings => {
-            "<label class=\"toggle\"><input id=\"changed\" type=\"checkbox\"> Changed only</label>"
+            "<div class=\"toggle\"><button id=\"changed\" class=\"switch\" role=\"switch\" aria-checked=\"false\" \
+             aria-label=\"Changed only\"><span></span></button><label for=\"changed\">Changed only</label></div>"
         }
         _ => "",
     };

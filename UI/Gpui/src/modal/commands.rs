@@ -194,6 +194,7 @@ pub enum BrowserCommand {
         name: Option<String>,
     },
     ToggleCompact,
+    ToggleSidebarCollapsed,
     WindowNew {
         url: Option<String>,
         private: bool,
@@ -1302,7 +1303,8 @@ impl CommandRegistry {
             "workspace-new" => BrowserCommand::WorkspaceNew {
                 name: (!args.is_empty()).then(|| args.join(" ")),
             },
-            "toggle-compact" => BrowserCommand::ToggleCompact,
+            "toggle-compact" | "tab-bar-toggle" => BrowserCommand::ToggleCompact,
+            "sidebar-collapse" | "tab-bar-collapse" => BrowserCommand::ToggleSidebarCollapsed,
             "window-new" => {
                 let flags = parse_flags(args)?;
                 let url = (!flags.positional.is_empty()).then(|| flags.positional.join(" "));
@@ -1940,7 +1942,20 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
             &[],
         ),
         CommandMeta::builtin("workspace-new", "Create a workspace", ":workspace-new [name]", &[]),
-        CommandMeta::builtin("toggle-compact", "Toggle compact sidebar mode", ":toggle-compact", &[]),
+        CommandMeta::builtin("toggle-compact", "Toggle hiding the tab bar", ":toggle-compact", &[]),
+        CommandMeta::builtin("tab-bar-toggle", "Toggle hiding the tab bar", ":tab-bar-toggle", &[]),
+        CommandMeta::builtin(
+            "sidebar-collapse",
+            "Toggle collapsing the vertical tab bar",
+            ":sidebar-collapse",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "tab-bar-collapse",
+            "Toggle collapsing the vertical tab bar",
+            ":tab-bar-collapse",
+            &[],
+        ),
         CommandMeta::builtin(
             "window-new",
             "Open a new browser window",

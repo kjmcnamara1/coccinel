@@ -81,11 +81,16 @@ pub fn run() -> anyhow::Result<()> {
             .as_ref()
             .map_or(HubProfile::Temporary, |dir| HubProfile::Path(dir.join("profile")))
     };
-    let (extra_arguments, ublock_download) = {
+    let (extra_arguments, ublock_download, lists_download) = {
         let app = app.borrow();
         let mut arguments = extensions::hub_arguments(&app.config);
+        arguments.extend(extensions::filter_list_hub_arguments(&app.config));
         arguments.extend(cli.extra_hub_args.iter().cloned());
-        (arguments, extensions::download_ublock_origin_if_missing(&app.config))
+        (
+            arguments,
+            extensions::download_ublock_origin_if_missing(&app.config),
+            extensions::download_filter_lists_if_stale(&app.config),
+        )
     };
     let hub_config = HubConfig {
         hub_path,
@@ -114,6 +119,18 @@ pub fn run() -> anyhow::Result<()> {
                         Shell::tell_all(
                             cx,
                             "uBlock Origin is downloaded and blocks ads from the next start of the browser",
+                        );
+                    }
+                })
+                .detach();
+            }
+            if let Some(download) = lists_download {
+                cx.spawn(async move |cx| {
+                    let count = cx.background_spawn(async move { download.join().unwrap_or(0) }).await;
+                    if count > 0 {
+                        Shell::tell_all(
+                            cx,
+                            "Adblock filter lists are updated and apply from the next start of the browser",
                         );
                     }
                 })
@@ -262,6 +279,28 @@ impl Shell {
     }
 
     fn quit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let conditions = self
+            .riptide
+            .app
+            .borrow()
+            .config
+            .get_string_list("confirm_quit")
+            .to_vec();
+        let needs_confirm = conditions.iter().any(|cond| match cond.as_str() {
+            "always" => true,
+            "multiple-tabs" => self.panes.len() > 1,
+            "downloads" => self.downloads_summary().is_some(),
+            _ => false,
+        });
+        if needs_confirm {
+            self.push_status_message(
+                crate::contract::MessageLevel::Warning,
+                "quit",
+                "Quit confirmation required; use :quit! to exit",
+            );
+            cx.notify();
+            return;
+        }
         cx.quit();
     }
 }
@@ -270,11 +309,37 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(active) = self.panes.get(self.active) {
             let state = &active.state;
-            window.set_window_title(if state.title.is_empty() {
-                &state.url
-            } else {
-                &state.title
-            });
+            let (title_format, tab_summary, total) = {
+                let fmt = self
+                    .riptide
+                    .app
+                    .borrow()
+                    .config
+                    .window_title_format()
+                    .replace("{title_sep}", " — ");
+                let summary = crate::contract::TabSummary {
+                    index: self.active,
+                    view: active.view,
+                    title: state.title.clone(),
+                    url: state.url.clone(),
+                    is_active: true,
+                    is_pinned: active.is_pinned,
+                    is_loading: state.is_loading,
+                    is_muted: active.is_muted,
+                    is_playing_audio: active.is_playing_audio,
+                    is_private: self.is_private,
+                    has_error: false,
+                    is_asking: false,
+                    blocked_count: 0,
+                    zoom_percent: (state.zoom_level * 100.0).round() as u32,
+                    memory_bytes: active.memory_bytes,
+                    workspace_id: active.workspace_id,
+                    favicon: None,
+                };
+                (fmt, summary, self.panes.len().max(1))
+            };
+            let title = chrome::format_tab_title(&title_format, &tab_summary, total);
+            window.set_window_title(&title);
         } else {
             return div()
                 .relative()

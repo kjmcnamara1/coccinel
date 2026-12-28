@@ -54,6 +54,7 @@ use crate::ui::inspector::Request as InspectorRequest;
 use crate::ui::keys::{
     CommandConfirm, CommandDismiss, CommandHistoryNext, CommandHistoryPrev, CommandNext, CommandPrev,
     CommandToggleMark, Confirm, Dismiss, InputConfirm, InputDismiss, Next, Previous, ToggleCompact,
+    ToggleSidebarCollapsed,
 };
 use crate::ui::text_field::TextField;
 
@@ -410,10 +411,12 @@ pub(super) fn resolve_open_url(config: &Config, raw: &str) -> String {
         };
     }
     if !trimmed.contains(char::is_whitespace)
-        && config.get_bool("url.open_base_url")
-        && let Some(base) = config.search_engine(trimmed).and_then(|engine| engine.base_url())
+        && let Some(blank) = config
+            .search_engine(trimmed)
+            .and_then(|engine| engine.blank)
+            .filter(|blank| !blank.trim().is_empty())
     {
-        return base;
+        return blank;
     }
     if let Some((prefix, query)) = trimmed.split_once(char::is_whitespace)
         && let Some(engine) = config.search_engine(prefix)
@@ -476,6 +479,7 @@ pub(super) struct RiptideState {
     pub(super) modal: ModalEngine,
     pub(super) page_bridge: PageBridgeState,
     pub(super) favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
+    pub(super) preview_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub(super) split_root: Option<SplitNode>,
     /// The browser page whose request is being answered.
     answering_view: Option<ViewId>,
@@ -496,7 +500,7 @@ pub(super) struct RiptideState {
     command_is_search: bool,
     command_search_backward: bool,
     completion_state: CompletionState,
-    suppress_completion_refresh: bool,
+    last_command_text: String,
     _command_sub: Option<Subscription>,
 
     status_message: Option<(StatusMessage, Option<Instant>)>,
@@ -508,6 +512,7 @@ pub(super) struct RiptideState {
     file_picker: Option<FilePickerOverlay>,
 
     active_scroll_steps: Vec<(Instant, ViewId, MouseEvent)>,
+    scroll_pump_active: bool,
     forwarded_keys: HashSet<String>,
     last_url: String,
     active_hint_request_id: Option<u64>,
@@ -527,6 +532,7 @@ impl RiptideState {
             modal,
             page_bridge: PageBridgeState::new(),
             favicon_cache: BTreeMap::new(),
+            preview_cache: BTreeMap::new(),
             split_root: None,
             answering_view: None,
             shown_view: 0,
@@ -549,7 +555,7 @@ impl RiptideState {
             command_is_search: false,
             command_search_backward: false,
             completion_state: CompletionState::default(),
-            suppress_completion_refresh: false,
+            last_command_text: String::new(),
             _command_sub: None,
             status_message: None,
             floats: Vec::new(),
@@ -559,6 +565,7 @@ impl RiptideState {
             input_field: None,
             file_picker: None,
             active_scroll_steps: Vec::new(),
+            scroll_pump_active: false,
             forwarded_keys: HashSet::new(),
             last_url: String::new(),
             active_hint_request_id: None,
@@ -722,6 +729,11 @@ impl Shell {
     pub(super) fn on_riptide_actions(&self, root: Div, cx: &Context<Self>) -> Div {
         root.on_action(cx.listener(|shell, _: &ToggleCompact, window, cx| {
             shell.riptide.compact = !shell.riptide.compact;
+            shell.sync_views(window);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|shell, _: &ToggleSidebarCollapsed, window, cx| {
+            shell.riptide.sidebar_collapsed = !shell.riptide.sidebar_collapsed;
             shell.sync_views(window);
             cx.notify();
         }))
@@ -1028,21 +1040,7 @@ impl Shell {
         let mut dirty = false;
 
         // Flush scheduled smooth-scroll wheel steps.
-        if !self.riptide.active_scroll_steps.is_empty() {
-            let mut due = Vec::new();
-            let mut remaining = Vec::new();
-            for step in self.riptide.active_scroll_steps.drain(..) {
-                if step.0 <= now {
-                    due.push(step);
-                } else {
-                    remaining.push(step);
-                }
-            }
-            self.riptide.active_scroll_steps = remaining;
-            for (_, view, event) in due {
-                self.hub.mouse_event(view, &event);
-            }
-        }
+        self.flush_scroll_steps(now);
 
         // Tick modal partial-key / keyhint timeout.
         let url = self.active_url();
@@ -1489,6 +1487,7 @@ impl Shell {
             self.riptide.command_field = None;
             self.riptide._command_sub = None;
             self.riptide.completion_state.set_items(Vec::new());
+            self.riptide.last_command_text.clear();
             self.riptide.command_is_search = false;
         }
         if to == Mode::Caret && !self.riptide.page_bridge.caret.is_active() {
@@ -1573,9 +1572,6 @@ impl Shell {
         });
         let focus = field.read(cx).focus.clone();
         let sub = cx.observe(&field, |shell, field, cx| {
-            if shell.riptide.suppress_completion_refresh {
-                return;
-            }
             let text = field.read(cx).text.clone();
             if shell.riptide.command_is_search {
                 let url = shell.active_url();
@@ -1599,6 +1595,12 @@ impl Shell {
                     shell.with_active_view(|hub, view| hub.find_in_page(view, &text));
                 }
             } else {
+                // GPUI delivers observer callbacks asynchronously after sync_command_field_text returns,
+                // so skip refreshes when the field matches the last programmatic or refreshed text.
+                if text == shell.riptide.last_command_text {
+                    return;
+                }
+                shell.riptide.last_command_text = text.clone();
                 let cursor = text.len();
                 shell.riptide.modal.set_command_text(text.clone(), cursor);
                 shell.refresh_command_completions(&text);
@@ -1608,6 +1610,7 @@ impl Shell {
         self.riptide.command_prefix = prefix.to_owned();
         self.riptide.command_is_search = is_search;
         self.riptide.command_search_backward = backward;
+        self.riptide.last_command_text = initial.to_owned();
         self.riptide.command_field = Some(field);
         self.riptide._command_sub = Some(sub);
         if self.riptide.modal.mode() != Mode::Command {
@@ -1626,10 +1629,9 @@ impl Shell {
 
     fn sync_command_field_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(field) = self.riptide.command_field.clone() {
-            self.riptide.suppress_completion_refresh = true;
+            self.riptide.last_command_text = text.to_owned();
             let len = text.len();
             field.update(cx, |field, cx| field.set_text(text.to_owned(), len..len, cx));
-            self.riptide.suppress_completion_refresh = false;
         }
     }
 
@@ -1637,6 +1639,7 @@ impl Shell {
         self.riptide.command_field = None;
         self.riptide._command_sub = None;
         self.riptide.command_is_search = false;
+        self.riptide.last_command_text.clear();
         self.riptide.completion_state.set_items(Vec::new());
         if self.riptide.modal.mode() == Mode::Command {
             let _ = self.riptide.modal.leave_mode();
@@ -1770,7 +1773,16 @@ impl Shell {
 
     fn refresh_command_completions(&mut self, input: &str) {
         let url = self.active_url();
-        let history = self.history_entries_for_completion(200);
+        let history_limit = {
+            let max_items = self
+                .riptide
+                .app
+                .borrow()
+                .config
+                .get_int("completion.web_history.max_items");
+            if max_items < 0 { 1000 } else { max_items as usize }
+        };
+        let history = self.history_entries_for_completion(history_limit);
         let bookmarks = self.bookmarks_for_completion();
         let tabs = self.tabs_by_recent_use();
         let commands = self.riptide.modal.commands().all_commands();
@@ -2236,45 +2248,123 @@ impl Shell {
         }
     }
 
-    fn execute_scroll_plan(&mut self, plan: ScrollPlan) {
+    fn flush_scroll_steps(&mut self, now: Instant) -> bool {
+        if self.riptide.active_scroll_steps.is_empty() {
+            return false;
+        }
+        let mut due = Vec::new();
+        let mut remaining = Vec::new();
+        for step in self.riptide.active_scroll_steps.drain(..) {
+            if step.0 <= now {
+                due.push(step);
+            } else {
+                remaining.push(step);
+            }
+        }
+        self.riptide.active_scroll_steps = remaining;
+        for (_, view, event) in due {
+            self.hub.mouse_event(view, &event);
+        }
+        !self.riptide.active_scroll_steps.is_empty()
+    }
+
+    fn ensure_scroll_pump(&mut self, cx: &mut Context<Self>) {
+        if self.riptide.scroll_pump_active || self.riptide.active_scroll_steps.is_empty() {
+            return;
+        }
+        self.riptide.scroll_pump_active = true;
+        cx.spawn(async move |shell, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                let keep_going = shell
+                    .update(cx, |shell, _| {
+                        let more = shell.flush_scroll_steps(Instant::now());
+                        if !more {
+                            shell.riptide.scroll_pump_active = false;
+                        }
+                        more
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn schedule_wheel_steps(
+        &mut self,
+        view: ViewId,
+        steps: Vec<crate::page_bridge::ScrollStep>,
+        cx: &mut Context<Self>,
+    ) {
+        if steps.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        // Smoothly blend with any in-flight scroll for this view (accumulate same direction, cancel reversal).
+        let (mut rem_x, mut rem_y) = (0.0, 0.0);
+        let mut keep = Vec::with_capacity(self.riptide.active_scroll_steps.len());
+        for step in self.riptide.active_scroll_steps.drain(..) {
+            if step.1 == view {
+                rem_x += step.2.wheel_delta_x;
+                rem_y += step.2.wheel_delta_y;
+            } else {
+                keep.push(step);
+            }
+        }
+        self.riptide.active_scroll_steps = keep;
+        let final_steps = if rem_x != 0.0 || rem_y != 0.0 {
+            let new_x: f64 = steps.iter().map(|s| s.event.wheel_delta_x).sum();
+            let new_y: f64 = steps.iter().map(|s| s.event.wheel_delta_y).sum();
+            let (total_x, total_y) = crate::page_bridge::blend_scroll_deltas(rem_x, rem_y, new_x, new_y);
+            let anchor = (steps[0].event.x, steps[0].event.y);
+            let cfg = if steps.len() > 1 {
+                ScrollConfig {
+                    smooth: true,
+                    smooth_steps: steps.len(),
+                    step_interval_ms: steps[1].delay_ms.saturating_sub(steps[0].delay_ms).max(1),
+                    ..ScrollConfig::default()
+                }
+            } else {
+                ScrollConfig {
+                    smooth: false,
+                    ..ScrollConfig::default()
+                }
+            };
+            crate::page_bridge::wheel_scroll_steps(total_x, total_y, anchor, cfg)
+        } else {
+            steps
+        };
+        for step in final_steps {
+            if step.delay_ms == 0 {
+                self.hub.mouse_event(view, &step.event);
+            } else {
+                self.riptide
+                    .active_scroll_steps
+                    .push((now + Duration::from_millis(step.delay_ms), view, step.event));
+            }
+        }
+        self.ensure_scroll_pump(cx);
+    }
+
+    fn execute_scroll_plan(&mut self, plan: ScrollPlan, cx: &mut Context<Self>) {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
-        let now = Instant::now();
         match plan {
             ScrollPlan::Keys(keys) => {
                 for key in keys {
                     self.hub.key_event(view, &key);
                 }
             }
-            ScrollPlan::Wheel(steps) => {
-                for step in steps {
-                    if step.delay_ms == 0 {
-                        self.hub.mouse_event(view, &step.event);
-                    } else {
-                        self.riptide.active_scroll_steps.push((
-                            now + Duration::from_millis(step.delay_ms),
-                            view,
-                            step.event,
-                        ));
-                    }
-                }
-            }
+            ScrollPlan::Wheel(steps) => self.schedule_wheel_steps(view, steps, cx),
             ScrollPlan::KeysThenWheel { keys, wheel } => {
                 for key in keys {
                     self.hub.key_event(view, &key);
                 }
-                for step in wheel {
-                    if step.delay_ms == 0 {
-                        self.hub.mouse_event(view, &step.event);
-                    } else {
-                        self.riptide.active_scroll_steps.push((
-                            now + Duration::from_millis(step.delay_ms),
-                            view,
-                            step.event,
-                        ));
-                    }
-                }
+                self.schedule_wheel_steps(view, wheel, cx);
             }
         }
     }
@@ -2358,7 +2448,7 @@ impl Shell {
                     ModalScrollDir::PageUp => BridgeScrollDir::PageUp,
                     ModalScrollDir::PageDown => BridgeScrollDir::PageDown,
                 };
-                self.execute_scroll_plan(scroll_direction(dir, count.max(1) as usize, anchor, scroll_cfg));
+                self.execute_scroll_plan(scroll_direction(dir, count.max(1) as usize, anchor, scroll_cfg), cx);
             }
             BrowserCommand::ScrollPage { dx, dy } => {
                 let url = self.active_url();
@@ -2368,14 +2458,10 @@ impl Shell {
                 };
                 let vp = self.active_viewport_css();
                 let anchor = ((vp.width * 0.5) as i32, (vp.height * 0.5) as i32);
-                self.execute_scroll_plan(scroll_page(
-                    dy,
-                    dx,
-                    f64::from(vp.width),
-                    f64::from(vp.height),
-                    anchor,
-                    scroll_cfg,
-                ));
+                self.execute_scroll_plan(
+                    scroll_page(dy, dx, f64::from(vp.width), f64::from(vp.height), anchor, scroll_cfg),
+                    cx,
+                );
             }
             BrowserCommand::ScrollToPerc { perc, horizontal } => {
                 let url = self.active_url();
@@ -2387,7 +2473,7 @@ impl Shell {
                 let anchor = ((vp.width * 0.5) as i32, (vp.height * 0.5) as i32);
                 let axis_len = if horizontal { vp.width } else { vp.height };
                 let plan = scroll_to_perc(perc, f64::from(axis_len) * 4.0, f64::from(axis_len), anchor, scroll_cfg);
-                self.execute_scroll_plan(plan);
+                self.execute_scroll_plan(plan, cx);
             }
             BrowserCommand::ScrollToPx { x, y } => {
                 let url = self.active_url();
@@ -2398,9 +2484,9 @@ impl Shell {
                 let vp = self.active_viewport_css();
                 let anchor = ((vp.width * 0.5) as i32, (vp.height * 0.5) as i32);
                 if x.is_none() && y == Some(0.0) {
-                    self.execute_scroll_plan(scroll_key(ScrollKey::Home, 0));
+                    self.execute_scroll_plan(scroll_key(ScrollKey::Home, 0), cx);
                 } else {
-                    self.execute_scroll_plan(scroll_px(x.unwrap_or(0.0), y.unwrap_or(0.0), anchor, scroll_cfg));
+                    self.execute_scroll_plan(scroll_px(x.unwrap_or(0.0), y.unwrap_or(0.0), anchor, scroll_cfg), cx);
                 }
             }
             BrowserCommand::TabNew {
@@ -2651,6 +2737,11 @@ impl Shell {
                 self.sync_views(window);
                 cx.notify();
             }
+            BrowserCommand::ToggleSidebarCollapsed => {
+                self.riptide.sidebar_collapsed = !self.riptide.sidebar_collapsed;
+                self.sync_views(window);
+                cx.notify();
+            }
             BrowserCommand::WindowNew { url, private } => {
                 let openings = url
                     .map(|raw| {
@@ -2661,11 +2752,15 @@ impl Shell {
                 self.open_new_window_with_privacy(openings, private, cx);
             }
             BrowserCommand::WindowClose => self.close_window(window, cx),
-            BrowserCommand::Quit { save, force: _ } => {
+            BrowserCommand::Quit { save, force } => {
                 if save {
                     self.auto_save_session_if_enabled(true);
                 }
-                self.quit(window, cx);
+                if force {
+                    cx.quit();
+                } else {
+                    self.quit(window, cx);
+                }
             }
             BrowserCommand::SaveAndQuit => {
                 self.auto_save_session_if_enabled(true);
@@ -3245,19 +3340,28 @@ impl Shell {
             BrowserCommand::AdblockToggle { pattern } => {
                 self.toggle_bool_setting("content.blocking.enabled", pattern.as_deref(), window, cx)
             }
-            // The engine updates its filter lists itself; uBlock Origin is downloaded again.
+            // Updates both the cached filter lists (used immediately on startup) and uBlock Origin.
             BrowserCommand::AdblockUpdate => {
-                let file = super::extensions::ublock_origin_file(&self.riptide.app.borrow().config.paths().data_dir);
+                let (file, cache_dir, urls) = {
+                    let app = self.riptide.app.borrow();
+                    let data_dir = &app.config.paths().data_dir;
+                    (
+                        super::extensions::ublock_origin_file(data_dir),
+                        super::extensions::filter_list_cache_dir(data_dir),
+                        super::extensions::filter_list_urls(&app.config),
+                    )
+                };
                 let download = super::extensions::download_ublock_origin(file);
-                self.push_status_message(MessageLevel::Info, "adblock", "Downloading uBlock Origin");
+                let lists = super::extensions::download_filter_lists(cache_dir, urls);
+                self.push_status_message(MessageLevel::Info, "adblock", "Updating filter lists and uBlock Origin");
                 cx.spawn(async move |_, cx| {
-                    let done = cx
-                        .background_spawn(async move { download.join().unwrap_or(false) })
+                    let (done, updated) = cx
+                        .background_spawn(async move { (download.join().unwrap_or(false), lists.join().unwrap_or(0)) })
                         .await;
-                    let text = if done {
-                        "uBlock Origin is updated; it loads at the next start of the browser"
+                    let text = if done || updated > 0 {
+                        "Adblock lists and uBlock Origin are updated; they load at the next start of the browser"
                     } else {
-                        "uBlock Origin could not be downloaded"
+                        "uBlock Origin and filter lists could not be downloaded"
                     };
                     Shell::tell_all(cx, text);
                 })
@@ -3364,31 +3468,27 @@ impl Shell {
         let url = self.active_url();
         let next = {
             let mut app = self.riptide.app.borrow_mut();
-            // A pattern flips what the current page has, which may come from the global value or another pattern.
+            // A pattern flips its own override when present; for a new wildcard domain override it flips the global
+            // default so a narrower per-site override stays intact and keeps taking precedence.
             let current = match pattern {
-                Some(_) => app.config.get_bool_for_url(name, &url),
+                Some(pat) => app
+                    .config
+                    .per_domain_overrides()
+                    .get(pat)
+                    .and_then(|values| values.get(name))
+                    .and_then(SettingValue::as_bool)
+                    .unwrap_or_else(|| {
+                        if pat.starts_with("*.") {
+                            app.config.get_bool(name)
+                        } else {
+                            app.config.get_bool_for_url(name, &url)
+                        }
+                    }),
                 None => app.config.get_bool(name),
             };
             let next_val = SettingValue::Bool(!current);
             let res = match pattern {
-                Some(pat) => app.config.set_for_pattern(name, next_val.clone(), pat).map(|()| {
-                    // A narrower pattern, such as the site under a domain, would still win on this page: drop it.
-                    let narrower: Vec<String> = app
-                        .config
-                        .per_domain_overrides()
-                        .iter()
-                        .filter(|(other, values)| {
-                            other.as_str() != pat
-                                && values.contains_key(name)
-                                && crate::config::pattern_specificity(other, &url)
-                                    > crate::config::pattern_specificity(pat, &url)
-                        })
-                        .map(|(other, _)| other.clone())
-                        .collect();
-                    for other in narrower {
-                        let _ = app.config.unset_setting(name, Some(&other));
-                    }
-                }),
+                Some(pat) => app.config.set_for_pattern(name, next_val.clone(), pat),
                 None => app.config.set(name, next_val.clone(), None),
             };
             if res.is_ok() {
@@ -4141,12 +4241,22 @@ impl Shell {
                     .iter()
                     .map(|meta| {
                         let value = app.config.get(meta.name).unwrap_or_else(|| meta.default.clone());
+                        let (is_modified, shown_value) = if meta.name == "url.searchengines" {
+                            let engines = app.config.search_engine_list();
+                            if !engines.is_empty() {
+                                (true, crate::config::search_rules::format_settings_lines(&engines))
+                            } else {
+                                (false, String::new())
+                            }
+                        } else {
+                            (value != meta.default, control_text(&value))
+                        };
                         ChromeSettingEntry {
                             group: meta.name.split('.').next().unwrap_or("general").to_owned(),
                             name: meta.name.to_owned(),
-                            is_modified: value != meta.default,
+                            is_modified,
                             has_effect: crate::config::schema::has_effect(meta.name),
-                            value: control_text(&value),
+                            value: shown_value,
                             default_value: meta.default.to_display_string(),
                             description: meta.description.to_owned(),
                             control: setting_control(meta, &themes),
@@ -4211,6 +4321,35 @@ impl Shell {
         let fail = |error: String| serde_json::json!({ "ok": false, "error": error });
         match request.op.as_str() {
             "set" | "reset" => {
+                if request.name == "url.searchengines" {
+                    if request.op == "set" {
+                        let result = {
+                            let mut app = self.riptide.app.borrow_mut();
+                            let res = app.config.set_search_engines_from_settings_text(&request.value);
+                            if res.is_ok() {
+                                let _ = app.config.save_autoconfig();
+                                app.sync_lua_settings();
+                            }
+                            res
+                        };
+                        match result {
+                            Ok(engines) => {
+                                self.write_builtin_page(BuiltinView::Settings, None);
+                                let formatted = crate::config::search_rules::format_settings_lines(&engines);
+                                return serde_json::json!({
+                                    "ok": true,
+                                    "value": formatted,
+                                    "modified": !engines.is_empty(),
+                                });
+                            }
+                            Err(error) => return fail(error.to_string()),
+                        }
+                    } else {
+                        let mut app = self.riptide.app.borrow_mut();
+                        app.config.clear_structured_search_engines();
+                        let _ = app.config.set_search_rules_text("");
+                    }
+                }
                 let result = {
                     let mut app = self.riptide.app.borrow_mut();
                     let result = if request.op == "set" {
@@ -4543,13 +4682,23 @@ impl Shell {
                 self.emit_lua_event(LuaEvent::TitleChanged, fields, window, cx);
                 cx.notify();
             }
+            PageBridgeEvent::PerformanceStats { view, memory_bytes, .. } => {
+                if let Some(index) = self.pane_of(view) {
+                    let pane = &mut self.panes[index];
+                    let changed = pane.memory_bytes != memory_bytes;
+                    pane.memory_bytes = memory_bytes;
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            }
             PageBridgeEvent::NavigationLoadStart { view: _, url: _ }
             | PageBridgeEvent::NavigationLoadFinish { view: _, url: _ }
             | PageBridgeEvent::FinishHandlingKeyEvent { .. } => {}
         }
     }
 
-    pub(super) fn build_chrome_model(&mut self, _window: &Window, cx: &Context<Self>) -> ChromeModel {
+    pub(super) fn build_chrome_model(&mut self, window: &Window, cx: &Context<Self>) -> ChromeModel {
         let split_root = self.ensure_split_sync();
         let active_view = self.panes.get(self.active).map(|pane| pane.view).unwrap_or(0);
         let active_url = self.active_url();
@@ -4566,12 +4715,61 @@ impl Shell {
                 cfg.tab_show()
             };
             let title_format = cfg.get_str("tabs.title.format").to_owned();
+            let title_format_pinned = cfg.get_str("tabs.title.format_pinned").to_owned();
+            let title_alignment = cfg.get_str("tabs.title.alignment").to_owned();
+            let favicons_show = cfg.get_str("tabs.favicons.show").to_owned();
+            let indicator_width = cfg.get_int("tabs.indicator.width").max(0) as f32;
+            let tab_min_width = (cfg.get_int("tabs.min_width") > 0).then(|| cfg.get_int("tabs.min_width") as f32);
+            let tab_max_width = (cfg.get_int("tabs.max_width") > 0).then(|| cfg.get_int("tabs.max_width") as f32);
+            let tab_tooltips = cfg.get_bool("tabs.tooltips");
+            let tab_tooltip_show_title = cfg.get_bool("tabs.tooltips.show_title");
+            let tab_tooltip_show_url = cfg.get_bool("tabs.tooltips.show_url");
+            let tab_tooltip_show_status = cfg.get_bool("tabs.tooltips.show_status");
+            let tab_tooltip_show_memory = cfg.get_bool("tabs.tooltips.show_memory");
+            let tab_tooltip_show_preview = cfg.get_bool("tabs.tooltips.show_preview");
+            let tab_tooltip_max_width = cfg.get_int("tabs.tooltips.max_width").max(120) as f32;
+            let padding_of = |name: &str, default: (f32, f32, f32, f32)| {
+                let Some(map) = cfg.get_string_map(name) else {
+                    return default;
+                };
+                let parse = |key: &str, fallback: f32| {
+                    map.get(key)
+                        .and_then(|val| val.trim().parse::<f32>().ok())
+                        .unwrap_or(fallback)
+                        .max(0.0)
+                };
+                (
+                    parse("top", default.0),
+                    parse("right", default.1),
+                    parse("bottom", default.2),
+                    parse("left", default.3),
+                )
+            };
+            let tabs_padding = padding_of("tabs.padding", (4.0, 8.0, 4.0, 8.0));
+            let hints_padding = padding_of("hints.padding", (1.0, 3.0, 1.0, 3.0));
+            let statusbar_padding = padding_of("statusbar.padding", (2.0, 6.0, 2.0, 6.0));
             let widgets = cfg.statusbar_widgets().to_vec();
             let chrome_cfg = ChromeConfig {
                 theme,
                 tab_position: cfg.tab_position(),
                 tab_show,
                 tab_title_format: title_format,
+                tab_title_format_pinned: title_format_pinned,
+                tab_title_alignment: title_alignment,
+                tab_favicons_show: favicons_show,
+                tab_indicator_width: indicator_width,
+                tab_min_width,
+                tab_max_width,
+                tab_tooltips,
+                tab_tooltip_show_title,
+                tab_tooltip_show_url,
+                tab_tooltip_show_status,
+                tab_tooltip_show_memory,
+                tab_tooltip_show_preview,
+                tab_tooltip_max_width,
+                tabs_padding,
+                hints_padding,
+                statusbar_padding,
                 sidebar_width: cfg.tab_width() as f32,
                 sidebar_collapsed: self.riptide.sidebar_collapsed,
                 compact: self.riptide.compact,
@@ -4617,6 +4815,7 @@ impl Shell {
                 is_asking: false,
                 blocked_count: self.riptide.page_bridge.blocked_count(pane.view),
                 zoom_percent: (pane.state.zoom_level * 100.0).round() as u32,
+                memory_bytes: pane.memory_bytes,
                 workspace_id: pane.workspace_id,
                 favicon: self.riptide.page_bridge.favicon(pane.view).cloned(),
             })
@@ -4652,6 +4851,27 @@ impl Shell {
             lua_widgets,
         };
 
+        let max_visible_rows = {
+            let raw = self
+                .riptide
+                .app
+                .borrow()
+                .config
+                .get_str("completion.height")
+                .trim()
+                .to_owned();
+            let viewport_h = f32::from(window.viewport_size().height);
+            let max_px = if let Some(pct) = raw.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+                (viewport_h * (pct.clamp(10.0, 95.0) / 100.0)).max(28.0)
+            } else if let Some(px_val) = raw.strip_suffix("px").and_then(|s| s.trim().parse::<f32>().ok()) {
+                px_val.max(28.0)
+            } else if let Ok(px_val) = raw.parse::<f32>() {
+                px_val.max(28.0)
+            } else {
+                12.0 * 28.0
+            };
+            ((max_px / 28.0).floor() as usize).clamp(1, 40)
+        };
         let command_overlay = self.riptide.command_field.as_ref().map(|field| CommandOverlayState {
             prefix: self.riptide.command_prefix.clone(),
             prompt_hint: if self.riptide.command_is_search {
@@ -4664,7 +4884,7 @@ impl Shell {
             items: self.riptide.completion_state.items.clone(),
             selected: self.riptide.completion_state.selected.unwrap_or(0),
             multi_select: false,
-            max_visible_rows: 12,
+            max_visible_rows,
         });
 
         let hint_badges = if self.riptide.page_bridge.hints.is_active() {
@@ -4694,6 +4914,7 @@ impl Shell {
             active_workspace_id: Some(self.riptide.active_workspace_id),
             tabs,
             favicon_cache: self.riptide.favicon_cache.clone(),
+            preview_cache: self.riptide.preview_cache.clone(),
             location_field: self.omnibox_location_field(),
             location_bounds: Some(self.omnibox.location_bounds.clone()),
             split_root,

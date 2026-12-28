@@ -125,16 +125,23 @@ fn resolve_open_url_auto_search_schemeless_searches_text_without_a_scheme() {
 }
 
 #[test]
-fn resolve_open_url_open_base_url_opens_an_engine_home_page() {
-    assert_eq!(resolve_open_url(&default_config(), "g"), "https://duckduckgo.com/?q=g");
-    let config = config_with(&[("url.open_base_url", "true")]);
+fn resolve_open_url_opens_blank_url_for_bare_keyword() {
+    let dir = temp_basedir("blank-url");
+    fs::write(
+        dir.join("config/searchengines"),
+        "g: https://www.google.com/search?q=$s blank=https://www.google.com/ Google\n\
+         gh: https://github.com/search?q=$s GitHub\n",
+    )
+    .unwrap();
+    let mut config = Config::new(ConfigPaths::from_dirs(dir.join("config"), dir.join("data")));
+    config.reload().unwrap();
     assert_eq!(resolve_open_url(&config, "g"), "https://www.google.com/");
-    assert_eq!(resolve_open_url(&config, "gh"), "https://github.com/");
     assert_eq!(
         resolve_open_url(&config, "g rust"),
         "https://www.google.com/search?q=rust"
     );
-    assert_eq!(resolve_open_url(&config, "rust"), "https://duckduckgo.com/?q=rust");
+    assert_eq!(resolve_open_url(&config, "gh"), "https://duckduckgo.com/?q=gh");
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

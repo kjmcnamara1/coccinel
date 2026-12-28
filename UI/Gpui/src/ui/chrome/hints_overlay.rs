@@ -26,6 +26,7 @@ pub fn split_hint_label(label: &str, matched_len: usize) -> (&str, &str) {
 /// Renders all active hint badges positioned at their viewport-relative `(x, y)` coordinates.
 pub fn render_hints_overlay<S: 'static>(
     badges: &[HintBadge],
+    padding: (f32, f32, f32, f32),
     theme: &ResolvedTheme,
     cx: &Context<S>,
     on_action: &ActionHandler<S>,
@@ -51,8 +52,10 @@ pub fn render_hints_overlay<S: 'static>(
             .top(px(y))
             .flex()
             .items_center()
-            .px(px(4.0))
-            .py(px(1.0))
+            .pt(px(padding.0))
+            .pr(px(padding.1))
+            .pb(px(padding.2))
+            .pl(px(padding.3))
             .rounded(px(radius))
             .bg(color(theme.hint_bg))
             .border_1()

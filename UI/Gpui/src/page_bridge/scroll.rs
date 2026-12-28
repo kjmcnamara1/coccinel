@@ -20,8 +20,8 @@ pub const KEY_UP: u8 = 0x26;
 pub const KEY_RIGHT: u8 = 0x27;
 pub const KEY_DOWN: u8 = 0x28;
 
-const DEFAULT_SMOOTH_STEPS: usize = 10;
-const DEFAULT_STEP_INTERVAL_MS: u64 = 16;
+const DEFAULT_SMOOTH_STEPS: usize = 24;
+const DEFAULT_STEP_INTERVAL_MS: u64 = 8;
 const PIXELS_PER_TICK_UNIT: f64 = 120.0 / 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,6 +102,23 @@ pub enum ScrollPlan {
         keys: Vec<KeyEvent>,
         wheel: Vec<ScrollStep>,
     },
+}
+
+/// Combines an active scroll animation's remaining delta with a newly requested scroll delta.
+///
+/// Matches Vimium C's behavior: deltas in the same direction accumulate into one smooth curve,
+/// while reversing direction on an axis cancels the previous remaining delta immediately.
+pub fn blend_scroll_deltas(rem_x: f64, rem_y: f64, new_x: f64, new_y: f64) -> (f64, f64) {
+    let blend = |rem: f64, add: f64| {
+        if add == 0.0 {
+            rem
+        } else if rem == 0.0 || (rem > 0.0) == (add > 0.0) {
+            rem + add
+        } else {
+            add
+        }
+    };
+    (blend(rem_x, new_x), blend(rem_y, new_y))
 }
 
 /// Pure polynomial cubic ease-out curve (avoids transcendental libm functions disallowed by `clippy.toml`).
@@ -278,6 +295,13 @@ mod scroll_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blend_scroll_deltas_accumulates_same_direction_and_cancels_reversal() {
+        assert_eq!(blend_scroll_deltas(0.0, 120.0, 0.0, 80.0), (0.0, 200.0));
+        assert_eq!(blend_scroll_deltas(0.0, 120.0, 0.0, -80.0), (0.0, -80.0));
+        assert_eq!(blend_scroll_deltas(-40.0, 0.0, -20.0, 60.0), (-60.0, 60.0));
+    }
 
     #[test]
     fn smooth_wheel_scroll_decelerates_and_sums_exactly() {

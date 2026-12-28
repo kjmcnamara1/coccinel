@@ -70,6 +70,22 @@ pub struct ChromeConfig {
     pub tab_position: TabPosition,
     pub tab_show: TabShow,
     pub tab_title_format: String,
+    pub tab_title_format_pinned: String,
+    pub tab_title_alignment: String,
+    pub tab_favicons_show: String,
+    pub tab_indicator_width: f32,
+    pub tab_min_width: Option<f32>,
+    pub tab_max_width: Option<f32>,
+    pub tab_tooltips: bool,
+    pub tab_tooltip_show_title: bool,
+    pub tab_tooltip_show_url: bool,
+    pub tab_tooltip_show_status: bool,
+    pub tab_tooltip_show_memory: bool,
+    pub tab_tooltip_show_preview: bool,
+    pub tab_tooltip_max_width: f32,
+    pub tabs_padding: (f32, f32, f32, f32),
+    pub hints_padding: (f32, f32, f32, f32),
+    pub statusbar_padding: (f32, f32, f32, f32),
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub compact: bool,
@@ -91,6 +107,22 @@ impl Default for ChromeConfig {
             tab_position: TabPosition::Left,
             tab_show: TabShow::Always,
             tab_title_format: "{current_title}".to_owned(),
+            tab_title_format_pinned: "{index}".to_owned(),
+            tab_title_alignment: "left".to_owned(),
+            tab_favicons_show: "always".to_owned(),
+            tab_indicator_width: 3.0,
+            tab_min_width: None,
+            tab_max_width: None,
+            tab_tooltips: true,
+            tab_tooltip_show_title: true,
+            tab_tooltip_show_url: true,
+            tab_tooltip_show_status: true,
+            tab_tooltip_show_memory: true,
+            tab_tooltip_show_preview: true,
+            tab_tooltip_max_width: 280.0,
+            tabs_padding: (4.0, 8.0, 4.0, 8.0),
+            hints_padding: (1.0, 3.0, 1.0, 3.0),
+            statusbar_padding: (2.0, 6.0, 2.0, 6.0),
             sidebar_width: 220.0,
             sidebar_collapsed: false,
             compact: false,
@@ -132,6 +164,7 @@ pub struct ChromeModel {
     pub active_workspace_id: Option<u64>,
     pub tabs: Vec<TabSummary>,
     pub favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
+    pub preview_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub location_field: Option<Entity<TextField>>,
     pub location_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     pub split_root: SplitNode,
@@ -233,7 +266,13 @@ pub fn render_chrome_shell_with_state<S: 'static>(
     if let Some(caret) = &model.caret {
         active_pane_overlays.push(caret_overlay::render_caret_overlay(caret, theme));
     }
-    if let Some(hints) = hints_overlay::render_hints_overlay(&model.hint_badges, theme, cx, &action_handler) {
+    if let Some(hints) = hints_overlay::render_hints_overlay(
+        &model.hint_badges,
+        model.config.hints_padding,
+        theme,
+        cx,
+        &action_handler,
+    ) {
         active_pane_overlays.push(hints);
     }
 
@@ -329,6 +368,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             model.is_private,
             StatusbarPosition::Top,
             &model.config.statusbar_widgets,
+            model.config.statusbar_padding,
             &model.statusbar,
             model
                 .location_field
@@ -345,6 +385,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             model.is_private,
             StatusbarPosition::Bottom,
             &model.config.statusbar_widgets,
+            model.config.statusbar_padding,
             &model.statusbar,
             model
                 .location_field

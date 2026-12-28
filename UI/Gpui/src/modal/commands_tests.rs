@@ -780,6 +780,9 @@ fn workspace_new_and_toggle_compact() {
         }
     );
     assert_eq!(parse_one("toggle-compact"), BrowserCommand::ToggleCompact);
+    assert_eq!(parse_one("tab-bar-toggle"), BrowserCommand::ToggleCompact);
+    assert_eq!(parse_one("sidebar-collapse"), BrowserCommand::ToggleSidebarCollapsed);
+    assert_eq!(parse_one("tab-bar-collapse"), BrowserCommand::ToggleSidebarCollapsed);
 }
 
 #[test]

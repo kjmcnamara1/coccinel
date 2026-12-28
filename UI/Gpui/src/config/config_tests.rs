@@ -437,6 +437,49 @@ fn dict_add_and_remove_edit_one_key() {
 }
 
 #[test]
+fn per_site_darkmode_takes_precedence_over_domain() {
+    let mut cfg = Config::new(ConfigPaths::from_dirs(
+        PathBuf::from("/tmp/coccinel-dm-cfg"),
+        PathBuf::from("/tmp/coccinel-dm-data"),
+    ));
+    cfg.set("colors.webpage.darkmode.enabled", SettingValue::Bool(false), None)
+        .unwrap();
+    cfg.set_for_pattern(
+        "colors.webpage.darkmode.enabled",
+        SettingValue::Bool(true),
+        "docs.example.com",
+    )
+    .unwrap();
+    cfg.set_for_pattern(
+        "colors.webpage.darkmode.enabled",
+        SettingValue::Bool(false),
+        "*.example.com",
+    )
+    .unwrap();
+    assert!(cfg.get_bool_for_url("colors.webpage.darkmode.enabled", "https://docs.example.com/"));
+    assert!(!cfg.get_bool_for_url("colors.webpage.darkmode.enabled", "https://www.example.com/"));
+}
+
+#[test]
+fn url_searchengines_uses_vimium_c_syntax() {
+    let mut cfg = Config::new(ConfigPaths::from_dirs(
+        PathBuf::from("/tmp/coccinel-se-cfg"),
+        PathBuf::from("/tmp/coccinel-se-data"),
+    ));
+    cfg.dict_add(
+        "url.searchengines",
+        "g|gg",
+        "https://g.example/?q=$s blank=https://g.example/ Google",
+        None,
+    )
+    .unwrap();
+    let engine = cfg.search_engine("gg").unwrap();
+    assert_eq!(engine.name, "Google");
+    assert_eq!(engine.search_url("a b"), "https://g.example/?q=a+b");
+    assert_eq!(engine.search_url(""), "https://g.example/");
+}
+
+#[test]
 fn dict_commands_reject_non_dict_and_unknown_settings() {
     let temp = TempDir::new("cfg-dict-bad");
     let mut cfg = Config::new(temp.paths());

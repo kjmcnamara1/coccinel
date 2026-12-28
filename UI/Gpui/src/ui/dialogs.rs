@@ -622,14 +622,32 @@ impl Shell {
     }
 
     fn ask_for_download_path(&mut self, request_id: u64, file: String, cx: &mut Context<Self>) {
+        let (configured_dir, should_prompt) = {
+            let app = self.riptide.app.borrow();
+            let raw = app.config.get_str("downloads.location.directory").trim();
+            let dir = (!raw.is_empty()).then(|| match (raw.strip_prefix("~/"), std::env::var_os("HOME")) {
+                (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+                _ => PathBuf::from(raw),
+            });
+            let prompt = app.config.get_bool("downloads.location.prompt");
+            (dir, prompt)
+        };
         let suggested = PathBuf::from(&file);
-        let directory = suggested
-            .parent()
-            .filter(|_| suggested.is_absolute())
-            .map(Path::to_path_buf)
+        let directory = configured_dir
+            .or_else(|| {
+                suggested
+                    .parent()
+                    .filter(|_| suggested.is_absolute())
+                    .map(Path::to_path_buf)
+            })
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads")))
             .unwrap_or_else(|| PathBuf::from("/"));
         let name = suggested.file_name().map(|name| name.to_string_lossy().into_owned());
+        if !should_prompt {
+            let dest = directory.join(name.as_deref().unwrap_or("download"));
+            self.hub.answer_download_path(request_id, Some(&dest));
+            return;
+        }
         let path = cx.prompt_for_new_path(&directory, name.as_deref());
         cx.spawn(async move |shell, cx| {
             let path = match path.await {

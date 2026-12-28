@@ -52,7 +52,7 @@ pub use themes::{
 #[allow(unused_imports)]
 pub use toml_io::{
     AUTOCONFIG_HEADER, CONFIG_TOML_HEADER, ConfigPaths, ParsedConfigLayer, load_toml_file, parse_config_toml,
-    render_toml_layer, write_atomic,
+    render_toml_layer, render_toml_layer_with_engines, write_atomic,
 };
 #[allow(unused_imports)]
 pub use watcher::{ConfigWatcher, WatchEvent, WatchKind};
@@ -246,6 +246,8 @@ pub struct Config {
     bindings: BTreeMap<String, BTreeMap<String, Option<String>>>,
     autoconfig_bindings: BTreeMap<String, BTreeMap<String, Option<String>>>,
     custom_themes: BTreeMap<String, ThemeSpec>,
+    structured_search_engines: Vec<SearchEngine>,
+    autoconfig_search_engines: Vec<SearchEngine>,
     search_rules: Vec<SearchEngine>,
     system_prefers_dark: bool,
     dirty: bool,
@@ -264,6 +266,8 @@ impl Config {
             bindings: BTreeMap::new(),
             autoconfig_bindings: BTreeMap::new(),
             custom_themes: BTreeMap::new(),
+            structured_search_engines: Vec::new(),
+            autoconfig_search_engines: Vec::new(),
             search_rules: Vec::new(),
             system_prefers_dark: true,
             dirty: false,
@@ -286,6 +290,8 @@ impl Config {
         let mut autoconfig_per_domain: BTreeMap<String, BTreeMap<String, SettingValue>> = BTreeMap::new();
         let mut bindings: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
         let mut autoconfig_bindings: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
+        let mut structured_search_engines = Vec::new();
+        let mut autoconfig_search_engines = Vec::new();
         let mut warnings = Vec::new();
 
         if let Some(layer) = load_toml_file(&self.paths.autoconfig_toml)? {
@@ -293,6 +299,10 @@ impl Config {
             for (key, value) in layer.settings {
                 values.insert(key.clone(), value.clone());
                 autoconfig_values.insert(key, value);
+            }
+            if !layer.search_engines.is_empty() {
+                autoconfig_search_engines = layer.search_engines.clone();
+                structured_search_engines = layer.search_engines;
             }
             for (pattern, overrides) in layer.per_domain {
                 let effective_entry = per_domain.entry(pattern.clone()).or_default();
@@ -317,6 +327,9 @@ impl Config {
             for (key, value) in layer.settings {
                 values.insert(key, value);
             }
+            if !layer.search_engines.is_empty() {
+                structured_search_engines = layer.search_engines;
+            }
             for (pattern, overrides) in layer.per_domain {
                 let entry = per_domain.entry(pattern).or_default();
                 for (key, value) in overrides {
@@ -337,6 +350,8 @@ impl Config {
         self.autoconfig_per_domain = autoconfig_per_domain;
         self.bindings = bindings;
         self.autoconfig_bindings = autoconfig_bindings;
+        self.structured_search_engines = structured_search_engines;
+        self.autoconfig_search_engines = autoconfig_search_engines;
         self.custom_themes = load_themes_from_dir(&self.paths.themes_dir);
         self.search_rules = match std::fs::read_to_string(&self.paths.searchengines_file) {
             Ok(text) => search_rules::parse_rules(&text),
@@ -357,9 +372,10 @@ impl Config {
     /// Writes only runtime-mutated settings, per-domain overrides, and bindings back to `autoconfig.toml`.
     /// Never modifies `config.toml`.
     pub fn save_autoconfig(&mut self) -> anyhow::Result<()> {
-        let rendered = render_toml_layer(
+        let rendered = render_toml_layer_with_engines(
             AUTOCONFIG_HEADER,
             &self.autoconfig_values,
+            &self.autoconfig_search_engines,
             &self.autoconfig_per_domain,
             &self.autoconfig_bindings,
         );
@@ -384,7 +400,13 @@ impl Config {
     /// Renders effective non-default settings, per-domain overrides, and bindings as TOML.
     pub fn render_config_toml(&self) -> String {
         let non_default = self.effective_non_default_values();
-        render_toml_layer(CONFIG_TOML_HEADER, &non_default, &self.per_domain, &self.bindings)
+        render_toml_layer_with_engines(
+            CONFIG_TOML_HEADER,
+            &non_default,
+            &self.structured_search_engines,
+            &self.per_domain,
+            &self.bindings,
+        )
     }
 
     /// Writes effective non-default settings to `config.toml` (`:config-write-toml`).
@@ -844,20 +866,60 @@ impl Config {
         self.get_string_map("url.searchengines")
     }
 
-    /// Every search engine: those of `url.searchengines`, then the rules of the `searchengines` file, whose
-    /// keywords win.
+    pub fn search_rules_text(&self) -> String {
+        std::fs::read_to_string(&self.paths.searchengines_file).unwrap_or_default()
+    }
+
+    pub fn set_search_rules_text(&mut self, text: &str) -> anyhow::Result<()> {
+        if let Some(parent) = self.paths.searchengines_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&self.paths.searchengines_file, text)?;
+        self.search_rules = search_rules::parse_rules(text);
+        Ok(())
+    }
+
+    /// Parses the `:settings` textarea format (`Display Name = url [blank] (kw1, kw2)`) and replaces the
+    /// configured search engines, persisting structured `[url.searchengines]` tables to `autoconfig.toml`.
+    pub fn set_search_engines_from_settings_text(&mut self, text: &str) -> anyhow::Result<Vec<SearchEngine>> {
+        let parsed = search_rules::parse_settings_lines(text).map_err(anyhow::Error::msg)?;
+        self.structured_search_engines = parsed.clone();
+        self.autoconfig_search_engines = parsed.clone();
+        self.values
+            .insert("url.searchengines".to_owned(), SettingValue::StringMap(BTreeMap::new()));
+        self.autoconfig_values.remove("url.searchengines");
+        self.dirty = true;
+        Ok(parsed)
+    }
+
+    pub fn clear_structured_search_engines(&mut self) {
+        self.structured_search_engines.clear();
+        self.autoconfig_search_engines.clear();
+        self.dirty = true;
+    }
+
+    /// Every search engine: those of `url.searchengines` (map), then structured `[url.searchengines.*]` tables,
+    /// then any rules from the `searchengines` file (later entries win on duplicate keywords).
     pub fn search_engine_list(&self) -> Vec<SearchEngine> {
         let from_setting = self
             .search_engines()
             .into_iter()
             .flatten()
-            .map(|(keyword, template)| SearchEngine {
-                keywords: vec![keyword.clone()],
-                url: template.replace("{}", "$s"),
-                blank: None,
-                name: keyword.clone(),
+            .filter_map(|(keyword, template)| {
+                let normalized = template.replace("{}", "$s");
+                search_rules::parse_entry(keyword, &normalized).or_else(|| {
+                    Some(SearchEngine {
+                        keywords: vec![keyword.clone()],
+                        url: normalized,
+                        blank: None,
+                        name: keyword.clone(),
+                    })
+                })
             });
-        from_setting.chain(self.search_rules.iter().cloned()).collect()
+        from_setting
+            .chain(self.structured_search_engines.iter().cloned())
+            .chain(self.search_rules.iter().cloned())
+            .collect()
     }
 
     /// The engine that `keyword` chooses; a later engine overrides an earlier one with the same keyword.
@@ -1221,7 +1283,6 @@ mod tests {
             "url.auto_search",
             "url.default_page",
             "url.incdec_segments",
-            "url.open_base_url",
             "url.searchengines",
             "url.start_pages",
             "url.yank_ignored_parameters",
@@ -1372,9 +1433,10 @@ smooth = false
         // autoconfig.toml must NOT absorb config.toml-only overrides.
         let saved = fs::read_to_string(&paths.autoconfig_toml).unwrap();
         assert!(saved.contains("Autogenerated by Coccinel"));
-        assert!(saved.contains("\"hints.uppercase\" = true"));
-        assert!(saved.contains("\"tabs.position\" = \"right\""));
-        assert!(!saved.contains("\"scrolling.smooth\" = false"));
+        assert!(saved.contains("[hints]\nuppercase = true"));
+        assert!(saved.contains("[tabs]\nposition = \"right\"\nwidth = 300"));
+        assert!(!saved.contains("[scrolling]"));
+        assert!(!saved.contains("smooth = false"));
         assert!(!saved.contains("<Ctrl-m>"));
     }
 
@@ -1507,8 +1569,8 @@ smooth = false
         let written_path = cfg.write_config_toml().unwrap();
         assert_eq!(written_path, paths.config_toml);
         let content = fs::read_to_string(&written_path).unwrap();
-        assert!(content.contains("\"tabs.width\" = 280"));
-        assert!(content.contains("\"scrolling.smooth\" = false"));
+        assert!(content.contains("[tabs]\nwidth = 280"));
+        assert!(content.contains("[scrolling]\nsmooth = false"));
         assert!(!content.contains("hints.chars"));
         assert!(content.contains("[bindings.normal]"));
 

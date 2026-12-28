@@ -493,7 +493,13 @@ impl Keymap {
             Mode::Normal,
             "<Ctrl-Shift-b>",
             "toggle-compact",
-            "Toggle compact sidebar",
+            "Toggle hiding the tab bar",
+        );
+        self.def(
+            Mode::Normal,
+            "<Ctrl-Shift-s>",
+            "sidebar-collapse",
+            "Toggle collapsing the vertical tab bar",
         );
         self.def(Mode::Normal, "wi", "devtools", "Toggle developer tools");
         self.def(Mode::Normal, "<F1>", "help", "Open help");

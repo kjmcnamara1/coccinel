@@ -84,8 +84,8 @@ fn defaults_are_smooth_forty_pixel_steps() {
     let cfg = ScrollConfig::default();
     assert!(cfg.smooth);
     assert_eq!(cfg.step_px, 40.0);
-    assert_eq!(cfg.smooth_steps, 10);
-    assert_eq!(cfg.step_interval_ms, 16);
+    assert_eq!(cfg.smooth_steps, 24);
+    assert_eq!(cfg.step_interval_ms, 8);
     assert_eq!(ScrollConfig::from_config(&mock(&[], &[]), None), cfg);
 }
 
@@ -138,9 +138,9 @@ fn from_config_ignores_invalid_step_sizes_and_wrong_types() {
 #[test]
 fn smooth_steps_are_timed_eased_and_sum_exactly() {
     let steps = wheel_scroll_steps(30.0, 1000.0, ANCHOR, ScrollConfig::default());
-    assert_eq!(steps.len(), 10);
+    assert_eq!(steps.len(), 24);
     for (i, step) in steps.iter().enumerate() {
-        assert_eq!(step.delay_ms, i as u64 * 16);
+        assert_eq!(step.delay_ms, i as u64 * 8);
         assert_eq!(step.event.kind, MouseEventType::Wheel);
         assert_eq!((step.event.x, step.event.y), ANCHOR);
         assert!(step.event.is_precise);
@@ -151,9 +151,10 @@ fn smooth_steps_are_timed_eased_and_sum_exactly() {
         deltas.windows(2).all(|w| w[0] >= w[1]),
         "ease-out decelerates: {deltas:?}"
     );
+    let expected_first = 1000.0 * (1.0 - (23.0_f64 / 24.0).powi(3));
     assert!(
-        (deltas[0] - 271.0).abs() < 1e-9,
-        "the first step covers 1 - 0.9^3 of the distance"
+        (deltas[0] - expected_first).abs() < 1e-9,
+        "the first step covers 1 - (23/24)^3 of the distance"
     );
     assert_eq!(total(&steps), (30.0, 1000.0));
 }
@@ -226,7 +227,7 @@ fn scroll_directions_scale_the_step_by_the_count() {
         ANCHOR,
         ScrollConfig::default(),
     ));
-    assert_eq!(smooth.len(), 10);
+    assert_eq!(smooth.len(), 24);
     assert_eq!(total(&smooth), (0.0, 80.0));
 }
 

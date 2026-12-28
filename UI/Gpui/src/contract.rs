@@ -459,6 +459,7 @@ pub struct TabSummary {
     pub is_asking: bool,
     pub blocked_count: usize,
     pub zoom_percent: u32,
+    pub memory_bytes: Option<u64>,
     pub workspace_id: u64,
     pub favicon: Option<FaviconBitmap>,
 }

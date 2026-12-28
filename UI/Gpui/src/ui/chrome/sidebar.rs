@@ -8,7 +8,11 @@
 //! tab title interpolation, workspace filtering, and the shared frosted URL pill.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, Role, Window, div, px};
+use gpui::{
+    AnyElement, AnyView, App, Context, Div, FontWeight, MouseButton, MouseDownEvent, ObjectFit, RenderImage, Role,
+    Window, div, img, px,
+};
+use std::sync::Arc;
 
 use super::favicon::render_favicon_badge;
 use super::{ActionHandler, ChromeAction, ChromeModel};
@@ -47,6 +51,185 @@ impl Render for DraggedChromeTab {
             .text_color(color(self.fg))
             .shadow_md()
             .child(self.title.clone())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct TabTooltipCard {
+    title: String,
+    url: String,
+    preview: Option<Arc<RenderImage>>,
+    statuses: Vec<String>,
+    show_title: bool,
+    show_url: bool,
+    show_status: bool,
+    max_width: f32,
+    theme: ResolvedTheme,
+    accent: u32,
+}
+
+/// Formats a byte count into a compact human-readable memory usage string (`B`, `KB`, `MB`, `GB`).
+pub fn format_memory_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+impl Render for TabTooltipCard {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let font = self.theme.font("tooltip");
+        let meta = meta_font_size(&self.theme);
+        let url_fg = url_color(&self.theme, &self.url, false);
+        let max_w = self.max_width.max(120.0);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .w(px(max_w))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(self.theme.overlay_radius.max(6.0)))
+            .bg(color(self.theme.tab_selected_bg))
+            .border_1()
+            .border_color(color(self.theme.frame_border))
+            .shadow_md()
+            .map(|el| crate::ui::theme::with_font(el, &font))
+            .when_some(self.preview.clone(), |el, preview| {
+                el.child(
+                    div()
+                        .w_full()
+                        .h(px((max_w * 0.56).clamp(80.0, 180.0)))
+                        .mb(px(2.0))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(color(self.theme.frame_border))
+                        .child(img(preview).size_full().object_fit(ObjectFit::Cover)),
+                )
+            })
+            .when(self.show_title && !self.title.is_empty(), |el| {
+                el.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(self.theme.text))
+                        .truncate()
+                        .child(self.title.clone()),
+                )
+            })
+            .when(self.show_url && !self.url.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(meta.max(10.0)))
+                        .text_color(url_fg)
+                        .truncate()
+                        .child(self.url.clone()),
+                )
+            })
+            .when(self.show_status && !self.statuses.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .pt(px(2.0))
+                        .children(self.statuses.iter().map(|badge| {
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(color_with_alpha(self.accent, 0.16))
+                                .text_size(px((meta - 1.0).max(9.0)))
+                                .text_color(color(self.theme.muted))
+                                .child(badge.clone())
+                        })),
+                )
+            })
+    }
+}
+
+pub(super) fn tab_tooltip_card(tab: &TabSummary, model: &ChromeModel, accent: u32) -> Option<TabTooltipCard> {
+    if !model.config.tab_tooltips {
+        return None;
+    }
+    let title = if tab.title.trim().is_empty() {
+        if tab.url.trim().is_empty() || tab.url == "about:blank" {
+            "New tab".to_owned()
+        } else {
+            extract_host(&tab.url).to_owned()
+        }
+    } else {
+        tab.title.clone()
+    };
+    let mut statuses = Vec::new();
+    if model.config.tab_tooltip_show_memory
+        && let Some(bytes) = tab.memory_bytes
+    {
+        statuses.push(format_memory_bytes(bytes));
+    }
+    if model.config.tab_tooltip_show_status {
+        if tab.is_pinned {
+            statuses.push("Pinned".to_owned());
+        }
+        if tab.is_private {
+            statuses.push("Private".to_owned());
+        }
+        if tab.is_loading {
+            statuses.push("Loading".to_owned());
+        }
+        if tab.is_muted {
+            statuses.push("Muted".to_owned());
+        } else if tab.is_playing_audio {
+            statuses.push("Audio".to_owned());
+        }
+        if tab.blocked_count > 0 {
+            statuses.push(format!("Blocked: {}", tab.blocked_count));
+        }
+        if tab.zoom_percent != 100 {
+            statuses.push(format!("{}%", tab.zoom_percent));
+        }
+    }
+    let preview = (!tab.is_active && model.config.tab_tooltip_show_preview)
+        .then(|| model.preview_cache.get(&tab.view).cloned())
+        .flatten();
+    let show_title = model.config.tab_tooltip_show_title && !title.is_empty();
+    let show_url = model.config.tab_tooltip_show_url && !tab.url.is_empty();
+    let show_status =
+        (model.config.tab_tooltip_show_status || model.config.tab_tooltip_show_memory) && !statuses.is_empty();
+    if preview.is_none() && !show_title && !show_url && !show_status {
+        return None;
+    }
+    Some(TabTooltipCard {
+        title,
+        url: tab.url.clone(),
+        preview,
+        statuses,
+        show_title,
+        show_url,
+        show_status,
+        max_width: model.config.tab_tooltip_max_width,
+        theme: model.config.theme.clone(),
+        accent,
+    })
+}
+
+fn attach_tab_tooltip(el: gpui::Stateful<Div>, card: Option<TabTooltipCard>) -> gpui::Stateful<Div> {
+    if let Some(card) = card {
+        el.tooltip(move |_, cx: &mut App| -> AnyView {
+            let card = card.clone();
+            cx.new(|_| card).into()
+        })
+    } else {
+        el
     }
 }
 
@@ -415,7 +598,8 @@ fn render_essential_tile<S: 'static>(
         theme.frame_border
     };
 
-    div()
+    let tooltip = tab_tooltip_card(tab, model, accent);
+    let tile = div()
         .id(("essential-tile", view))
         .relative()
         .flex()
@@ -439,15 +623,30 @@ fn render_essential_tile<S: 'static>(
                 close_handler(state, ChromeAction::CloseTab(view), window, cx);
             }),
         )
-        .child(render_favicon_badge(
-            tab.favicon.as_ref(),
-            cached,
-            label,
-            18.0,
-            theme,
-            tab.is_active,
-            accent,
-        ))
+        .when(model.config.tab_favicons_show != "never", |el| {
+            el.child(render_favicon_badge(
+                tab.favicon.as_ref(),
+                cached,
+                label,
+                18.0,
+                theme,
+                tab.is_active,
+                accent,
+            ))
+        })
+        .when(model.config.tab_favicons_show == "never", |el| {
+            el.child(
+                div()
+                    .truncate()
+                    .text_size(px(ui_font_size(theme) - 1.0))
+                    .text_color(color(theme.tab_fg))
+                    .child(format_tab_title(
+                        &model.config.tab_title_format_pinned,
+                        tab,
+                        model.tabs.len().max(1),
+                    )),
+            )
+        })
         .when(tab.is_playing_audio || tab.is_muted || tab.is_asking, |el| {
             let dot_color = if tab.is_asking {
                 theme.palette.yellow
@@ -481,8 +680,8 @@ fn render_essential_tile<S: 'static>(
                         theme.tab_indicator_start
                     })),
             )
-        })
-        .into_any_element()
+        });
+    attach_tab_tooltip(tile, tooltip).into_any_element()
 }
 
 fn render_sidebar_tab_row<S: 'static>(
@@ -531,17 +730,31 @@ fn render_sidebar_tab_row<S: 'static>(
         fg: theme.tab_selected_fg,
     };
 
+    let show_favicon = model.config.tab_favicons_show != "never";
+    let pad = model.config.tabs_padding;
+    let indicator_w = model.config.tab_indicator_width.max(0.0);
+    let align_center = model.config.tab_title_alignment == "center";
+    let align_right = model.config.tab_title_alignment == "right";
+    let tooltip = tab_tooltip_card(tab, model, accent);
     div()
         .id(("sb-tab", tab.view))
+        .when_some(tooltip, |el, card| {
+            el.tooltip(move |_, cx: &mut App| -> AnyView {
+                let card = card.clone();
+                cx.new(|_| card).into()
+            })
+        })
         .group("sb-tab")
         .relative()
         .flex()
         .flex_none()
         .items_center()
         .gap(px(8.0))
-        .h(px(34.0))
-        .pl(px(10.0))
-        .pr(px(6.0))
+        .min_h(px(34.0))
+        .pt(px(pad.0))
+        .pr(px(pad.1))
+        .pb(px(pad.2))
+        .pl(px(pad.3))
         .rounded(px(theme.tab_radius))
         .bg(row_bg)
         .when(tab.is_active, |row| {
@@ -550,32 +763,36 @@ fn render_sidebar_tab_row<S: 'static>(
         .when(!tab.is_active, |row| {
             row.hover(|style| style.bg(color(theme.tab_hover_bg)))
         })
-        .when(tab.is_active, |row| {
+        .when(tab.is_active && indicator_w > 0.0, |row| {
             row.child(
                 div()
                     .absolute()
                     .left(px(2.0))
                     .top(px(8.0))
                     .bottom(px(8.0))
-                    .w(px(3.0))
+                    .w(px(indicator_w))
                     .rounded_full()
                     .bg(color(accent)),
             )
         })
-        .child(render_favicon_badge(
-            tab.favicon.as_ref(),
-            cached,
-            fallback,
-            16.0,
-            theme,
-            tab.is_active,
-            accent,
-        ))
+        .when(show_favicon, |row| {
+            row.child(render_favicon_badge(
+                tab.favicon.as_ref(),
+                cached,
+                fallback,
+                16.0,
+                theme,
+                tab.is_active,
+                accent,
+            ))
+        })
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .when(align_center, |el| el.text_center())
+                .when(align_right, |el| el.text_right())
                 .text_size(px(font_ui - 0.5))
                 .font_weight(if tab.is_active {
                     FontWeight::MEDIUM
@@ -782,35 +999,6 @@ fn render_icon_rail<S: 'static>(
     let theme = &model.config.theme;
     let new_tab_handler = on_action.clone();
 
-    let top_controls = div()
-        .flex()
-        .flex_none()
-        .flex_col()
-        .items_center()
-        .gap(px(4.0))
-        .child(render_icon_button(
-            "rail-expand",
-            "Expand sidebar",
-            "◧",
-            true,
-            theme,
-            32.0,
-            ChromeAction::ToggleSidebarCollapsed,
-            cx,
-            on_action,
-        ))
-        .child(render_icon_button(
-            "rail-url",
-            "Edit location",
-            "⌕",
-            true,
-            theme,
-            32.0,
-            ChromeAction::EditLocation,
-            cx,
-            on_action,
-        ));
-
     let tiles = pinned
         .iter()
         .chain(regular.iter())
@@ -885,13 +1073,6 @@ fn render_icon_rail<S: 'static>(
         .px(px(4.0))
         .items_center()
         .gap(px(8.0))
-        .child(top_controls)
-        .child(
-            div()
-                .h(px(1.0))
-                .w(px(28.0))
-                .bg(color_with_alpha(theme.frame_border, 0.7)),
-        )
         .child(tab_scroll)
         .children(ws_dots)
         .into_any_element()
@@ -930,8 +1111,15 @@ fn render_rail_tile<S: 'static>(
         with_alpha_u32(theme.frame_border, 0x10)
     };
 
+    let tooltip = tab_tooltip_card(tab, model, accent);
     div()
         .id(("rail-tab", view))
+        .when_some(tooltip, |el, card| {
+            el.tooltip(move |_, cx: &mut App| -> AnyView {
+                let card = card.clone();
+                cx.new(|_| card).into()
+            })
+        })
         .relative()
         .flex()
         .flex_none()
@@ -953,15 +1141,30 @@ fn render_rail_tile<S: 'static>(
                 .text_color(color(if tab.is_active { accent } else { theme.muted }))
                 .child(format!("{}", tab.index + 1)),
         )
-        .child(render_favicon_badge(
-            tab.favicon.as_ref(),
-            cached,
-            label,
-            18.0,
-            theme,
-            tab.is_active,
-            accent,
-        ))
+        .when(model.config.tab_favicons_show != "never", |el| {
+            el.child(render_favicon_badge(
+                tab.favicon.as_ref(),
+                cached,
+                label,
+                18.0,
+                theme,
+                tab.is_active,
+                accent,
+            ))
+        })
+        .when(model.config.tab_favicons_show == "never", |el| {
+            el.child(
+                div()
+                    .truncate()
+                    .text_size(px(ui_font_size(theme) - 1.0))
+                    .text_color(color(theme.tab_fg))
+                    .child(format_tab_title(
+                        &model.config.tab_title_format_pinned,
+                        tab,
+                        model.tabs.len().max(1),
+                    )),
+            )
+        })
         .when(tab.is_asking || tab.is_muted || tab.is_playing_audio, |el| {
             let dot_color = if tab.is_asking {
                 theme.palette.yellow
@@ -1032,6 +1235,7 @@ mod tests {
             is_asking: false,
             blocked_count: 0,
             zoom_percent: 100,
+            memory_bytes: None,
             workspace_id,
             favicon: None,
         }

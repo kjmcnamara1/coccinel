@@ -86,9 +86,17 @@ pub(super) struct TabState {
 }
 
 impl TabState {
-    pub(super) fn did_close(&mut self, pane: &Pane) {
-        if !pane.state.url.is_empty() {
-            self.closed_urls.push(pane.state.url.clone());
+    pub(super) fn did_close(&mut self, pane: &Pane, max_items: i64) {
+        if max_items == 0 || pane.state.url.is_empty() {
+            return;
+        }
+        self.closed_urls.push(pane.state.url.clone());
+        if max_items > 0 {
+            let cap = max_items as usize;
+            if self.closed_urls.len() > cap {
+                let overflow = self.closed_urls.len() - cap;
+                self.closed_urls.drain(0..overflow);
+            }
         }
     }
 }

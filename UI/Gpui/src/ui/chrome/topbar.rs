@@ -7,11 +7,11 @@
 //! Horizontal top/bottom tab strip + integrated toolbar, and compact-mode hover edge indicator.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, div, px};
+use gpui::{AnyElement, AnyView, App, Context, FontWeight, MouseButton, MouseDownEvent, div, px};
 
 use super::favicon::render_favicon_badge;
 use super::sidebar::{
-    active_workspace_info, extract_host, filter_workspace_tabs, format_tab_title, render_icon_button,
+    active_workspace_info, extract_host, filter_workspace_tabs, format_tab_title, render_icon_button, tab_tooltip_card,
 };
 use super::{ActionHandler, ChromeAction, ChromeModel};
 use crate::contract::{TabPosition, TabSummary};
@@ -145,7 +145,22 @@ fn render_horizontal_tab<S: 'static>(
     } else {
         tab.title.as_str()
     };
-    let title = format_tab_title(&model.config.tab_title_format, tab, total);
+    let title_fmt = if is_pinned {
+        &model.config.tab_title_format_pinned
+    } else {
+        &model.config.tab_title_format
+    };
+    let title = format_tab_title(title_fmt, tab, total);
+    let show_favicon = match model.config.tab_favicons_show.as_str() {
+        "never" => false,
+        "pinned" => is_pinned,
+        _ => true,
+    };
+    let pad = model.config.tabs_padding;
+    let min_w = model.config.tab_min_width.unwrap_or(72.0).max(24.0);
+    let max_w = model.config.tab_max_width.unwrap_or(220.0).max(min_w);
+    let align_center = model.config.tab_title_alignment == "center";
+    let align_right = model.config.tab_title_alignment == "right";
     let view = tab.view;
     let select_handler = on_action.clone();
     let close_middle_handler = on_action.clone();
@@ -165,8 +180,15 @@ fn render_horizontal_tab<S: 'static>(
         theme.tab_fg
     };
 
+    let tooltip = tab_tooltip_card(tab, model, accent);
     div()
         .id(("htab", tab.view))
+        .when_some(tooltip, |el, card| {
+            el.tooltip(move |_, cx: &mut App| -> AnyView {
+                let card = card.clone();
+                cx.new(|_| card).into()
+            })
+        })
         .group("htab")
         .relative()
         .flex()
@@ -183,26 +205,36 @@ fn render_horizontal_tab<S: 'static>(
         })
         .map(|el| {
             if is_pinned {
-                el.flex_none().w(px(36.0)).justify_center()
+                el.flex_none().min_w(px(36.0)).justify_center().px(px(pad.1))
             } else {
-                el.flex_1().min_w(px(72.0)).max_w(px(220.0)).pl(px(8.0)).pr(px(5.0))
+                el.flex_1()
+                    .min_w(px(min_w))
+                    .max_w(px(max_w))
+                    .pt(px(pad.0))
+                    .pr(px(pad.1))
+                    .pb(px(pad.2))
+                    .pl(px(pad.3))
             }
         })
-        .child(render_favicon_badge(
-            tab.favicon.as_ref(),
-            cached,
-            fallback,
-            15.0,
-            theme,
-            tab.is_active,
-            accent,
-        ))
-        .when(!is_pinned, |el| {
+        .when(show_favicon, |el| {
+            el.child(render_favicon_badge(
+                tab.favicon.as_ref(),
+                cached,
+                fallback,
+                15.0,
+                theme,
+                tab.is_active,
+                accent,
+            ))
+        })
+        .when(!is_pinned || !show_favicon, |el| {
             el.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .when(align_center, |el| el.text_center())
+                    .when(align_right, |el| el.text_right())
                     .text_size(px(ui_font_size(theme) - 1.0))
                     .font_weight(if tab.is_active {
                         FontWeight::MEDIUM

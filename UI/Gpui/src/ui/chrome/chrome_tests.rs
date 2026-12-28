@@ -45,6 +45,7 @@ fn tab(index: usize, view: ViewId, title: &str, url: &str) -> TabSummary {
         is_asking: false,
         blocked_count: 0,
         zoom_percent: 100,
+        memory_bytes: None,
         workspace_id: 1,
         favicon: None,
     }
@@ -63,6 +64,7 @@ fn model(workspaces: Vec<WorkspaceInfo>, active_workspace_id: Option<u64>) -> Ch
         active_workspace_id,
         tabs: Vec::new(),
         favicon_cache: BTreeMap::new(),
+        preview_cache: BTreeMap::new(),
         location_field: None,
         location_bounds: None,
         split_root: SplitNode::Leaf(1),

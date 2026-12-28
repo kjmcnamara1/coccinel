@@ -96,6 +96,7 @@ pub(super) struct Pane {
     /// shortcut: the UI only knows the mute state that it set, as the state of the view is not decoded that far;
     /// decode Hub::ViewState::page_mute_state once its earlier fields are.
     pub(super) is_muted: bool,
+    pub(super) memory_bytes: Option<u64>,
     pub(super) workspace_id: u64,
     /// When the tab was last current, as a count of tab switches, for listing tabs by recent use.
     pub(super) last_used: u64,
@@ -186,6 +187,7 @@ impl Shell {
                 is_pinned: false,
                 is_playing_audio: false,
                 is_muted: false,
+                memory_bytes: None,
                 workspace_id: self.riptide.active_workspace_id,
                 last_used: 0,
             },
@@ -223,13 +225,15 @@ impl Shell {
         self.hub.close_view(pane.view);
         self.riptide.page_bridge.remove_view(pane.view);
         self.riptide.favicon_cache.remove(&pane.view);
+        self.riptide.preview_cache.remove(&pane.view);
         self.riptide.pane_rects.remove(&pane.view);
         self.riptide.split_root = self
             .riptide
             .split_root
             .take()
             .and_then(|root| super::chrome::close_pane(root, pane.view));
-        self.tabs.did_close(&pane);
+        let undo_stack_size = self.riptide.app.borrow().config.get_int("tabs.undo_stack_size");
+        self.tabs.did_close(&pane, undo_stack_size);
         let mut closed_fields = std::collections::BTreeMap::new();
         closed_fields.insert("url".to_owned(), pane.state.url.clone());
         self.emit_lua_event(crate::contract::LuaEvent::TabClosed, closed_fields, window, cx);
@@ -298,6 +302,16 @@ impl Shell {
             let active = self.panes[self.active].view;
             let slot = usize::from(self.tabs.split[1] == active);
             self.tabs.split[slot] = view;
+        }
+        let mode_on_change = self
+            .riptide
+            .app
+            .borrow()
+            .config
+            .get_str("tabs.mode_on_change")
+            .to_owned();
+        if mode_on_change == "normal" && self.riptide.modal.mode() != crate::contract::Mode::Normal {
+            let _ = self.riptide.modal.leave_mode();
         }
         self.focus_pane(index, window, cx);
         self.mark_tab_switching();
@@ -475,11 +489,44 @@ impl Shell {
 
     // Commands
 
+    pub(super) fn capture_tab_preview(&self, view: ViewId, cx: &mut Context<Self>) {
+        let wants_preview = {
+            let cfg = &self.riptide.app.borrow().config;
+            cfg.get_bool("tabs.tooltips") && cfg.get_bool("tabs.tooltips.show_preview")
+        };
+        if !wants_preview {
+            return;
+        }
+        let hub = self.hub.clone();
+        cx.spawn(async move |shell, cx| {
+            let bitmap = cx
+                .background_spawn(async move { hub.take_frame_snapshot(view, 320).ok().flatten() })
+                .await;
+            if let Some(bitmap) = bitmap
+                && let Some(image) = super::chrome::convert_favicon_to_render_image(&bitmap)
+            {
+                let _ = shell.update(cx, |shell, cx| {
+                    if shell.pane_of(view).is_some() {
+                        shell.riptide.preview_cache.insert(view, image);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn focus_pane(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index != self.active {
             self.finish_composition();
-            if let Some(previous) = self.panes.get_mut(self.active) {
+            let prev_view = if let Some(previous) = self.panes.get_mut(self.active) {
                 previous.last_used = self.tab_switches;
+                Some(previous.view)
+            } else {
+                None
+            };
+            if let Some(view) = prev_view {
+                self.capture_tab_preview(view, cx);
             }
             self.tab_switches += 1;
             self.active = index;

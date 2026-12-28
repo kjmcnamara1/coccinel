@@ -89,6 +89,11 @@ pub enum PageBridgeEvent {
         key_event: KeyEvent,
         async_scroll_performed_default_action: bool,
     },
+    PerformanceStats {
+        view: ViewId,
+        memory_bytes: Option<u64>,
+        peak_memory_bytes: Option<u64>,
+    },
 }
 
 impl From<PageBridgeEvent> for HubEvent {
@@ -250,6 +255,22 @@ fn decode_event(message_id: i32, decoder: &mut Decoder<'_>) -> Result<Option<Pag
                 async_scroll_performed_default_action,
             }
         }
+        hub_client::VIEW_PERFORMANCE_STATS => {
+            let view = decoder.decode()?;
+            let _cpu_percent: Option<f64> = decoder.decode()?;
+            let memory_bytes: Option<u64> = decoder.decode()?;
+            let peak_memory_bytes: Option<u64> = decoder.decode()?;
+            let _download_bps: u64 = decoder.decode()?;
+            let _upload_bps: u64 = decoder.decode()?;
+            let _fps: Option<f64> = decoder.decode()?;
+            let _cpu_history: Vec<f64> = decoder.decode()?;
+            let _shared: u32 = decoder.decode()?;
+            PageBridgeEvent::PerformanceStats {
+                view,
+                memory_bytes,
+                peak_memory_bytes,
+            }
+        }
         hub_client::APP_DID_ENABLE_DEVTOOLS => PageBridgeEvent::DevtoolsEnabled(decoder.decode()?),
         hub_client::APP_DID_DISABLE_DEVTOOLS => PageBridgeEvent::DevtoolsDisabled,
         _ => return Ok(None),
@@ -355,6 +376,68 @@ impl Hub {
                 .with(&view)
                 .with(&screenshot_type),
         );
+    }
+
+    /// Requests a live frame snapshot of `view` from the Hub (works for both GPU DMA-BUF and CPU views)
+    /// and downsamples it to a thumbnail bitmap up to `max_width` pixels wide in BGRA8888 order.
+    pub fn take_frame_snapshot(&self, view: ViewId, max_width: u32) -> anyhow::Result<Option<FaviconBitmap>> {
+        const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+        let response = self.call(
+            hub_server::VIEW_TAKE_FRAME_SNAPSHOT,
+            hub_server::VIEW_TAKE_FRAME_SNAPSHOT_RESPONSE,
+            |message| message.with(&view),
+        )?;
+        let (bytes, attachments) = response.into_parts();
+        let mut decoder = Decoder::new(&bytes.bytes()[MessageHeader::SIZE..], attachments);
+        if !decoder.decode::<bool>().map_err(|e| anyhow!("snapshot flag: {e:?}"))? {
+            return Ok(None);
+        }
+        if !decoder
+            .decode::<bool>()
+            .map_err(|e| anyhow!("snapshot bitmap flag: {e:?}"))?
+        {
+            return Ok(None);
+        }
+        let File(fd) = decoder.decode().map_err(|e| anyhow!("snapshot fd: {e:?}"))?;
+        let size: Size = decoder.decode().map_err(|e| anyhow!("snapshot size: {e:?}"))?;
+        let format: u32 = decoder.decode().map_err(|e| anyhow!("snapshot format: {e:?}"))?;
+        let _alpha_type: u32 = decoder.decode().map_err(|e| anyhow!("snapshot alpha: {e:?}"))?;
+        if size.width <= 0 || size.height <= 0 {
+            return Ok(None);
+        }
+        let src_w = size.width as u32;
+        let src_h = size.height as u32;
+        let expected = u64::from(src_w)
+            .checked_mul(u64::from(src_h))
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| anyhow!("snapshot dimensions overflow"))?;
+        if expected > MAX_SNAPSHOT_BYTES as u64 {
+            return Ok(None);
+        }
+        let raw = read_shared_memory_fd(&fd, expected, MAX_SNAPSHOT_BYTES)?;
+        let target_w = max_width.max(32).min(src_w);
+        let target_h = ((u64::from(src_h) * u64::from(target_w)) / u64::from(src_w)).max(1) as u32;
+        let mut bgra = Vec::with_capacity((target_w as usize) * (target_h as usize) * 4);
+        let is_rgb = matches!(format, 2 | 3); // RGBX8888 / RGBA8888
+        for ty in 0..target_h {
+            let sy = ((u64::from(ty) * u64::from(src_h)) / u64::from(target_h)) as usize;
+            for tx in 0..target_w {
+                let sx = ((u64::from(tx) * u64::from(src_w)) / u64::from(target_w)) as usize;
+                let off = (sy * src_w as usize + sx) * 4;
+                if let Some(px) = raw.get(off..off + 4) {
+                    if is_rgb {
+                        bgra.extend_from_slice(&[px[2], px[1], px[0], 0xff]);
+                    } else {
+                        bgra.extend_from_slice(&[px[0], px[1], px[2], 0xff]);
+                    }
+                }
+            }
+        }
+        Ok(Some(FaviconBitmap {
+            width: target_w,
+            height: target_h,
+            bgra,
+        }))
     }
 
     pub fn request_selected_text(&self, view: ViewId) -> anyhow::Result<String> {

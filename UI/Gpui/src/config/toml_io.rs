@@ -154,9 +154,76 @@ impl ConfigPaths {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedConfigLayer {
     pub settings: BTreeMap<String, SettingValue>,
+    pub search_engines: Vec<super::SearchEngine>,
     pub per_domain: BTreeMap<String, BTreeMap<String, SettingValue>>,
     pub bindings: BTreeMap<String, BTreeMap<String, Option<String>>>,
     pub warnings: Vec<String>,
+}
+
+fn parse_search_engines_table(
+    table: &toml::Table,
+    out_engines: &mut Vec<super::SearchEngine>,
+    out_map: &mut BTreeMap<String, String>,
+    has_structured: &mut bool,
+    warnings: &mut Vec<String>,
+) {
+    for (name, val) in table {
+        match val {
+            TomlValue::String(url) => {
+                let normalized = url.replace("{}", "$s");
+                out_map.insert(name.clone(), url.clone());
+                out_engines.push(super::SearchEngine {
+                    keywords: vec![name.clone()],
+                    url: normalized,
+                    blank: None,
+                    name: name.clone(),
+                });
+            }
+            TomlValue::Table(sub) => {
+                *has_structured = true;
+                let Some(url) = sub.get("url").and_then(TomlValue::as_str) else {
+                    warnings.push(format!("ignoring url.searchengines.{name}: missing string 'url'"));
+                    continue;
+                };
+                let blank = sub
+                    .get("blank")
+                    .and_then(TomlValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let keywords = match sub.get("keywords") {
+                    Some(TomlValue::String(s)) if !s.trim().is_empty() => vec![s.trim().to_owned()],
+                    Some(TomlValue::Array(items)) => items
+                        .iter()
+                        .filter_map(TomlValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    None if name == "DEFAULT" => vec!["DEFAULT".to_owned()],
+                    _ => {
+                        warnings.push(format!(
+                            "ignoring url.searchengines.{name}: expected 'keywords' as string or array"
+                        ));
+                        continue;
+                    }
+                };
+                if keywords.is_empty() {
+                    warnings.push(format!("ignoring url.searchengines.{name}: 'keywords' cannot be empty"));
+                    continue;
+                }
+                out_engines.push(super::SearchEngine {
+                    keywords,
+                    url: url.replace("{}", "$s"),
+                    blank,
+                    name: name.clone(),
+                });
+            }
+            other => warnings.push(format!(
+                "ignoring url.searchengines.{name}: expected string or table, got {}",
+                other.type_str()
+            )),
+        }
+    }
 }
 
 fn toml_scalar_to_string(value: &TomlValue) -> Option<String> {
@@ -346,7 +413,51 @@ pub fn parse_config_toml(content: &str) -> anyhow::Result<ParsedConfigLayer> {
             continue;
         }
 
+        if key == "url.searchengines"
+            && let TomlValue::Table(sub) = value
+        {
+            let mut plain_map = BTreeMap::new();
+            let mut has_structured = false;
+            parse_search_engines_table(
+                sub,
+                &mut layer.search_engines,
+                &mut plain_map,
+                &mut has_structured,
+                &mut layer.warnings,
+            );
+            if !has_structured && !plain_map.is_empty() {
+                layer
+                    .settings
+                    .insert("url.searchengines".to_owned(), SettingValue::StringMap(plain_map));
+            }
+            continue;
+        }
+
         if let TomlValue::Table(sub) = value {
+            if key == "url"
+                && let Some(TomlValue::Table(se_table)) = sub.get("searchengines")
+            {
+                let mut plain_map = BTreeMap::new();
+                let mut has_structured = false;
+                parse_search_engines_table(
+                    se_table,
+                    &mut layer.search_engines,
+                    &mut plain_map,
+                    &mut has_structured,
+                    &mut layer.warnings,
+                );
+                if !has_structured && !plain_map.is_empty() {
+                    layer
+                        .settings
+                        .insert("url.searchengines".to_owned(), SettingValue::StringMap(plain_map));
+                }
+                let mut rest = sub.clone();
+                rest.remove("searchengines");
+                if !rest.is_empty() {
+                    flatten_setting_table(key, &rest, &mut layer.settings, &mut layer.warnings);
+                }
+                continue;
+            }
             if schema::setting_meta(key).is_some_and(|meta| meta.setting_type == SettingType::StringMap) {
                 match toml_value_to_setting(key, value) {
                     Ok(setting) => {
@@ -417,9 +528,36 @@ pub fn render_toml_layer(
     per_domain: &BTreeMap<String, BTreeMap<String, SettingValue>>,
     bindings: &BTreeMap<String, BTreeMap<String, Option<String>>>,
 ) -> String {
+    render_toml_layer_with_engines(header, settings, &[], per_domain, bindings)
+}
+
+/// Serializes settings, structured `[url.searchengines]` entries, per-domain overrides, and bindings.
+pub fn render_toml_layer_with_engines(
+    header: &str,
+    settings: &BTreeMap<String, SettingValue>,
+    search_engines: &[super::SearchEngine],
+    per_domain: &BTreeMap<String, BTreeMap<String, SettingValue>>,
+    bindings: &BTreeMap<String, BTreeMap<String, Option<String>>>,
+) -> String {
     let mut out = String::from(header);
+    let mut root_scalars: Vec<(&String, String)> = Vec::new();
+    let mut table_scalars: BTreeMap<String, Vec<(&str, String)>> = BTreeMap::new();
     let mut map_settings: Vec<(&String, &BTreeMap<String, String>)> = Vec::new();
-    let mut wrote_scalars = false;
+
+    // Collect every table prefix that will be emitted so a scalar whose full key collides with a
+    // table (e.g. `tabs.tooltips` alongside `tabs.tooltips.show_url`) stays quoted at the root.
+    let mut table_prefixes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for key in settings.keys() {
+        let mut rest = key.as_str();
+        while let Some((prefix, _)) = rest.rsplit_once('.') {
+            table_prefixes.insert(prefix.to_owned());
+            rest = prefix;
+        }
+    }
+    if !search_engines.is_empty() {
+        table_prefixes.insert("url".to_owned());
+        table_prefixes.insert("url.searchengines".to_owned());
+    }
 
     for (key, value) in settings {
         if let SettingValue::StringMap(map) = value {
@@ -427,19 +565,48 @@ pub fn render_toml_layer(
             continue;
         }
         if let Some(rendered) = format_toml_scalar_or_list(value) {
-            if !wrote_scalars && !out.is_empty() && !out.ends_with("\n\n") {
-                out.push('\n');
+            if table_prefixes.contains(key) {
+                root_scalars.push((key, rendered));
+            } else if let Some((table_path, leaf)) = key.rsplit_once('.') {
+                table_scalars
+                    .entry(table_path.to_owned())
+                    .or_default()
+                    .push((leaf, rendered));
+            } else {
+                root_scalars.push((key, rendered));
             }
+        }
+    }
+
+    let format_table_path = |path: &str| path.split('.').map(format_toml_key).collect::<Vec<_>>().join(".");
+
+    if !root_scalars.is_empty() {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        for (key, rendered) in root_scalars {
             let _ = writeln!(out, "{} = {rendered}", format_toml_key(key));
-            wrote_scalars = true;
+        }
+    }
+
+    for (table_path, entries) in table_scalars {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "[{}]", format_table_path(&table_path));
+        for (leaf, rendered) in entries {
+            let _ = writeln!(out, "{} = {rendered}", format_toml_key(leaf));
         }
     }
 
     for (key, map) in map_settings {
+        if key == "url.searchengines" && !search_engines.is_empty() {
+            continue;
+        }
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
         }
-        let _ = writeln!(out, "[{}]", format_toml_key(key));
+        let _ = writeln!(out, "[{}]", format_table_path(key));
         for (entry_key, entry_value) in map {
             let _ = writeln!(
                 out,
@@ -447,6 +614,54 @@ pub fn render_toml_layer(
                 format_toml_key(entry_key),
                 format_toml_string(entry_value)
             );
+        }
+    }
+
+    if !search_engines.is_empty() {
+        let simple: Vec<&super::SearchEngine> = search_engines
+            .iter()
+            .filter(|e| e.blank.is_none() && e.keywords.len() == 1 && e.keywords[0] == e.name)
+            .collect();
+        let detailed: Vec<&super::SearchEngine> = search_engines
+            .iter()
+            .filter(|e| !(e.blank.is_none() && e.keywords.len() == 1 && e.keywords[0] == e.name))
+            .collect();
+        if !simple.is_empty() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str("[url.searchengines]\n");
+            for engine in simple {
+                let _ = writeln!(
+                    out,
+                    "{} = {}",
+                    format_toml_key(&engine.name),
+                    format_toml_string(&engine.url)
+                );
+            }
+        }
+        for engine in detailed {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "[url.searchengines.{}]", format_toml_key(&engine.name));
+            if engine.keywords.len() == 1 {
+                let _ = writeln!(out, "keywords = {}", format_toml_string(&engine.keywords[0]));
+            } else {
+                let list = engine
+                    .keywords
+                    .iter()
+                    .map(|k| format_toml_string(k))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(out, "keywords = [{list}]");
+            }
+            let _ = writeln!(out, "url = {}", format_toml_string(&engine.url));
+            if let Some(blank) = &engine.blank
+                && !blank.trim().is_empty()
+            {
+                let _ = writeln!(out, "blank = {}", format_toml_string(blank.trim()));
+            }
         }
     }
 
