@@ -366,6 +366,13 @@ impl Keymap {
         self.def(Mode::Normal, ";d", "hint links download", "Download link");
         self.def(Mode::Normal, ";h", "hint all hover", "Hover hint target");
         self.def(Mode::Normal, ";R", "hint all right-click", "Right-click hint target");
+        self.def(
+            Mode::Normal,
+            ";x",
+            "hint blocks hide",
+            "Hide an element on this site for good",
+        );
+        self.def(Mode::Normal, ";e", "hint all inspect", "Inspect hint target");
         self.def(Mode::Normal, "gi", "focus-input", "Focus first editable input");
         self.def(Mode::Normal, "]]", "follow-next", "Follow next page link");
         self.def(Mode::Normal, "[[", "follow-prev", "Follow previous page link");

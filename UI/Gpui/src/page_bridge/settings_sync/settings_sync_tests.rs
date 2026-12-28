@@ -423,3 +423,18 @@ fn patch_is_empty_only_without_any_field() {
         assert!(!patch.is_empty(), "{patch:?}");
     }
 }
+
+#[test]
+fn adblock_rules_become_the_custom_filters_of_the_engine() {
+    let mut sync = EngineSettingsSync::new();
+    let patch = sync.build_single_setting_patch(
+        "content.blocking.adblock.rules",
+        &list(&["example.com##.ad", "||ads.example^"]),
+        None,
+        false,
+    );
+    assert_eq!(
+        json_of(&patch),
+        json!({ "contentBlockers": { "customFilters": "example.com##.ad\n||ads.example^" } })
+    );
+}

@@ -553,21 +553,28 @@ fn empty_text(view: BuiltinView) -> &'static str {
 const STYLE: &str = r#"
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-html{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}
+html{--header:90px;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}
 body{margin:0}
 a{color:inherit;text-decoration:none}
-nav{position:fixed;top:0;left:0;bottom:0;width:220px;overflow-y:auto;padding:16px 8px;background:var(--surface);border-right:1px solid var(--surface2)}
-nav h3{margin:16px 8px 4px;font-size:12px;font-weight:600;color:var(--muted)}
-nav h3:first-child{margin-top:0}
-nav a{display:block;padding:3px 8px;border-radius:4px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-transform:capitalize}
-nav a:hover{background:var(--surface2);color:var(--fg)}
-nav a.current{background:var(--surface3);color:var(--fg)}
-main{margin-left:220px;padding:20px 28px 64px;max-width:1100px}
-header{display:flex;align-items:center;gap:12px;margin-bottom:8px}
-h1{margin:0;font-size:20px;font-weight:600;flex:none}
+header{position:sticky;top:0;z-index:2;height:var(--header);padding:0 28px;background:var(--bg);border-bottom:1px solid var(--surface2)}
+.bar{display:flex;align-items:center;gap:12px;height:52px;max-width:1180px;margin:0 auto}
+h1{margin:0;font-size:18px;font-weight:600;flex:none}
 #filter{flex:1;min-width:0}
 #count{flex:none;color:var(--muted);font-size:12px}
-h2{margin:24px 0 4px;font-size:13px;font-weight:600;color:var(--muted);text-transform:capitalize}
+.tabs{display:flex;gap:2px;height:calc(var(--header) - 53px);max-width:1180px;margin:0 auto;overflow-x:auto;scrollbar-width:none}
+.tabs a{flex:none;display:flex;align-items:center;padding:0 12px;color:var(--muted);white-space:nowrap;border-bottom:2px solid transparent}
+.tabs a:hover{color:var(--fg)}
+.tabs a.current{color:var(--fg);border-bottom-color:var(--accent)}
+.layout{display:grid;grid-template-columns:200px minmax(0,1fr);gap:32px;max-width:1180px;margin:0 auto;padding:20px 28px 64px}
+.layout.single{grid-template-columns:minmax(0,1fr)}
+nav{position:sticky;top:calc(var(--header) + 20px);align-self:start;max-height:calc(100vh - var(--header) - 40px);overflow-y:auto}
+nav h3{margin:0 8px 6px;font-size:12px;font-weight:600;color:var(--muted)}
+nav a{display:block;padding:3px 8px;border-radius:4px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-transform:capitalize}
+nav a:hover{background:var(--surface2);color:var(--fg)}
+section{scroll-margin-top:calc(var(--header) + 12px)}
+h2{margin:28px 0 8px;padding-bottom:6px;font-size:20px;font-weight:600;color:var(--fg);text-transform:capitalize;border-bottom:1px solid var(--surface2)}
+section:first-child h2{margin-top:0}
+@media (max-width:800px){.layout{grid-template-columns:minmax(0,1fr)}nav{display:none}}
 .row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;padding:8px;border-radius:4px;border-bottom:1px solid var(--surface)}
 .row:hover{background:var(--surface)}
 .text{flex:1 1 280px;min-width:0}
@@ -690,24 +697,32 @@ pub fn render_page(
     token: &str,
 ) -> String {
     let sections = sections_of(view, data);
-    let mut nav = String::from("<h3>Coccinel</h3>");
+    let mut tabs = String::new();
     for page in BuiltinView::ALL.into_iter().filter(|page| *page != BuiltinView::About) {
-        let current = if page == view { " class=\"current\"" } else { "" };
-        let _ = write!(nav, "<a href=\"{}\"{current}>{}</a>", page.url(), page.label());
+        let current = if page == view {
+            " class=\"current\" aria-selected=\"true\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            tabs,
+            "<a href=\"{}\" role=\"tab\"{current}>{}</a>",
+            page.url(),
+            page.label()
+        );
     }
     let has_headings = sections.len() > 1;
-    if has_headings {
-        nav.push_str("<h3>On this page</h3>");
-    }
+    let mut nav = String::from("<h3>On this page</h3>");
     let mut body = String::new();
     for (index, (group, rows)) in sections.iter().enumerate() {
         let id = anchor(&format!("{index}-{group}"));
+        let title = escape(&group.replace('_', " "));
         if has_headings {
-            let _ = write!(nav, "<a href=\"#{id}\">{}</a>", escape(group));
+            let _ = write!(nav, "<a href=\"#{id}\">{title}</a>");
         }
         let _ = write!(body, "<section id=\"{id}\">");
         if has_headings {
-            let _ = write!(body, "<h2>{}</h2>", escape(group));
+            let _ = write!(body, "<h2>{title}</h2>");
         }
         for row in rows {
             body.push_str(&row.html());
@@ -724,11 +739,17 @@ pub fn render_page(
     let label = view.label();
     format!(
         "<!DOCTYPE html><html style=\"{css}\"><head><meta charset=\"utf-8\"><title>{label}</title><style>{STYLE}</style></head>\
-         <body><nav>{nav}</nav><main><header><h1>{label}</h1>\
+         <body><header><div class=\"bar\"><h1>{label}</h1>\
          <input id=\"filter\" type=\"search\" placeholder=\"Filter\" aria-label=\"Filter\" value=\"{filter}\">\
-         <span id=\"count\"></span>{header_button}</header>{body}</main>\
+         <span id=\"count\"></span>{header_button}</div><div class=\"tabs\" role=\"tablist\">{tabs}</div></header>\
+         {layout}<main>{body}</main></div>\
          <script>const TOKEN = \"{token}\"; const PROMPT = \"{PAGE_PROMPT}\";{SCRIPT}</script></body></html>",
         css = theme_css(theme),
+        layout = if has_headings {
+            format!("<div class=\"layout\"><nav aria-label=\"Sections\">{nav}</nav>")
+        } else {
+            "<div class=\"layout single\">".to_owned()
+        },
         filter = escape(filter.unwrap_or("")),
         token = escape(token),
     )

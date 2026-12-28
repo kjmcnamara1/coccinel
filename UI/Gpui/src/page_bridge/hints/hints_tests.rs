@@ -535,6 +535,11 @@ fn custom_group_matches_role_aliases_and_free_text() {
     assert_eq!(ids("button"), vec![9]);
     assert_eq!(ids("img"), vec![7]);
     assert_eq!(ids("input"), vec![5, 6]);
+    assert_eq!(
+        ids("blocks"),
+        vec![7],
+        "blocks are boxes such as images, not links or inputs"
+    );
     assert_eq!(ids("page/2"), vec![3], "free text matches URLs");
     assert_eq!(ids("EMAIL"), vec![6], "free text matching ignores case");
     assert!(ids("no-such-thing").is_empty());

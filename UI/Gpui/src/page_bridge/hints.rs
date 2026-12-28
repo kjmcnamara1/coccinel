@@ -173,6 +173,8 @@ pub enum HintResolution {
     HoverAt(CssRect),
     RightClickAt(CssRect),
     DeleteNode(i64),
+    HideNode(i64),
+    InspectNode(i64),
     LuaPicked {
         request_id: u64,
         url: Option<String>,
@@ -261,6 +263,8 @@ fn extract_candidates(tree: &A11yTree, viewport: CssRect, group: &HintGroup) -> 
                 "img" | "image" | "images" => Some("image"),
                 "input" | "inputs" | "textarea" => Some("textbox"),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "heading" => Some("heading"),
+                // The boxes that pages fill with ads and banners, as Riptide's blocks group picks them.
+                "blocks" => Some("blocks"),
                 _ => None,
             };
             tree.nodes_in_dfs_order()
@@ -270,6 +274,22 @@ fn extract_candidates(tree: &A11yTree, viewport: CssRect, group: &HintGroup) -> 
                     let matches = match role_filter {
                         Some("image") => matches!(node.role.as_str(), "image" | "img"),
                         Some("textbox") => node.is_editable || node.role == "textbox" || node.role == "searchbox",
+                        Some("blocks") => matches!(
+                            node.role.as_str(),
+                            "generic"
+                                | "image"
+                                | "img"
+                                | "iframe"
+                                | "complementary"
+                                | "banner"
+                                | "region"
+                                | "article"
+                                | "figure"
+                                | "navigation"
+                                | "contentinfo"
+                                | "group"
+                                | "section"
+                        ),
                         Some(role) => node.role == role,
                         None => {
                             needle.is_empty()
@@ -854,6 +874,8 @@ impl HintsSession {
             HintTarget::Hover => HintResolution::HoverAt(candidate.rect),
             HintTarget::RightClick => HintResolution::RightClickAt(candidate.rect),
             HintTarget::Delete => HintResolution::DeleteNode(candidate.node_id),
+            HintTarget::Hide => HintResolution::HideNode(candidate.node_id),
+            HintTarget::Inspect => HintResolution::InspectNode(candidate.node_id),
             HintTarget::LuaCallback(request_id) => HintResolution::LuaPicked {
                 request_id,
                 url: cleaned_url,

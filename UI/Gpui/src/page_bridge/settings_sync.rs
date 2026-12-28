@@ -161,6 +161,11 @@ impl EngineSettingsSync {
         if let Some(enabled) = config.get("content.blocking.enabled").and_then(|v| v.as_bool()) {
             insert_nested(&mut target, "contentBlockers", "enabled", json!(enabled));
         }
+        if let Some(rules) = config.get("content.blocking.adblock.rules")
+            && let Some(list) = rules.as_string_list()
+        {
+            insert_nested(&mut target, "contentBlockers", "customFilters", json!(list.join("\n")));
+        }
         if let Some(whitelist) = config.get("content.blocking.whitelist")
             && let Some(list) = whitelist.as_string_list()
         {
@@ -251,6 +256,13 @@ impl EngineSettingsSync {
                 if let Some(enabled) = parse_bool_setting(value) {
                     insert_nested(&mut changes, "contentBlockers", "enabled", json!(enabled));
                     insert_nested(&mut self.last_json, "contentBlockers", "enabled", json!(enabled));
+                }
+            }
+            "content.blocking.adblock.rules" => {
+                if let Some(list) = value.as_string_list() {
+                    let filters = json!(list.join("\n"));
+                    insert_nested(&mut changes, "contentBlockers", "customFilters", filters.clone());
+                    insert_nested(&mut self.last_json, "contentBlockers", "customFilters", filters);
                 }
             }
             "content.blocking.whitelist" => {

@@ -772,6 +772,8 @@ fn parse_hint_target(raw: &str) -> HintTarget {
         "hover" => HintTarget::Hover,
         "right-click" | "context" => HintTarget::RightClick,
         "delete" => HintTarget::Delete,
+        "hide" => HintTarget::Hide,
+        "inspect" => HintTarget::Inspect,
         _ => HintTarget::Normal,
     }
 }

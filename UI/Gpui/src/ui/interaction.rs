@@ -391,7 +391,7 @@ impl Shell {
         let Some(menu) = &self.interaction.menu else {
             return;
         };
-        let (view, id) = (menu.view, menu.id);
+        let (view, id, position) = (menu.view, menu.id, menu.position);
         let Some(Row::Item {
             action: Some(action), ..
         }) = menu.rows.get(index).cloned()
@@ -415,7 +415,26 @@ impl Shell {
             MenuAction::Back => hub.go_back(view),
             MenuAction::Forward => hub.go_forward(view),
             MenuAction::Reload => hub.reload(view),
-            MenuAction::Inspect => hub.inspect_context_menu_element(view),
+            // The engine knows the element under the menu once the inspector listens; until then, the accessibility
+            // tree finds it.
+            MenuAction::Inspect if self.inspector_listens_to(view) => hub.inspect_context_menu_element(view),
+            MenuAction::Inspect => {
+                let Some(pane) = self.pane_of(view).map(|index| &self.panes[index]) else {
+                    return;
+                };
+                let at = position - pane.origin;
+                let node = self
+                    .riptide
+                    .page_bridge
+                    .trees
+                    .tree(view)
+                    .and_then(|tree| tree.hit_test(f32::from(at.x), f32::from(at.y)).map(|node| node.id));
+                let request = match node {
+                    Some(node) => super::inspector::Request::Inspect(node),
+                    None => super::inspector::Request::Show,
+                };
+                self.request_inspector(view, request, window, cx);
+            }
         }
     }
 

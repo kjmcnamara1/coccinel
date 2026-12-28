@@ -493,6 +493,10 @@ pub enum HintTarget {
     Hover,
     RightClick,
     Delete,
+    /// Hides the element for good, with a rule of the content blocker for the site.
+    Hide,
+    /// Shows the element in the inspector.
+    Inspect,
     LuaCallback(u64),
 }
 

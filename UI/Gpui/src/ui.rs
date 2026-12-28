@@ -8,6 +8,7 @@
 
 mod chrome;
 mod dialogs;
+mod inspector;
 mod interaction;
 mod keys;
 mod omnibox;
@@ -130,6 +131,7 @@ struct Shell {
     palette: Option<Palette>,
     tabs: tabs::TabState,
     interaction: interaction::Interaction,
+    inspector: inspector::Inspector,
     dialogs: dialogs::Dialogs,
     omnibox: omnibox::OmniboxState,
     pub(super) riptide: riptide::RiptideState,
@@ -151,6 +153,7 @@ impl Shell {
             palette: None,
             tabs: tabs::TabState::default(),
             interaction: Default::default(),
+            inspector: Default::default(),
             dialogs: Default::default(),
             omnibox: Default::default(),
             riptide: riptide::RiptideState::new(),
@@ -265,10 +268,12 @@ impl Render for Shell {
         } else {
             "Browser"
         };
+        let inspector = self.render_inspector(&model.config.theme, window, cx);
         let root = chrome::render_chrome_shell_with_state(
             &model,
             window,
             cx,
+            inspector,
             |view, cx| {
                 if let Some(index) = self.pane_of(view) {
                     self.render_pane(index, cx).into_any_element()
@@ -282,6 +287,7 @@ impl Render for Shell {
 
         let root = self.on_tabs_actions(root, cx);
         let root = self.on_dialogs_actions(root, cx);
+        let root = self.on_inspector_actions(root, cx);
         let root = self.on_interaction_actions(root, cx);
         let root = self.on_omnibox_actions(root, cx);
         let root = self.on_riptide_actions(root, cx);

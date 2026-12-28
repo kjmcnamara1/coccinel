@@ -145,11 +145,10 @@ impl Menu {
         self.item("Learn Spelling", MenuAction::LearnMisspelling(word.clone()));
     }
 
-    fn inspect_action(&mut self, request: &ContextMenuRequest) {
-        if request.can_inspect_element {
-            self.separator();
-            self.item("Inspect Element", MenuAction::Inspect);
-        }
+    fn inspect_action(&mut self) {
+        // The inspector opens for it when it is not open yet.
+        self.separator();
+        self.item("Inspect Element", MenuAction::Inspect);
     }
 
     fn page(&mut self, request: &ContextMenuRequest, view: &ViewInfo) {
@@ -171,7 +170,7 @@ impl Menu {
         }
         self.separator();
         self.text_edit_actions(request.is_editable, request.selected_text.is_some());
-        self.inspect_action(request);
+        self.inspect_action();
     }
 
     fn image(&mut self, request: &ContextMenuRequest, url: &str) {
@@ -190,7 +189,7 @@ impl Menu {
         );
         self.item("Copy Image Address", MenuAction::CopyText(url.to_owned()));
         self.navigate("Save Image As…", NavigationTarget::Resource, SaveAs);
-        self.inspect_action(request);
+        self.inspect_action();
     }
 
     fn media(&mut self, request: &ContextMenuRequest) {
@@ -251,7 +250,7 @@ impl Menu {
             };
             self.item(label, MenuAction::CopyText(url_text(url)));
         }
-        self.inspect_action(request);
+        self.inspect_action();
     }
 
     /// Leaves out the separators at the ends and the ones that follow another, as a QMenu does.
@@ -277,7 +276,7 @@ pub(super) fn rows(request: &ContextMenuRequest, view: &ViewInfo) -> Vec<Row> {
     match request.kind {
         ContextMenuKind::Link if request.link_url.is_some() => {
             menu.link_actions(&url_text(request.link_url.as_ref().unwrap()));
-            menu.inspect_action(request);
+            menu.inspect_action();
         }
         ContextMenuKind::Image if request.resource_url.is_some() => {
             menu.image(request, &url_text(request.resource_url.as_ref().unwrap()));

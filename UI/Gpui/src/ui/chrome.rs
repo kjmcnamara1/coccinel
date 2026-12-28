@@ -195,7 +195,7 @@ pub fn render_chrome_shell<S: 'static>(
     render_pane: impl Fn(ViewId, &Context<S>) -> AnyElement,
     on_action: impl Fn(ChromeAction, &mut Window, &mut Context<S>) + 'static,
 ) -> Div {
-    render_chrome_shell_with_state(model, window, cx, render_pane, move |_, action, window, cx| {
+    render_chrome_shell_with_state(model, window, cx, None, render_pane, move |_, action, window, cx| {
         on_action(action, window, cx);
     })
 }
@@ -205,6 +205,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
     model: &ChromeModel,
     _window: &Window,
     cx: &Context<S>,
+    side_panel: Option<AnyElement>,
     render_pane: impl Fn(ViewId, &Context<S>) -> AnyElement,
     on_action: impl Fn(&mut S, ChromeAction, &mut Window, &mut Context<S>) + 'static,
 ) -> Div {
@@ -316,6 +317,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         })
         .children(left_panels)
         .child(center_column)
+        .children(side_panel)
         .children(right_panels)
         .when(show_right_sidebar, |el| {
             el.child(sidebar::render_sidebar(model, cx, &action_handler))

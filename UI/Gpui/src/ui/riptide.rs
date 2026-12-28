@@ -50,6 +50,7 @@ use crate::ui::chrome::{
     LayoutRect, LogMessageEntry, PageData, PluginEntry, SettingControl, SettingEntry as ChromeSettingEntry,
     StatusbarData, control_text, convert_favicon_to_render_image, render_page, theme_css,
 };
+use crate::ui::inspector::Request as InspectorRequest;
 use crate::ui::keys::{
     CommandConfirm, CommandDismiss, CommandHistoryNext, CommandHistoryPrev, CommandNext, CommandPrev,
     CommandToggleMark, Confirm, Dismiss, InputConfirm, InputDismiss, Next, Previous, ToggleCompact,
@@ -98,7 +99,7 @@ impl AppRuntime {
         }
     }
 
-    fn sync_lua_settings(&mut self) {
+    pub(super) fn sync_lua_settings(&mut self) {
         let names: Vec<&str> = setting_names().collect();
         self.lua.sync_from_config(&self.config, &names);
     }
@@ -2076,9 +2077,16 @@ impl Shell {
                 self.open_url_with_target(&url, OpenTarget::TabBg, window, cx);
                 self.push_status_message(MessageLevel::Info, "download", format!("Opened {url}"));
             }
+            // The engine has no accessibility action that removes or hides an element, so these go through the
+            // inspector's connection.
             HintResolution::DeleteNode(node_id) => {
-                self.hub
-                    .perform_accessibility_action(view, node_id, "delete", AccessibilityActionValue::Empty);
+                self.request_inspector(view, InspectorRequest::Delete(node_id), window, cx)
+            }
+            HintResolution::HideNode(node_id) => {
+                self.request_inspector(view, InspectorRequest::Hide(node_id), window, cx)
+            }
+            HintResolution::InspectNode(node_id) => {
+                self.request_inspector(view, InspectorRequest::Inspect(node_id), window, cx)
             }
             HintResolution::LuaPicked { request_id, url, text } => {
                 self.riptide.active_hint_request_id = None;
@@ -3209,10 +3217,7 @@ impl Shell {
                 Some(want) => self.set_fullscreen(want, window, cx),
                 None => self.toggle_fullscreen(window, cx),
             },
-            BrowserCommand::Devtools => {
-                self.hub.toggle_devtools_enabled();
-                self.hub.launch_devtools_client();
-            }
+            BrowserCommand::Devtools => self.toggle_inspector(window, cx),
             BrowserCommand::ViewSource { target } => {
                 let _ = target;
                 self.with_active_view(crate::hub::Hub::get_source);
@@ -4373,6 +4378,8 @@ impl Shell {
                 cx.notify();
             }
             PageBridgeEvent::AccessibilityFocusChanged { view: _, node_id: _ } => {}
+            PageBridgeEvent::DevtoolsEnabled(port) => self.devtools_enabled(Some(port), window, cx),
+            PageBridgeEvent::DevtoolsDisabled => self.devtools_enabled(None, window, cx),
             PageBridgeEvent::FaviconChanged { view, favicon } => {
                 if let Some(bitmap) = &favicon
                     && let Some(image) = convert_favicon_to_render_image(bitmap)

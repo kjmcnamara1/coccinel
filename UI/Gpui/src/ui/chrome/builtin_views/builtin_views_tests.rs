@@ -93,6 +93,11 @@ fn settings_get_the_control_their_type_needs() {
     // A heading and a table of contents entry for each group.
     assert_eq!(html.matches("<h2>").count(), 3);
     assert!(html.contains("<h3>On this page</h3>"));
+    // The other pages are tabs across the top, with this one chosen.
+    assert!(
+        html.contains("<a href=\"about:settings\" role=\"tab\" class=\"current\" aria-selected=\"true\">Settings</a>")
+    );
+    assert!(html.contains("<a href=\"about:history\" role=\"tab\">History</a>"));
     assert!(html.contains("const TOKEN = \"tok\""));
 }
 

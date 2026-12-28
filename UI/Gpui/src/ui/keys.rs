@@ -43,6 +43,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     super::tabs::bind_keys(cx);
     super::dialogs::bind_keys(cx);
     super::interaction::bind_keys(cx);
+    super::inspector::bind_keys(cx);
     super::omnibox::bind_keys(cx);
     let browser = Some("Browser");
     let palette = Some("Palette");

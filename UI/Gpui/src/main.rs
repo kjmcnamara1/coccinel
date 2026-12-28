@@ -6,6 +6,7 @@
 
 mod config;
 mod contract;
+mod devtools;
 mod hub;
 mod input;
 mod lua_rt;

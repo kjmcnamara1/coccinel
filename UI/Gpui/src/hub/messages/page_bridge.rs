@@ -34,6 +34,9 @@ const SCREENSHOT_TYPE_FULL: i32 = 1;
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum PageBridgeEvent {
+    /// The DevTools server listens on this port of this machine.
+    DevtoolsEnabled(u16),
+    DevtoolsDisabled,
     AccessibilityTreeReceived {
         view: ViewId,
         sequence: u64,
@@ -247,6 +250,8 @@ fn decode_event(message_id: i32, decoder: &mut Decoder<'_>) -> Result<Option<Pag
                 async_scroll_performed_default_action,
             }
         }
+        hub_client::APP_DID_ENABLE_DEVTOOLS => PageBridgeEvent::DevtoolsEnabled(decoder.decode()?),
+        hub_client::APP_DID_DISABLE_DEVTOOLS => PageBridgeEvent::DevtoolsDisabled,
         _ => return Ok(None),
     };
     Ok(Some(event))

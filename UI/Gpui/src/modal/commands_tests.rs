@@ -910,6 +910,8 @@ fn hint_targets_and_rapid_flag() {
         ("right-click", HintTarget::RightClick),
         ("context", HintTarget::RightClick),
         ("delete", HintTarget::Delete),
+        ("hide", HintTarget::Hide),
+        ("inspect", HintTarget::Inspect),
         ("unknown-target", HintTarget::Normal),
     ] {
         assert_eq!(
