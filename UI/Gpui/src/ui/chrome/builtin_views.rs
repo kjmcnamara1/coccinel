@@ -209,6 +209,8 @@ pub struct SettingEntry {
     pub default_value: String,
     pub description: String,
     pub is_modified: bool,
+    /// Whether the browser acts on the setting yet; see `config::schema::NO_EFFECT_YET`.
+    pub has_effect: bool,
     pub control: SettingControl,
 }
 
@@ -451,8 +453,9 @@ fn setting_row(entry: &SettingEntry) -> Row {
     };
     let mut row = Row::new(&entry.name, &detail, "");
     let modified = if entry.is_modified { " data-modified" } else { "" };
+    let inert = if entry.has_effect { "" } else { " data-inert" };
     row.attributes = format!(
-        " id=\"{}\" data-name=\"{}\" data-kind=\"{kind}\" data-setting{modified}",
+        " id=\"{}\" data-name=\"{}\" data-kind=\"{kind}\" data-setting{modified}{inert}",
         anchor(&entry.name),
         escape(&entry.name)
     );
@@ -561,6 +564,8 @@ header{position:sticky;top:0;z-index:2;height:var(--header);padding:0 28px;backg
 h1{margin:0;font-size:18px;font-weight:600;flex:none}
 #filter{flex:1;min-width:0}
 #count{flex:none;color:var(--muted);font-size:12px}
+.toggle{flex:none;display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px;white-space:nowrap;cursor:pointer}
+.toggle input{margin:0;accent-color:var(--accent)}
 .tabs{display:flex;gap:2px;height:calc(var(--header) - 53px);max-width:1180px;margin:0 auto;overflow-x:auto;scrollbar-width:none}
 .tabs a{flex:none;display:flex;align-items:center;padding:0 12px;color:var(--muted);white-space:nowrap;border-bottom:2px solid transparent}
 .tabs a:hover{color:var(--fg)}
@@ -583,6 +588,7 @@ section:first-child h2{margin-top:0}
 .value{flex:none;max-width:40%;color:var(--accent);font:12px ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .link .title{color:var(--accent)}
 [data-modified] .title::after{content:" modified";color:var(--yellow);font-size:11px}
+[data-inert] .title::before{content:"no effect yet ";color:var(--muted);font-size:11px;border:1px solid var(--surface2);border-radius:3px;padding:0 4px;margin-right:6px}
 .control{flex:0 1 380px;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:8px}
 .error{flex-basis:100%;color:var(--red);font-size:12px}
 .error:empty{display:none}
@@ -641,6 +647,7 @@ const settle = (row, answer) => {
   row.querySelector(".error").textContent = answer.ok ? "" : answer.error;
   if (!answer.ok) return;
   if (answer.modified) row.setAttribute("data-modified", ""); else row.removeAttribute("data-modified");
+  if (changedOnly && changedOnly.checked) refilter();
   if (typeof answer.value === "string") show(row, answer.value);
   if (answer.css) document.documentElement.style.cssText = answer.css;
 };
@@ -667,24 +674,37 @@ for (const button of document.querySelectorAll("[data-op]")) {
 }
 const filter = document.getElementById("filter");
 const count = document.getElementById("count");
+const changedOnly = document.getElementById("changed");
+// The rows are read once; a filter then only touches the rows whose visibility changes, as each change costs a layout.
+const sections = [...document.querySelectorAll("section")].map((section) => ({
+  section,
+  entry: document.querySelector(`nav a[href="#${section.id}"]`),
+  shown: true,
+  rows: [...section.querySelectorAll(".row")].map((row) => ({ row, search: row.dataset.search, shown: true })),
+}));
+const total = sections.reduce((sum, section) => sum + section.rows.length, 0);
 const refilter = () => {
   const words = filter.value.toLowerCase().split(/\s+/).filter((word) => word.length > 0);
-  let shown = 0, total = 0;
-  for (const section of document.querySelectorAll("section")) {
+  const onlyChanged = changedOnly !== null && changedOnly.checked;
+  let shown = 0;
+  for (const group of sections) {
     let any = false;
-    for (const row of section.querySelectorAll(".row")) {
-      total++;
-      const matches = words.every((word) => row.dataset.search.includes(word));
-      row.hidden = !matches;
+    for (const item of group.rows) {
+      const matches = (!onlyChanged || item.row.hasAttribute("data-modified")) && words.every((word) => item.search.includes(word));
+      if (matches !== item.shown) { item.row.hidden = !matches; item.shown = matches; }
       if (matches) { any = true; shown++; }
     }
-    section.hidden = !any;
-    const entry = document.querySelector(`nav a[href="#${section.id}"]`);
-    if (entry) entry.hidden = !any;
+    if (any !== group.shown) {
+      group.section.hidden = !any;
+      if (group.entry) group.entry.hidden = !any;
+      group.shown = any;
+    }
   }
-  count.textContent = words.length > 0 ? `${shown} of ${total}` : `${total}`;
+  count.textContent = shown === total ? `${total}` : `${shown} of ${total}`;
 };
-filter.addEventListener("input", refilter);
+let pending = 0;
+filter.addEventListener("input", () => { if (!pending) pending = requestAnimationFrame(() => { pending = 0; refilter(); }); });
+if (changedOnly) changedOnly.addEventListener("change", refilter);
 refilter();
 "##;
 
@@ -734,6 +754,9 @@ pub fn render_page(
     }
     let header_button = match view {
         BuiltinView::Messages if !data.messages.is_empty() => "<button data-op=\"clear-messages\">Clear</button>",
+        BuiltinView::Settings => {
+            "<label class=\"toggle\"><input id=\"changed\" type=\"checkbox\"> Changed only</label>"
+        }
         _ => "",
     };
     let label = view.label();

@@ -987,11 +987,8 @@ mod tests {
         assert!(cfg.insert_auto_enter());
         assert!(cfg.insert_auto_leave());
 
-        // Default search engines
-        let engines = cfg.search_engines().unwrap();
-        for key in ["DEFAULT", "g", "d", "w", "gh", "c", "py", "y"] {
-            assert!(engines.contains_key(key), "missing default search engine {key}");
-        }
+        // No search engines until the user names some.
+        assert!(cfg.search_engines().unwrap().is_empty());
 
         // Default aliases
         let aliases = cfg.aliases().unwrap();

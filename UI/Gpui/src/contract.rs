@@ -231,6 +231,15 @@ pub struct ThemePalette {
     pub orange: u32,
 }
 
+/// A font of the chrome, from a setting such as "bold 12px monospace".
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontSpec {
+    pub family: String,
+    pub size: f32,
+    pub is_bold: bool,
+    pub is_italic: bool,
+}
+
 /// Fully resolved chrome theme colors (all `0xRRGGBBAA` for `gpui::rgba`) and layout metrics.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedTheme {
@@ -324,10 +333,24 @@ pub struct ResolvedTheme {
 
     pub font_family: String,
     pub font_size: f32,
+    /// The fonts of `fonts.*` beyond the default, by the name after `fonts.`, as `hints` or `tabs.selected`.
+    pub fonts: std::collections::BTreeMap<String, FontSpec>,
     pub tab_radius: f32,
     pub overlay_radius: f32,
     pub hint_radius: f32,
     pub page_inset: f32,
+}
+
+impl ResolvedTheme {
+    /// The font of `fonts.<name>`, or the default font of the chrome.
+    pub fn font(&self, name: &str) -> FontSpec {
+        self.fonts.get(name).cloned().unwrap_or_else(|| FontSpec {
+            family: self.font_family.clone(),
+            size: self.font_size,
+            is_bold: false,
+            is_italic: false,
+        })
+    }
 }
 
 impl Default for ResolvedTheme {

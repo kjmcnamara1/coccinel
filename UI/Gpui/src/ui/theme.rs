@@ -158,6 +158,29 @@ pub fn effective_page_inset(theme: &crate::contract::ResolvedTheme, compact: boo
     }
 }
 
+/// Gives an element the family, size and style of a font of `fonts.*`.
+pub fn with_font<E: gpui::Styled>(element: E, font: &crate::contract::FontSpec) -> E {
+    let element = element.font_family(font.family.clone()).text_size(gpui::px(font.size));
+    let element = if font.is_bold {
+        element.font_weight(gpui::FontWeight::BOLD)
+    } else {
+        element
+    };
+    if font.is_italic { element.italic() } else { element }
+}
+
+/// The font of a tab's title, by whether the tab is the current one.
+pub fn tab_font<E: gpui::Styled>(element: E, theme: &crate::contract::ResolvedTheme, is_selected: bool) -> E {
+    with_font(
+        element,
+        &theme.font(if is_selected {
+            "tabs.selected"
+        } else {
+            "tabs.unselected"
+        }),
+    )
+}
+
 #[cfg(test)]
 mod theme_tests;
 

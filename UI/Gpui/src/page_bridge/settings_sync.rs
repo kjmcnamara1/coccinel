@@ -15,6 +15,45 @@ use crate::hub::Hub;
 
 /// Canonicalizes a host or URL pattern to match `Web::canonical_content_blocking_host` in
 /// `Libraries/LibWebCommon/Loader/ContentBlocking.cpp`.
+/// The general filter lists that the engine knows by name, from `WebView::Settings`. It turns each off unless the list
+/// of `content.blocking.adblock.lists` names it, and subscribes to the other lists of it.
+const BUILT_IN_FILTER_LISTS: &[(&str, &str)] = &[
+    ("easyList", "https://easylist.to/easylist/easylist.txt"),
+    ("easyPrivacy", "https://easylist.to/easylist/easyprivacy.txt"),
+    ("easyListCookie", "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt"),
+    ("fanboyAnnoyances", "https://secure.fanboy.co.nz/fanboy-annoyance.txt"),
+    ("fanboySocial", "https://easylist.to/easylist/fanboy-social.txt"),
+    (
+        "adblockWarningRemoval",
+        "https://easylist-downloads.adblockplus.org/antiadblockfilters.txt",
+    ),
+];
+
+fn filter_lists_json(urls: &[String]) -> (Value, Value) {
+    let mut built_in = Map::new();
+    for (identifier, url) in BUILT_IN_FILTER_LISTS {
+        built_in.insert(
+            (*identifier).to_owned(),
+            json!(urls.iter().any(|entry| entry.trim() == *url)),
+        );
+    }
+    let custom: Vec<Value> = urls
+        .iter()
+        .map(|url| url.trim())
+        .filter(|url| !BUILT_IN_FILTER_LISTS.iter().any(|(_, known)| known == url))
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(|url| {
+            // An identifier of letters, digits and dashes that stays the same for the same address.
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for byte in url.bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+            json!({ "identifier": format!("list-{hash:016x}"), "url": url, "enabled": true })
+        })
+        .collect();
+    (Value::Object(built_in), Value::Array(custom))
+}
+
 pub fn canonicalize_host(pattern: &str) -> Option<String> {
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
@@ -47,6 +86,46 @@ fn map_preferred_color_scheme(value: &str) -> &'static str {
         _ => "system",
     }
 }
+
+/// The settings that are one value of `Settings.json` each, as (section, key, value). The engine has no global "allow"
+/// for a permission, so true asks, as the engine asks for a site that has not decided.
+fn plain_engine_value(name: &str, value: &SettingValue) -> Option<(&'static str, &'static str, Value)> {
+    let permission = |section| {
+        let policy = match value {
+            SettingValue::Bool(false) => "block",
+            SettingValue::String(text) if text == "false" => "block",
+            _ => "ask",
+        };
+        Some((section, "policy", json!(policy)))
+    };
+    match name {
+        "content.geolocation" => permission("geolocation"),
+        "content.notifications.enabled" => permission("notifications"),
+        "content.media.video_capture" => permission("camera"),
+        "content.media.audio_capture" => permission("microphone"),
+        "zoom.default" => {
+            let percent = value
+                .as_str()?
+                .trim()
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .ok()?;
+            (percent > 0.0).then(|| ("content", "defaultZoomLevelFactor", json!(percent / 100.0)))
+        }
+        "scrolling.bar" => Some(("appearance", "alwaysShowScrollbars", json!(value.as_str()? == "always"))),
+        _ => None,
+    }
+}
+
+const PLAIN_ENGINE_SETTINGS: &[&str] = &[
+    "content.geolocation",
+    "content.notifications.enabled",
+    "content.media.video_capture",
+    "content.media.audio_capture",
+    "zoom.default",
+    "scrolling.bar",
+];
 
 fn map_autoplay_policy(value: &SettingValue) -> Option<&'static str> {
     match value {
@@ -166,6 +245,18 @@ impl EngineSettingsSync {
         {
             insert_nested(&mut target, "contentBlockers", "customFilters", json!(list.join("\n")));
         }
+        for name in PLAIN_ENGINE_SETTINGS {
+            if let Some((section, key, value)) = config.get(name).and_then(|value| plain_engine_value(name, &value)) {
+                insert_nested(&mut target, section, key, value);
+            }
+        }
+        if let Some(lists) = config.get("content.blocking.adblock.lists")
+            && let Some(list) = lists.as_string_list()
+        {
+            let (built_in, custom) = filter_lists_json(list);
+            insert_nested(&mut target, "contentBlockers", "builtInLists", built_in);
+            insert_nested(&mut target, "contentBlockers", "customSubscriptions", custom);
+        }
         if let Some(whitelist) = config.get("content.blocking.whitelist")
             && let Some(list) = whitelist.as_string_list()
         {
@@ -256,6 +347,21 @@ impl EngineSettingsSync {
                 if let Some(enabled) = parse_bool_setting(value) {
                     insert_nested(&mut changes, "contentBlockers", "enabled", json!(enabled));
                     insert_nested(&mut self.last_json, "contentBlockers", "enabled", json!(enabled));
+                }
+            }
+            name if pattern.is_none() && PLAIN_ENGINE_SETTINGS.contains(&name) => {
+                if let Some((section, key, value)) = plain_engine_value(name, value) {
+                    insert_nested(&mut changes, section, key, value.clone());
+                    insert_nested(&mut self.last_json, section, key, value);
+                }
+            }
+            "content.blocking.adblock.lists" => {
+                if let Some(list) = value.as_string_list() {
+                    let (built_in, custom) = filter_lists_json(list);
+                    for (key, value) in [("builtInLists", built_in), ("customSubscriptions", custom)] {
+                        insert_nested(&mut changes, "contentBlockers", key, value.clone());
+                        insert_nested(&mut self.last_json, "contentBlockers", key, value);
+                    }
                 }
             }
             "content.blocking.adblock.rules" => {

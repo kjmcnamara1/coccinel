@@ -687,6 +687,10 @@ impl Shell {
     }
 
     fn render_context_menu(&self, menu: &ContextMenu, cx: &Context<Self>) -> AnyElement {
+        let font = {
+            use crate::contract::ConfigAccess as _;
+            self.riptide.app.borrow().config.theme().font("contextmenu")
+        };
         let rows = menu.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div()
                 .mx(px(4.0))
@@ -708,6 +712,7 @@ impl Shell {
                     .h(px(28.0))
                     .px(px(10.0))
                     .rounded(px(6.0))
+                    .map(|row| super::theme::with_font(row, &font))
                     .text_color(rgb(if is_enabled { TEXT } else { DISABLED }))
                     .when(is_enabled && menu.selected == Some(index), |row| {
                         row.bg(rgb(SELECTED_ROW))

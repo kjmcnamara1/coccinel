@@ -936,11 +936,32 @@ impl Shell {
     pub(super) fn sync_engine_settings(&mut self) {
         let patch = {
             let app = self.riptide.app.borrow();
-            let empty = BTreeMap::new();
+            // The engine keeps dark mode by exact host, so each host that is open or named gets the value that the
+            // patterns give it.
+            const DARK: &str = "colors.webpage.darkmode.enabled";
+            let named = app
+                .config
+                .per_domain_overrides()
+                .iter()
+                .filter(|(_, values)| values.contains_key(DARK))
+                .filter(|(pattern, _)| !pattern.contains('*'))
+                .filter_map(|(pattern, _)| crate::page_bridge::settings_sync::canonicalize_host(pattern));
+            let open = self
+                .panes
+                .iter()
+                .filter_map(|pane| crate::page_bridge::settings_sync::canonicalize_host(&pane.state.url))
+                .filter(|host| !host.is_empty());
+            let dark_per_host: BTreeMap<String, bool> = named
+                .chain(open)
+                .map(|host| {
+                    let enabled = app.config.get_bool_for_url(DARK, &format!("https://{host}/"));
+                    (host, enabled)
+                })
+                .collect();
             self.riptide
                 .page_bridge
                 .settings_sync
-                .build_full_patch(&app.config, &empty)
+                .build_full_patch(&app.config, &dark_per_host)
         };
         if !patch.is_empty() {
             self.riptide.page_bridge.settings_sync.apply_to_hub(&self.hub, &patch);
@@ -1630,10 +1651,13 @@ impl Shell {
         let text = field.read(cx).text.clone();
         let is_search = self.riptide.command_is_search;
         let backward = self.riptide.command_search_backward;
+        // Enter in :tab-select takes the top tab of the list when none is chosen.
+        let picks_top = text.split_whitespace().next() == Some("tab-select");
         let selected_value = self
             .riptide
             .completion_state
             .selected
+            .or(picks_top.then_some(0))
             .and_then(|idx| self.riptide.completion_state.items.get(idx))
             .map(|item| item.value.clone());
         self.dismiss_command_overlay(window, cx);
@@ -1724,20 +1748,31 @@ impl Shell {
         }
     }
 
+    /// The tabs, numbered from 1 as the tab bar numbers them, the most recently used first and the current tab last.
+    fn tabs_by_recent_use(&self) -> Vec<TabEntry> {
+        let mut tabs: Vec<(u64, TabEntry)> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| {
+                let order = if index == self.active { 0 } else { pane.last_used + 1 };
+                let entry = TabEntry {
+                    index: index + 1,
+                    title: pane.state.title.clone(),
+                    url: self.shown_url(&pane.state.url),
+                };
+                (order, entry)
+            })
+            .collect();
+        tabs.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+        tabs.into_iter().map(|(_, entry)| entry).collect()
+    }
+
     fn refresh_command_completions(&mut self, input: &str) {
         let url = self.active_url();
         let history = self.history_entries_for_completion(200);
         let bookmarks = self.bookmarks_for_completion();
-        let tabs: Vec<TabEntry> = self
-            .panes
-            .iter()
-            .enumerate()
-            .map(|(index, pane)| TabEntry {
-                index,
-                title: pane.state.title.clone(),
-                url: pane.state.url.clone(),
-            })
-            .collect();
+        let tabs = self.tabs_by_recent_use();
         let commands = self.riptide.modal.commands().all_commands();
         let items = {
             let mut app = self.riptide.app.borrow_mut();
@@ -2456,6 +2491,12 @@ impl Shell {
                     TabFocusTarget::Index(idx) if idx < 0 => (len as isize + idx).clamp(0, len as isize - 1) as usize,
                     TabFocusTarget::Index(idx) => idx.saturating_sub(1).clamp(0, len as isize - 1) as usize,
                     TabFocusTarget::Last => len - 1,
+                    TabFocusTarget::Next if !self.riptide.app.borrow().config.tab_wrap() => {
+                        (self.active + 1).min(len - 1)
+                    }
+                    TabFocusTarget::Prev if !self.riptide.app.borrow().config.tab_wrap() => {
+                        self.active.saturating_sub(1)
+                    }
                     TabFocusTarget::Next => (self.active + 1) % len,
                     TabFocusTarget::Prev => (self.active + len - 1) % len,
                 };
@@ -2495,12 +2536,24 @@ impl Shell {
                     self.toggle_muted(window, cx);
                 }
             }
+            // A number is the tab's number in the tab bar; other text picks the best match, as the list shows it.
             BrowserCommand::TabSelect { query } => {
-                let initial = match query {
-                    Some(q) => format!("tab-focus {q}"),
-                    None => "tab-focus ".to_owned(),
+                let query = query.unwrap_or_default();
+                let data = CompletionData {
+                    tabs: self.tabs_by_recent_use(),
+                    ..CompletionData::default()
                 };
-                self.open_command_overlay(":", &initial, false, false, window, cx);
+                let number = query.trim().parse::<usize>().ok().or_else(|| {
+                    crate::modal::complete_tabs(&query, &data)
+                        .first()
+                        .and_then(|item| item.value.parse().ok())
+                });
+                match number {
+                    Some(number) if (1..=self.panes.len()).contains(&number) => self.select_tab(number - 1, window, cx),
+                    _ => {
+                        self.push_status_message(MessageLevel::Error, "tab-select", format!("No tab matches '{query}'"))
+                    }
+                }
             }
             BrowserCommand::TabUndo { window: _, depth } => {
                 for _ in 0..depth.max(1) {
@@ -3192,8 +3245,23 @@ impl Shell {
             BrowserCommand::AdblockToggle { pattern } => {
                 self.toggle_bool_setting("content.blocking.enabled", pattern.as_deref(), window, cx)
             }
+            // The engine updates its filter lists itself; uBlock Origin is downloaded again.
             BrowserCommand::AdblockUpdate => {
-                self.push_status_message(MessageLevel::Info, "adblock", "Content blocking lists managed by Hub");
+                let file = super::extensions::ublock_origin_file(&self.riptide.app.borrow().config.paths().data_dir);
+                let download = super::extensions::download_ublock_origin(file);
+                self.push_status_message(MessageLevel::Info, "adblock", "Downloading uBlock Origin");
+                cx.spawn(async move |_, cx| {
+                    let done = cx
+                        .background_spawn(async move { download.join().unwrap_or(false) })
+                        .await;
+                    let text = if done {
+                        "uBlock Origin is updated; it loads at the next start of the browser"
+                    } else {
+                        "uBlock Origin could not be downloaded"
+                    };
+                    Shell::tell_all(cx, text);
+                })
+                .detach();
             }
             BrowserCommand::DarkmodeToggle { pattern } => {
                 self.toggle_bool_setting("colors.webpage.darkmode.enabled", pattern.as_deref(), window, cx);
@@ -3289,19 +3357,38 @@ impl Shell {
     }
 
     fn toggle_bool_setting(&mut self, name: &str, pattern: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        if pattern.is_some_and(|pat| pat.trim_start_matches("*.").is_empty()) {
+            self.push_status_message(MessageLevel::Error, "config", "This page has no site to set it for");
+            return;
+        }
+        let url = self.active_url();
         let next = {
             let mut app = self.riptide.app.borrow_mut();
+            // A pattern flips what the current page has, which may come from the global value or another pattern.
             let current = match pattern {
-                Some(pat) => app
-                    .config
-                    .get_for_url(name, pat)
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                Some(_) => app.config.get_bool_for_url(name, &url),
                 None => app.config.get_bool(name),
             };
             let next_val = SettingValue::Bool(!current);
             let res = match pattern {
-                Some(pat) => app.config.set_for_pattern(name, next_val.clone(), pat),
+                Some(pat) => app.config.set_for_pattern(name, next_val.clone(), pat).map(|()| {
+                    // A narrower pattern, such as the site under a domain, would still win on this page: drop it.
+                    let narrower: Vec<String> = app
+                        .config
+                        .per_domain_overrides()
+                        .iter()
+                        .filter(|(other, values)| {
+                            other.as_str() != pat
+                                && values.contains_key(name)
+                                && crate::config::pattern_specificity(other, &url)
+                                    > crate::config::pattern_specificity(pat, &url)
+                        })
+                        .map(|(other, _)| other.clone())
+                        .collect();
+                    for other in narrower {
+                        let _ = app.config.unset_setting(name, Some(&other));
+                    }
+                }),
                 None => app.config.set(name, next_val.clone(), None),
             };
             if res.is_ok() {
@@ -4058,6 +4145,7 @@ impl Shell {
                             group: meta.name.split('.').next().unwrap_or("general").to_owned(),
                             name: meta.name.to_owned(),
                             is_modified: value != meta.default,
+                            has_effect: crate::config::schema::has_effect(meta.name),
                             value: control_text(&value),
                             default_value: meta.default.to_display_string(),
                             description: meta.description.to_owned(),

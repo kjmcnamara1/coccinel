@@ -343,7 +343,7 @@ fn single_patch_ignores_invalid_values_hosts_and_unknown_settings() {
         ("colors.webpage.preferred_color_scheme", b(true), None),
         ("content.autoplay", s("loud"), None),
         ("content.javascript.enabled", s("sometimes"), None),
-        ("zoom.default", s("100%"), None),
+        ("zoom.default", s("lots"), None),
     ] {
         assert!(
             sync.build_single_setting_patch(name, &value, pattern, false).is_empty(),
@@ -436,5 +436,54 @@ fn adblock_rules_become_the_custom_filters_of_the_engine() {
     assert_eq!(
         json_of(&patch),
         json!({ "contentBlockers": { "customFilters": "example.com##.ad\n||ads.example^" } })
+    );
+}
+
+#[test]
+fn filter_lists_turn_on_the_engine_lists_and_subscribe_to_others() {
+    let mut sync = EngineSettingsSync::new();
+    let patch = sync.build_single_setting_patch(
+        "content.blocking.adblock.lists",
+        &list(&[
+            "https://easylist.to/easylist/easylist.txt",
+            "https://ublockorigin.github.io/uAssets/filters/filters.min.txt",
+            "file:///not/a/subscription.txt",
+        ]),
+        None,
+        false,
+    );
+    let json = json_of(&patch);
+    let blockers = &json["contentBlockers"];
+    assert_eq!(blockers["builtInLists"]["easyList"], json!(true));
+    assert_eq!(blockers["builtInLists"]["easyPrivacy"], json!(false));
+    let custom = blockers["customSubscriptions"].as_array().unwrap();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(
+        custom[0]["url"],
+        json!("https://ublockorigin.github.io/uAssets/filters/filters.min.txt")
+    );
+    assert!(custom[0]["identifier"].as_str().unwrap().starts_with("list-"));
+}
+
+#[test]
+fn permissions_zoom_and_scrollbars_reach_the_engine() {
+    let mut sync = EngineSettingsSync::new();
+    let mut patch_of =
+        |name: &str, value: SettingValue| json_of(&sync.build_single_setting_patch(name, &value, None, false));
+    assert_eq!(
+        patch_of("content.geolocation", SettingValue::Bool(false)),
+        json!({ "geolocation": { "policy": "block" } })
+    );
+    assert_eq!(
+        patch_of("content.media.video_capture", SettingValue::String("ask".into())),
+        json!({ "camera": { "policy": "ask" } })
+    );
+    assert_eq!(
+        patch_of("zoom.default", SettingValue::String("125%".into())),
+        json!({ "content": { "defaultZoomLevelFactor": 1.25 } })
+    );
+    assert_eq!(
+        patch_of("scrolling.bar", SettingValue::String("always".into())),
+        json!({ "appearance": { "alwaysShowScrollbars": true } })
     );
 }

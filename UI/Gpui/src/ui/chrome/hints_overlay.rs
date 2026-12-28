@@ -34,7 +34,7 @@ pub fn render_hints_overlay<S: 'static>(
         return None;
     }
 
-    let font_meta = meta_font_size(theme).max(10.0);
+    let font = theme.font("hints");
     let radius = theme.hint_radius.max(2.0);
 
     let elements = badges.iter().enumerate().map(|(index, badge)| {
@@ -58,9 +58,7 @@ pub fn render_hints_overlay<S: 'static>(
             .border_1()
             .border_color(color(theme.hint_border))
             .shadow_sm()
-            .font_family("monospace")
-            .text_size(px(font_meta))
-            .font_weight(FontWeight::BOLD)
+            .map(|el| crate::ui::theme::with_font(el, &font))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |state, _, window, cx| {
                 cx.stop_propagation();

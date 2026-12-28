@@ -12,7 +12,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 
-use crate::contract::{ResolvedTheme, SettingValue, ThemePalette, ThemeSpec};
+use crate::contract::{FontSpec, ResolvedTheme, SettingValue, ThemePalette, ThemeSpec};
 
 use super::schema::parse_color;
 
@@ -234,6 +234,7 @@ pub(crate) fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> 
 
         font_family: "sans-serif".to_owned(),
         font_size: 13.0,
+        fonts: BTreeMap::new(),
         tab_radius: 4.0,
         overlay_radius: 6.0,
         hint_radius: 4.0,
@@ -445,6 +446,42 @@ fn parse_font_size(raw: &str) -> Option<f32> {
     }
 }
 
+/// Parses a font as qutebrowser writes it: optional styles and weights, a size, then the family, as in
+/// "bold 12px monospace". "default_size" and "default_family" stand for those of `fonts.default_*`.
+pub fn parse_font_spec(text: &str, default_family: &str, default_size: f32) -> Option<FontSpec> {
+    let mut spec = FontSpec {
+        family: default_family.to_owned(),
+        size: default_size,
+        is_bold: false,
+        is_italic: false,
+    };
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    while let Some((word, after)) = rest.split_once(char::is_whitespace).or(Some((rest, ""))) {
+        match word.to_ascii_lowercase().as_str() {
+            "bold" | "600" | "700" | "800" | "900" => spec.is_bold = true,
+            "italic" | "oblique" => spec.is_italic = true,
+            "normal" | "400" => {}
+            "default_size" => spec.size = default_size,
+            word => match parse_font_size(word) {
+                Some(size) => spec.size = size,
+                None => break,
+            },
+        }
+        rest = after.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+    }
+    let family = rest.trim().trim_matches(['"', '\'']);
+    if !family.is_empty() && family != "default_family" {
+        spec.family = family.to_owned();
+    }
+    Some(spec)
+}
+
 /// Applies non-empty `colors.*`, `fonts.default_family`, `fonts.default_size`, and `hints.radius` overrides.
 pub fn apply_setting_overrides(theme: &mut ResolvedTheme, values: &BTreeMap<String, SettingValue>) {
     // Apply even-row tab foreground before odd-row so odd-row remains authoritative when both are set.
@@ -488,6 +525,22 @@ pub fn apply_setting_overrides(theme: &mut ResolvedTheme, values: &BTreeMap<Stri
         && let Some(size) = parse_font_size(size_str)
     {
         theme.font_size = size;
+    }
+
+    // After the default font, which the others may name as default_family and default_size.
+    for (key, value) in values {
+        let Some(name) = key.strip_prefix("fonts.") else {
+            continue;
+        };
+        if name.starts_with("default_") || name.starts_with("web.") {
+            continue;
+        }
+        if let Some(spec) = value
+            .as_str()
+            .and_then(|text| parse_font_spec(text, &theme.font_family, theme.font_size))
+        {
+            theme.fonts.insert(name.to_owned(), spec);
+        }
     }
 
     if let Some(radius) = values.get("hints.radius").and_then(SettingValue::as_int)

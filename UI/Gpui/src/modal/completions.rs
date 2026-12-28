@@ -348,7 +348,7 @@ fn complete_themes(query: &str, data: &CompletionData) -> Vec<CompletionItem> {
     finalize_ranked(ranked)
 }
 
-fn complete_tabs(query: &str, data: &CompletionData) -> Vec<CompletionItem> {
+pub fn complete_tabs(query: &str, data: &CompletionData) -> Vec<CompletionItem> {
     let terms = query_terms_from(query);
     let mut ranked = Vec::new();
     for tab in &data.tabs {

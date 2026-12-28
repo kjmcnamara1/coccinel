@@ -851,7 +851,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "content.blocking.adblock.lists",
         r#"StringList"#,
-        r#"StringList(["https://easylist.to/easylist/easylist.txt", "https://easylist.to/easylist/easyprivacy.txt"])"#,
+        r#"StringList(["https://easylist.to/easylist/easylist.txt", "https://easylist.to/easylist/easyprivacy.txt", "https://ublockorigin.github.io/uAssets/filters/filters.min.txt", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt"])"#,
         "None",
         "None",
     ),
@@ -870,6 +870,13 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
     ),
     ("content.blocking.enabled", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    (
+        "content.blocking.ublock_origin",
+        r#"Bool"#,
+        r#"Bool(true)"#,
+        "None",
+        "None",
+    ),
     (
         "content.blocking.whitelist",
         r#"StringList"#,
@@ -1250,7 +1257,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "fonts.hints",
         r#"String"#,
-        r#"String("bold 12px monospace")"#,
+        r#"String("bold default_size monospace")"#,
         "None",
         "None",
     ),
@@ -1718,20 +1725,8 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
     ),
     ("url.open_base_url", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
-    (
-        "url.searchengines",
-        r#"StringMap"#,
-        r#"StringMap({"DEFAULT": "https://duckduckgo.com/?q={}", "c": "https://crates.io/search?q={}", "d": "https://duckduckgo.com/?q={}", "g": "https://www.google.com/search?q={}", "gh": "https://github.com/search?q={}", "py": "https://docs.python.org/3/search.html?q={}", "w": "https://en.wikipedia.org/wiki/Special:Search?search={}", "y": "https://www.youtube.com/results?search_query={}"})"#,
-        "None",
-        "None",
-    ),
-    (
-        "url.start_pages",
-        r#"StringList"#,
-        r#"StringList(["about:blank"])"#,
-        "None",
-        "None",
-    ),
+    ("url.searchengines", r#"StringMap"#, r#"StringMap({})"#, "None", "None"),
+    ("url.start_pages", r#"StringList"#, r#"StringList([])"#, "None", "None"),
     (
         "url.yank_ignored_parameters",
         r#"StringList"#,
@@ -1756,3 +1751,12 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
     ),
 ];
+
+#[test]
+fn settings_without_effect_are_settings() {
+    for name in NO_EFFECT_YET {
+        assert!(setting_meta(name).is_some(), "{name} is not a setting");
+    }
+    assert!(!has_effect("confirm_quit"));
+    assert!(has_effect("fonts.hints"));
+}

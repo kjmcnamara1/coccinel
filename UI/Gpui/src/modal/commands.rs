@@ -730,9 +730,33 @@ fn open_target_from_flags(flags: &ParsedFlags) -> OpenTarget {
 
 fn substitute_placeholders(raw: &str, count: Option<u32>, url: &str) -> String {
     let count_str = count.map(|c| c.to_string()).unwrap_or_default();
+    let host = url_host(url);
     raw.replace("{count}", &count_str)
         .replace("{url:pretty}", url)
+        .replace("{url:host}", host)
+        .replace("{url:domain}", url_domain(host))
         .replace("{url}", url)
+}
+
+fn url_host(url: &str) -> &str {
+    let Some((_, rest)) = url.split_once("://") else {
+        return "";
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    host_port.split(':').next().unwrap_or(host_port)
+}
+
+/// The host without its subdomains: its last two labels.
+/// shortcut: no public suffix list, so a host under `co.uk` gives `co.uk`; use one when domains like these matter.
+fn url_domain(host: &str) -> &str {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return host;
+    }
+    match host.rmatch_indices('.').nth(1) {
+        Some((dot, _)) => &host[dot + 1..],
+        None => host,
+    }
 }
 
 fn parse_focus_direction(raw: &str) -> Option<FocusDirection> {

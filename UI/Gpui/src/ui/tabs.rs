@@ -128,7 +128,7 @@ fn title_of(pane: &Pane) -> String {
 impl Shell {
     pub(super) fn handle_tabs_event(&mut self, event: TabsEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            TabsEvent::NewView { view, state } => match self.adopt_tab(view, *state, self.active + 1, cx) {
+            TabsEvent::NewView { view, state } => match self.adopt_tab(view, *state, self.new_tab_position(true), cx) {
                 Ok(index) => self.select_tab(index, window, cx),
                 Err(error) => eprintln!("Could not open a tab for a new view: {error:#}"),
             },
@@ -136,7 +136,7 @@ impl Shell {
                 let tab = self
                     .hub
                     .describe_view(view)
-                    .and_then(|state| self.adopt_tab(view, state, self.active + 1, cx));
+                    .and_then(|state| self.adopt_tab(view, state, self.new_tab_position(true), cx));
                 match tab {
                     Ok(index) if activate => self.select_tab(index, window, cx),
                     Ok(_) => cx.notify(),
@@ -223,6 +223,21 @@ impl Shell {
         self.open_tabs(Vec::new(), true, window, cx);
     }
 
+    /// Where a new tab goes, by tabs.new_position.related for a tab that a page opens, else .unrelated.
+    pub(super) fn new_tab_position(&self, is_related: bool) -> usize {
+        let name = if is_related {
+            "tabs.new_position.related"
+        } else {
+            "tabs.new_position.unrelated"
+        };
+        match self.riptide.app.borrow().config.get_str(name) {
+            "prev" => self.active,
+            "first" => 0,
+            "last" => self.panes.len(),
+            _ => self.active + 1,
+        }
+    }
+
     /// Opens tabs after the current one. No URL opens the start page, with the location field ready to type in.
     pub(super) fn open_tabs(
         &mut self,
@@ -238,8 +253,9 @@ impl Shell {
             urls
         };
         let mut first = None;
+        let start = self.new_tab_position(false);
         for (offset, opening) in urls.into_iter().enumerate() {
-            match self.create_tab(opening, self.active + 1 + offset, window, cx) {
+            match self.create_tab(opening, start + offset, window, cx) {
                 Ok(index) => {
                     first.get_or_insert(index);
                 }

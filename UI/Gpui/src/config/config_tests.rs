@@ -685,8 +685,13 @@ fn theme_resolves_through_config_values_and_system_preference() {
     cfg.set("ui.theme", s("auto"), None).unwrap();
     cfg.set("ui.auto_theme.dark", s("nord"), None).unwrap();
     cfg.set("ui.auto_theme.light", s("riptide-light"), None).unwrap();
+    // The fonts come from fonts.*, not from the theme.
+    let colors = |cfg: &Config| ResolvedTheme {
+        fonts: Default::default(),
+        ..cfg.theme()
+    };
     cfg.set_system_prefers_dark(true);
-    assert_eq!(cfg.theme(), builtin_theme("nord").unwrap());
+    assert_eq!(colors(&cfg), builtin_theme("nord").unwrap());
     cfg.set_system_prefers_dark(false);
-    assert_eq!(cfg.theme(), builtin_theme("riptide-light").unwrap());
+    assert_eq!(colors(&cfg), builtin_theme("riptide-light").unwrap());
 }

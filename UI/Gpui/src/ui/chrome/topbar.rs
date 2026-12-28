@@ -209,6 +209,7 @@ fn render_horizontal_tab<S: 'static>(
                     } else {
                         FontWeight::NORMAL
                     })
+                    .map(|el| crate::ui::theme::tab_font(el, theme, tab.is_active))
                     .text_color(color(fg))
                     .child(title),
             )

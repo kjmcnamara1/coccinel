@@ -16,6 +16,7 @@ fn setting(name: &str, value: &str, control: SettingControl) -> SettingEntry {
         default_value: "x".to_owned(),
         description: "What it does.".to_owned(),
         is_modified: false,
+        has_effect: true,
         control,
     }
 }

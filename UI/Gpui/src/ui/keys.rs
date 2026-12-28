@@ -74,6 +74,10 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", Paste, palette),
         KeyBinding::new("up", Previous, palette),
         KeyBinding::new("down", Next, palette),
+        KeyBinding::new("ctrl-j", Next, palette),
+        KeyBinding::new("ctrl-k", Previous, palette),
+        KeyBinding::new("ctrl-n", Next, palette),
+        KeyBinding::new("ctrl-p", Previous, palette),
         KeyBinding::new("enter", Confirm, palette),
         KeyBinding::new("escape", Dismiss, palette),
         // LocationField editing and suggestions.

@@ -507,7 +507,18 @@ impl Keymap {
         self.def(Mode::Normal, "gU", "navigate-root", "Navigate to site root");
         self.def(Mode::Normal, "gf", "view-source", "View page source");
         self.def(Mode::Normal, "ad", "adblock-toggle", "Toggle ad blocker");
-        self.def(Mode::Normal, "gd", "darkmode-toggle", "Toggle force dark mode");
+        self.def(
+            Mode::Normal,
+            "gd",
+            "darkmode-toggle -u {url:host}",
+            "Toggle dark mode for this site",
+        );
+        self.def(
+            Mode::Normal,
+            "gD",
+            "darkmode-toggle -u *.{url:domain}",
+            "Toggle dark mode for this domain",
+        );
         self.def(Mode::Normal, "cm", "call-mute", "Toggle call mute");
         self.def(Mode::Normal, "gp", "pip-toggle", "Toggle picture-in-picture");
 

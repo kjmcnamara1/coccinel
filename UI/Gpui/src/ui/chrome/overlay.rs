@@ -164,6 +164,7 @@ pub fn render_command_overlay<S: 'static>(
                     .bg(color(theme.completion_category_bg))
                     .text_size(px(font_meta - 0.5))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .map(|el| crate::ui::theme::with_font(el, &theme.font("completion.category")))
                     .text_color(color(theme.completion_category_fg))
                     .child(item.category.clone())
                     .into_any_element(),
@@ -200,6 +201,7 @@ pub fn render_command_overlay<S: 'static>(
             } else {
                 FontWeight::NORMAL
             })
+            .map(|el| crate::ui::theme::with_font(el, &theme.font("completion.entry")))
             .children(spans.into_iter().map(|(seg, is_match)| {
                 div()
                     .text_color(color(if is_match { theme.completion_match_fg } else { label_fg }))

@@ -97,6 +97,8 @@ pub(super) struct Pane {
     /// decode Hub::ViewState::page_mute_state once its earlier fields are.
     pub(super) is_muted: bool,
     pub(super) workspace_id: u64,
+    /// When the tab was last current, as a count of tab switches, for listing tabs by recent use.
+    pub(super) last_used: u64,
 }
 
 impl Shell {
@@ -185,6 +187,7 @@ impl Shell {
                 is_playing_audio: false,
                 is_muted: false,
                 workspace_id: self.riptide.active_workspace_id,
+                last_used: 0,
             },
         );
         if let Some((size, scale)) = viewport {
@@ -236,7 +239,23 @@ impl Shell {
         }
 
         let was_active = index == self.active;
-        if index < self.active || self.active == self.panes.len() {
+        if was_active {
+            // tabs.select_on_remove: "next" takes the tab that moves into the closed one's place.
+            let choice = self
+                .riptide
+                .app
+                .borrow()
+                .config
+                .get_str("tabs.select_on_remove")
+                .to_owned();
+            self.active = match choice.as_str() {
+                "prev" => index.saturating_sub(1),
+                "last-used" => (0..self.panes.len())
+                    .max_by_key(|&i| self.panes[i].last_used)
+                    .unwrap_or(0),
+                _ => index.min(self.panes.len() - 1),
+            };
+        } else if index < self.active {
             self.active -= 1;
         }
         if self.is_split && self.tabs.split.contains(&pane.view) {
@@ -403,6 +422,11 @@ impl Shell {
                     previous.input_method = pane.state.input_method.clone();
                 }
                 let state_changed = previous != pane.state;
+                let host = crate::page_bridge::settings_sync::canonicalize_host;
+                if host(&previous.url) != host(&url) {
+                    // Per-site settings reach the engine by host.
+                    self.sync_engine_settings();
+                }
                 self.check_import(index);
                 if ime_changed && index == self.active {
                     let (auto_enter, auto_leave) = {
@@ -454,6 +478,10 @@ impl Shell {
     pub(super) fn focus_pane(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index != self.active {
             self.finish_composition();
+            if let Some(previous) = self.panes.get_mut(self.active) {
+                previous.last_used = self.tab_switches;
+            }
+            self.tab_switches += 1;
             self.active = index;
         }
         if self.palette.is_none()

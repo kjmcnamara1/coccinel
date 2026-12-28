@@ -20,7 +20,16 @@ fn temp_basedir(label: &str) -> PathBuf {
 
 fn default_config() -> Config {
     let base = std::env::temp_dir().join("coccinel-riptide-shell-never-written");
-    Config::new(ConfigPaths::from_dirs(base.join("config"), base.join("data")))
+    let mut config = Config::new(ConfigPaths::from_dirs(base.join("config"), base.join("data")));
+    config
+        .set_from_str(
+            "url.searchengines",
+            "g='https://www.google.com/search?q={}', gh='https://github.com/search?q={}', \
+             w='https://en.wikipedia.org/wiki/Special:Search?search={}'",
+            None,
+        )
+        .unwrap();
+    config
 }
 
 fn config_with(settings: &[(&str, &str)]) -> Config {
@@ -430,7 +439,7 @@ fn startup_urls_prefer_cli_urls_resolved_like_open() {
     assert_eq!(
         startup_urls(
             "cli-urls",
-            "\"url.start_pages\" = [\"https://start.example/\"]\n",
+            "\"url.start_pages\" = [\"https://start.example/\"]\n\"url.searchengines\" = { g = \"https://www.google.com/search?q={}\" }\n",
             &["example.com", "g rust"],
         ),
         vec![

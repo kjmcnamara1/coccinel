@@ -61,6 +61,7 @@ pub fn render_keyhint_popup<S: 'static>(
                     .font_family("monospace")
                     .text_size(px(font_meta))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .map(|el| crate::ui::theme::with_font(el, &theme.font("keyhint")))
                     .text_color(color(theme.keyhint_suffix_fg))
                     .child(entry.suffix.clone()),
             )

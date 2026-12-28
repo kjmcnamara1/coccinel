@@ -391,3 +391,19 @@ fn overrides_apply_on_top_of_auto_and_custom_themes() {
     assert_eq!(theme.name, "midnight");
     assert_eq!(theme.hint_bg, 0x0102_03ff);
 }
+
+#[test]
+fn fonts_parse_styles_sizes_and_families() {
+    let font = parse_font_spec("bold 16px Fira Code", "Inter", 13.0).unwrap();
+    assert_eq!(
+        (font.family.as_str(), font.size, font.is_bold, font.is_italic),
+        ("Fira Code", 16.0, true, false)
+    );
+    let font = parse_font_spec("italic default_size default_family", "Inter", 13.0).unwrap();
+    assert_eq!(
+        (font.family.as_str(), font.size, font.is_bold, font.is_italic),
+        ("Inter", 13.0, false, true)
+    );
+    assert_eq!(parse_font_spec("monospace", "Inter", 13.0).unwrap().family, "monospace");
+    assert!(parse_font_spec("  ", "Inter", 13.0).is_none());
+}

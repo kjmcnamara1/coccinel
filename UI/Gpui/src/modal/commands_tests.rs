@@ -2380,3 +2380,15 @@ fn lua_code_and_call_arguments_keep_dashes() {
         }
     );
 }
+
+#[test]
+fn placeholders_name_the_host_and_domain_of_the_page() {
+    let url = "https://www.news.example.co/a?b";
+    assert_eq!(substitute_placeholders("{url:host}", None, url), "www.news.example.co");
+    assert_eq!(substitute_placeholders("*.{url:domain}", None, url), "*.example.co");
+    assert_eq!(
+        substitute_placeholders("{url:domain}", None, "http://127.0.0.1:8765/t"),
+        "127.0.0.1"
+    );
+    assert_eq!(substitute_placeholders("{url:host}", None, "about:blank"), "");
+}

@@ -16,7 +16,7 @@ use std::rc::Rc;
 use gpui::{AnyElement, Bounds, Context, Entity, FontWeight, Pixels, div, px};
 
 use super::{ActionHandler, ChromeAction};
-use crate::contract::{Mode, ResolvedTheme, StatusMessage, StatusbarPosition, StatusbarShow};
+use crate::contract::{MessageLevel, Mode, ResolvedTheme, StatusMessage, StatusbarPosition, StatusbarShow};
 use crate::ui::text_field::TextField;
 use crate::ui::theme::{color, message_colors, meta_font_size, mode_colors, url_color};
 
@@ -372,7 +372,6 @@ pub fn render_statusbar<S: 'static>(
         mode_colors(theme, mode, is_private)
     };
     let pill_label = mode_pill_label(mode, is_private, data.recording_macro);
-    let font_meta = meta_font_size(theme);
 
     let mode_pill = div()
         .flex_none()
@@ -400,10 +399,16 @@ pub fn render_statusbar<S: 'static>(
             .into_any_element()
     } else if let Some(msg) = &data.status_message {
         let (_, msg_fg) = message_colors(theme, msg.level);
+        let font = match msg.level {
+            MessageLevel::Error => "messages.error",
+            MessageLevel::Warning => "messages.warning",
+            _ => "messages.info",
+        };
         div()
             .flex_1()
             .min_w_0()
             .truncate()
+            .map(|el| crate::ui::theme::with_font(el, &theme.font(font)))
             .text_color(msg_fg)
             .child(msg.text.clone())
             .into_any_element()
@@ -466,7 +471,7 @@ pub fn render_statusbar<S: 'static>(
         .w_full()
         .overflow_hidden()
         .bg(color(theme.tab_bar_bg))
-        .text_size(px(font_meta))
+        .map(|el| crate::ui::theme::with_font(el, &theme.font("statusbar")))
         .text_color(color(theme.text))
         .when(position == StatusbarPosition::Top, |el| {
             el.border_b_1().border_color(border_col)

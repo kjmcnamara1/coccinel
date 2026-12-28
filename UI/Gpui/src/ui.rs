@@ -8,6 +8,7 @@
 
 mod chrome;
 mod dialogs;
+mod extensions;
 mod inspector;
 mod interaction;
 mod keys;
@@ -80,11 +81,17 @@ pub fn run() -> anyhow::Result<()> {
             .as_ref()
             .map_or(HubProfile::Temporary, |dir| HubProfile::Path(dir.join("profile")))
     };
+    let (extra_arguments, ublock_download) = {
+        let app = app.borrow();
+        let mut arguments = extensions::hub_arguments(&app.config);
+        arguments.extend(cli.extra_hub_args.iter().cloned());
+        (arguments, extensions::download_ublock_origin_if_missing(&app.config))
+    };
     let hub_config = HubConfig {
         hub_path,
         profile,
         gpu: probe_gpu(),
-        extra_arguments: cli.extra_hub_args,
+        extra_arguments,
     };
 
     let (sender, events) = mpsc::unbounded();
@@ -98,6 +105,20 @@ pub fn run() -> anyhow::Result<()> {
             bind_keys(cx);
             let urls = startup_urls.into_iter().map(Opening::Url).collect();
             let window = tabs::open_window(hub, cli.uses_cpu_frames, false, is_private, urls, cx);
+            if let Some(download) = ublock_download {
+                cx.spawn(async move |cx| {
+                    let done = cx
+                        .background_spawn(async move { download.join().unwrap_or(false) })
+                        .await;
+                    if done {
+                        Shell::tell_all(
+                            cx,
+                            "uBlock Origin is downloaded and blocks ads from the next start of the browser",
+                        );
+                    }
+                })
+                .detach();
+            }
             cx.spawn(async move |cx| match window.await {
                 Ok(()) => tabs::route_events(events, cx).await,
                 Err(error) => {
@@ -129,6 +150,8 @@ struct Shell {
     grab: Option<usize>,
     buttons: u8,
     palette: Option<Palette>,
+    /// Counts the switches between tabs, to order them by recent use.
+    tab_switches: u64,
     tabs: tabs::TabState,
     interaction: interaction::Interaction,
     inspector: inspector::Inspector,
@@ -151,6 +174,7 @@ impl Shell {
             grab: None,
             buttons: 0,
             palette: None,
+            tab_switches: 0,
             tabs: tabs::TabState::default(),
             interaction: Default::default(),
             inspector: Default::default(),
