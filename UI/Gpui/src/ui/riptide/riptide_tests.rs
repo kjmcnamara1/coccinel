@@ -129,21 +129,19 @@ fn resolve_open_url_open_base_url_opens_an_engine_home_page() {
 }
 
 #[test]
-fn search_templates_accept_both_placeholders_or_append() {
-    assert_eq!(
-        format_search_template("https://s.example/?q={}", "a b"),
-        "https://s.example/?q=a+b"
-    );
-    assert_eq!(
-        format_search_template("https://s.example/?q=%s", "a b"),
-        "https://s.example/?q=a+b"
-    );
-    assert_eq!(
-        format_search_template("https://s.example/?q=", "a b"),
-        "https://s.example/?q=a+b"
-    );
-    assert_eq!(percent_encode_query("a b-_.~/é?&="), "a+b-_.~%2F%C3%A9%3F%26%3D");
-    assert_eq!(percent_encode_query(""), "");
+fn searchengines_file_rules_join_and_override_the_setting() {
+    let dir = temp_basedir("searchengines");
+    fs::write(
+        dir.join("config/searchengines"),
+        "g|gg|Google: https://g.example/?q=%s\nw|Wiki: https://w.example/$s{_} blank=https://w.example/\n",
+    )
+    .unwrap();
+    let mut config = Config::new(ConfigPaths::from_dirs(dir.join("config"), dir.join("data")));
+    config.reload().unwrap();
+    assert_eq!(resolve_open_url(&config, "gg a b"), "https://g.example/?q=a+b");
+    assert_eq!(resolve_open_url(&config, "g a"), "https://g.example/?q=a");
+    assert_eq!(resolve_open_url(&config, "w a b"), "https://w.example/a_b");
+    let _ = fs::remove_dir_all(dir);
 }
 
 // :navigate

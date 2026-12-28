@@ -130,6 +130,42 @@ fn empty_inline_values_are_rejected() {
 }
 
 #[test]
+fn ladybird_options_pass_through_to_the_hub() {
+    let options = parse(&[
+        "--new-window",
+        "--private",
+        "--profile",
+        "work",
+        "--disable-features=gpu_painting",
+        "-C",
+        "/c.pem",
+        "-n",
+        "--devtools=6000",
+        "https://a.test",
+    ]);
+    assert_eq!(
+        options.extra_hub_args,
+        vec![
+            "--new-window",
+            "--private",
+            "--profile=work",
+            "--disable-features=gpu_painting",
+            "--certificate=/c.pem",
+            "--new-window",
+            "--devtools=6000",
+        ]
+    );
+    assert!(options.is_private);
+    assert!(options.has_profile_option);
+    assert_eq!(options.urls, vec!["https://a.test"]);
+    assert!(!parse(&["--temporary-profile"]).is_private);
+    assert!(parse(&["--temporary-profile"]).has_profile_option);
+    assert!(CliOptions::parse_args(["--profile-path"]).is_err());
+    assert!(CliOptions::parse_args(["--new-window=yes"]).is_err());
+    assert!(CliOptions::parse_args(["--ui-pid", "1"]).is_err());
+}
+
+#[test]
 fn whitespace_only_command_is_an_error_and_commands_are_trimmed() {
     assert!(CliOptions::parse_args([":   "]).is_err());
     assert_eq!(parse(&[":  reload  "]).commands, vec!["reload"]);
@@ -143,11 +179,11 @@ fn hub_option_requires_a_value() {
 }
 
 #[test]
-fn profile_and_cpu_frames_are_recorded() {
-    let options = parse(&["--profile", "/p", "--cpu-frames"]);
-    assert_eq!(options.profile, Some(PathBuf::from("/p")));
-    assert!(options.uses_cpu_frames);
-    assert_eq!(parse(&["--profile=/q"]).profile, Some(PathBuf::from("/q")));
+fn cpu_frames_help_and_version_are_recorded() {
+    assert!(parse(&["--cpu-frames"]).uses_cpu_frames);
+    assert!(parse(&["--help"]).show_help);
+    assert!(parse(&["-h"]).show_help);
+    assert!(parse(&["--version"]).show_version);
     assert!(CliOptions::parse_args(["--profile"]).is_err());
 }
 

@@ -68,6 +68,8 @@ fn scan_theme_files(themes_dir: &Path) -> BTreeMap<PathBuf, FileStamp> {
 pub struct ConfigWatcher {
     config_toml: PathBuf,
     config_toml_stamp: Option<FileStamp>,
+    searchengines: PathBuf,
+    searchengines_stamp: Option<FileStamp>,
     config_lua: PathBuf,
     config_lua_stamp: Option<FileStamp>,
     themes_dir: PathBuf,
@@ -81,6 +83,8 @@ impl ConfigWatcher {
         Self {
             config_toml_stamp: read_stamp(&paths.config_toml),
             config_toml: paths.config_toml.clone(),
+            searchengines_stamp: read_stamp(&paths.searchengines_file),
+            searchengines: paths.searchengines_file.clone(),
             config_lua_stamp: read_stamp(&paths.config_lua),
             config_lua: paths.config_lua.clone(),
             theme_stamps: scan_theme_files(&paths.themes_dir),
@@ -118,6 +122,16 @@ impl ConfigWatcher {
             events.push(WatchEvent {
                 kind: WatchKind::ConfigToml,
                 path: self.config_toml.clone(),
+            });
+        }
+
+        // The search engines load with config.toml, so an edit reloads it.
+        let next_searchengines = read_stamp(&self.searchengines);
+        if next_searchengines != self.searchengines_stamp {
+            self.searchengines_stamp = next_searchengines;
+            events.push(WatchEvent {
+                kind: WatchKind::ConfigToml,
+                path: self.searchengines.clone(),
             });
         }
 

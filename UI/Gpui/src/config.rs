@@ -11,6 +11,7 @@
 pub mod cli;
 pub mod marks;
 pub mod schema;
+pub mod search_rules;
 pub mod sessions;
 pub mod themes;
 pub mod toml_io;
@@ -32,7 +33,7 @@ use crate::contract::{
 };
 
 #[allow(unused_imports)]
-pub use cli::CliOptions;
+pub use cli::{CliOptions, USAGE};
 #[allow(unused_imports)]
 pub use marks::{PlainBookmarks, Quickmarks};
 #[allow(unused_imports)]
@@ -40,6 +41,7 @@ pub use schema::{
     SettingMeta, SettingType, all_settings, default_values, lua_types_definitions, parse_color, parse_setting_value,
     setting_meta, setting_names, validate_and_coerce,
 };
+pub use search_rules::SearchEngine;
 #[allow(unused_imports)]
 pub use sessions::{Session, SessionSaveOutcome, SessionStore, SessionTab, SessionWindow};
 #[allow(unused_imports)]
@@ -244,6 +246,7 @@ pub struct Config {
     bindings: BTreeMap<String, BTreeMap<String, Option<String>>>,
     autoconfig_bindings: BTreeMap<String, BTreeMap<String, Option<String>>>,
     custom_themes: BTreeMap<String, ThemeSpec>,
+    search_rules: Vec<SearchEngine>,
     system_prefers_dark: bool,
     dirty: bool,
     load_warnings: Vec<String>,
@@ -261,6 +264,7 @@ impl Config {
             bindings: BTreeMap::new(),
             autoconfig_bindings: BTreeMap::new(),
             custom_themes: BTreeMap::new(),
+            search_rules: Vec::new(),
             system_prefers_dark: true,
             dirty: false,
             load_warnings: Vec::new(),
@@ -334,6 +338,17 @@ impl Config {
         self.bindings = bindings;
         self.autoconfig_bindings = autoconfig_bindings;
         self.custom_themes = load_themes_from_dir(&self.paths.themes_dir);
+        self.search_rules = match std::fs::read_to_string(&self.paths.searchengines_file) {
+            Ok(text) => search_rules::parse_rules(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                warnings.push(format!(
+                    "could not read {}: {error}",
+                    self.paths.searchengines_file.display()
+                ));
+                Vec::new()
+            }
+        };
         self.load_warnings = warnings;
         self.dirty = false;
         Ok(())
@@ -827,6 +842,30 @@ impl Config {
 
     pub fn search_engines(&self) -> Option<&BTreeMap<String, String>> {
         self.get_string_map("url.searchengines")
+    }
+
+    /// Every search engine: those of `url.searchengines`, then the rules of the `searchengines` file, whose
+    /// keywords win.
+    pub fn search_engine_list(&self) -> Vec<SearchEngine> {
+        let from_setting = self
+            .search_engines()
+            .into_iter()
+            .flatten()
+            .map(|(keyword, template)| SearchEngine {
+                keywords: vec![keyword.clone()],
+                url: template.replace("{}", "$s"),
+                blank: None,
+                name: keyword.clone(),
+            });
+        from_setting.chain(self.search_rules.iter().cloned()).collect()
+    }
+
+    /// The engine that `keyword` chooses; a later engine overrides an earlier one with the same keyword.
+    pub fn search_engine(&self, keyword: &str) -> Option<SearchEngine> {
+        self.search_engine_list()
+            .into_iter()
+            .rev()
+            .find(|engine| engine.keywords.iter().any(|k| k == keyword))
     }
 
     pub fn aliases(&self) -> Option<&BTreeMap<String, String>> {
@@ -1812,7 +1851,7 @@ hint_match_fg = "accent"
             "--lua-types",
             "--hub=/opt/bin/Hub",
             "--profile",
-            "/tmp/profile",
+            "work",
             "--cpu-frames",
             "--target",
             "tab-bg",
@@ -1828,14 +1867,18 @@ hint_match_fg = "accent"
         assert!(parsed.show_paths);
         assert!(parsed.show_lua_types);
         assert_eq!(parsed.hub_path, Some(PathBuf::from("/opt/bin/Hub")));
-        assert_eq!(parsed.profile, Some(PathBuf::from("/tmp/profile")));
+        assert!(parsed.has_profile_option);
         assert!(parsed.uses_cpu_frames);
         assert_eq!(parsed.target, Some(OpenTarget::TabBg));
         assert_eq!(parsed.commands, vec!["set tabs.width 260".to_owned()]);
         assert_eq!(parsed.urls, vec!["https://example.com".to_owned()]);
         assert_eq!(
             parsed.extra_hub_args,
-            vec!["--extra-flag".to_owned(), "value".to_owned()]
+            vec![
+                "--profile=work".to_owned(),
+                "--extra-flag".to_owned(),
+                "value".to_owned()
+            ]
         );
 
         let paths = parsed.config_paths();

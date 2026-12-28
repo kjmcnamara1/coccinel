@@ -48,10 +48,16 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The Hub ends its helpers and removes a temporary profile in this time.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub enum HubProfile {
+    Temporary,
+    Path(PathBuf),
+    /// A Ladybird option in `extra_arguments` chooses it.
+    FromArguments,
+}
+
 pub struct HubConfig {
     pub hub_path: PathBuf,
-    /// A temporary profile if there is none.
-    pub profile: Option<PathBuf>,
+    pub profile: HubProfile,
     pub gpu: GpuInfo,
     pub extra_arguments: Vec<String>,
 }
@@ -121,14 +127,15 @@ impl Hub {
 
         let mut command = Command::new(&config.hub_path);
         match &config.profile {
-            Some(profile) => {
+            HubProfile::Path(profile) => {
                 let mut argument = OsString::from("--profile-path=");
                 argument.push(std::path::absolute(profile)?);
                 command.arg(argument);
             }
-            None => {
+            HubProfile::Temporary => {
                 command.arg("--temporary-profile");
             }
+            HubProfile::FromArguments => {}
         }
         let inherited_fd = theirs.as_raw_fd();
         command

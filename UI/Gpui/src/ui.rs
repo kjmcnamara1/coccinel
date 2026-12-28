@@ -34,7 +34,7 @@ use gpui::{Context, Window, div, px, rgb};
 
 use crate::config::CliOptions;
 use crate::contract::{LuaEvent, Mode, OpenTarget};
-use crate::hub::{Hub, HubConfig, HubEvent, Opening};
+use crate::hub::{Hub, HubConfig, HubEvent, HubProfile, Opening};
 use crate::page_surface::{PageCompositor, probe_gpu};
 use keys::*;
 use palette::Palette;
@@ -54,16 +54,33 @@ pub fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.show_version {
+        println!("coccinel {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let hub_path = cli
+        .hub_path
+        .clone()
+        .context("pass --hub or set COCCINEL_HUB to the path of the Hub")?;
+    if cli.show_help {
+        print!("{}", crate::config::USAGE);
+        // The engine options are Ladybird's, so its own help lists them.
+        std::process::Command::new(&hub_path).arg("--help").status()?;
+        return Ok(());
+    }
+
     let app = riptide::init_app_runtime(&cli)?;
     let startup_urls = riptide::resolve_startup_urls(&app, &cli);
-    let is_private = cli.target == Some(OpenTarget::Private);
-    let profile = cli
-        .profile
-        .or_else(|| cli.basedir.as_ref().map(|dir| dir.join("profile")));
+    let is_private = cli.is_private || cli.target == Some(OpenTarget::Private);
+    let profile = if cli.has_profile_option {
+        HubProfile::FromArguments
+    } else {
+        cli.basedir
+            .as_ref()
+            .map_or(HubProfile::Temporary, |dir| HubProfile::Path(dir.join("profile")))
+    };
     let hub_config = HubConfig {
-        hub_path: cli
-            .hub_path
-            .context("pass --hub or set COCCINEL_HUB to the path of the Hub")?,
+        hub_path,
         profile,
         gpu: probe_gpu(),
         extra_arguments: cli.extra_hub_args,

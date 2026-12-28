@@ -353,16 +353,14 @@ pub(super) fn resolve_open_url(config: &Config, raw: &str) -> String {
     }
     if !trimmed.contains(char::is_whitespace)
         && config.get_bool("url.open_base_url")
-        && let Some(template) = config.search_engines().and_then(|engines| engines.get(trimmed))
-        && let Some(base) = navigate_root_url(template)
+        && let Some(base) = config.search_engine(trimmed).and_then(|engine| engine.base_url())
     {
         return base;
     }
     if let Some((prefix, query)) = trimmed.split_once(char::is_whitespace)
-        && let Some(engines) = config.search_engines()
-        && let Some(template) = engines.get(prefix)
+        && let Some(engine) = config.search_engine(prefix)
     {
-        return format_search_template(template, query.trim());
+        return engine.search_url(query.trim());
     }
     let auto_search = config
         .get("url.auto_search")
@@ -377,38 +375,10 @@ pub(super) fn resolve_open_url(config: &Config, raw: &str) -> String {
     if auto_search == "never" {
         return format!("https://{trimmed}");
     }
-    if let Some(engines) = config.search_engines()
-        && let Some(template) = engines.get("DEFAULT")
-    {
-        return format_search_template(template, trimmed);
+    if let Some(engine) = config.search_engine("DEFAULT") {
+        return engine.search_url(trimmed);
     }
     input::search_url(trimmed)
-}
-
-fn format_search_template(template: &str, query: &str) -> String {
-    let encoded = percent_encode_query(query);
-    if template.contains("{}") {
-        template.replace("{}", &encoded)
-    } else if template.contains("%s") {
-        template.replace("%s", &encoded)
-    } else {
-        format!("{template}{encoded}")
-    }
-}
-
-fn percent_encode_query(query: &str) -> String {
-    let mut out = String::with_capacity(query.len());
-    for byte in query.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else if byte == b' ' {
-            out.push('+');
-        } else {
-            out.push('%');
-            out.push_str(&format!("{byte:02X}"));
-        }
-    }
-    out
 }
 
 fn unix_secs() -> u64 {
@@ -1741,18 +1711,14 @@ impl Shell {
                 .collect();
             let search_engines = app
                 .config
-                .search_engines()
-                .map(|engines| {
-                    engines
-                        .iter()
-                        .map(|(shortcut, url_template)| SearchEngineEntry {
-                            shortcut: shortcut.clone(),
-                            name: shortcut.clone(),
-                            url_template: url_template.clone(),
-                        })
-                        .collect()
+                .search_engine_list()
+                .into_iter()
+                .map(|engine| SearchEngineEntry {
+                    shortcut: engine.keywords[0].clone(),
+                    name: engine.name,
+                    url_template: engine.url,
                 })
-                .unwrap_or_default();
+                .collect();
             let sessions = app.sessions.list().unwrap_or_default();
             let lua_items = if let Some((name, arglead)) = input.split_once(char::is_whitespace)
                 && app.lua.has_command(name)

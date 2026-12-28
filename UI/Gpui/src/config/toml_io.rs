@@ -47,6 +47,8 @@ pub struct ConfigPaths {
     pub pack_lock_json: PathBuf,
     pub themes_dir: PathBuf,
     pub quickmarks_file: PathBuf,
+    /// Search engines as Vimium C search engine rules.
+    pub searchengines_file: PathBuf,
     pub bookmarks_urls_file: PathBuf,
     pub sessions_dir: PathBuf,
     pub stores_dir: PathBuf,
@@ -64,6 +66,7 @@ impl ConfigPaths {
             pack_lock_json: config_dir.join("pack-lock.json"),
             themes_dir: config_dir.join("themes"),
             quickmarks_file: config_dir.join("quickmarks"),
+            searchengines_file: config_dir.join("searchengines"),
             bookmarks_urls_file: config_dir.join("bookmarks").join("urls"),
             sessions_dir: data_dir.join("sessions"),
             stores_dir: data_dir.join("stores"),

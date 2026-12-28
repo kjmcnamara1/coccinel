@@ -14,14 +14,102 @@ use crate::contract::OpenTarget;
 
 use super::toml_io::ConfigPaths;
 
+pub const USAGE: &str = "\
+Usage: coccinel_gpui [options] [:command ...] [url ...]
+
+Coccinel options:
+  --basedir DIR        Keep the config in DIR/config, the data in DIR/data and the profile in DIR/profile
+  --hub PATH           The ladybird-hub to run (default: $COCCINEL_HUB)
+  --target WHERE       Where URLs open: tab, tab-bg, window, current or private
+  --cpu-frames         Show frames the engine painted on the CPU
+  --paths              Print the config and data directories, then exit
+  --lua-types          Print the Lua API type definitions, then exit
+  --version            Print the version, then exit
+  :command             Run a command after startup
+  --                   Pass the rest to the Hub unchanged
+
+Without a profile option, the browser uses a temporary profile, or DIR/profile with --basedir.
+Every Ladybird option below works too:
+
+";
+
+/// Options of the Ladybird browser that take a value, which the Hub parses (see `ladybird-hub --help`).
+const LADYBIRD_VALUE_OPTIONS: &[&str] = &[
+    "screenshot-delay",
+    "screenshot-path",
+    "window-width",
+    "window-height",
+    "device-pixel-ratio",
+    "certificate",
+    "replace-unresponsive-browser-from-before",
+    "stats-log-dir",
+    "profile",
+    "profile-path",
+    "debug-process",
+    "profile-process",
+    "profile-tool",
+    "profile-output",
+    "max-site-request-servers",
+    "web-content-memory-limit",
+    "content-blocker-list",
+    "load-extension",
+    "forget-extension",
+    "disable-features",
+    "force-enable-features",
+    "dns-server",
+    "dns-port",
+    "default-time-zone",
+    "resource-map",
+    "user-agent-preset",
+];
+
+/// Options of the Ladybird browser that take no value, or only one joined with `=`.
+const LADYBIRD_FLAG_OPTIONS: &[&str] = &[
+    "headless",
+    "hide-status-line",
+    "new-window",
+    "private",
+    "temporary-profile",
+    "allow-popups",
+    "disable-scripting",
+    "disable-sql-database",
+    "tuple-file-origins",
+    "test-mode",
+    "log-all-js-exceptions",
+    "disable-http-memory-cache",
+    "disable-http-disk-cache",
+    "disable-content-blocker",
+    "disable-sandbox",
+    "disable-zygote",
+    "force-video-decoder-server",
+    "enable-autoplay",
+    "expose-experimental-interfaces",
+    "expose-internals-object",
+    "force-cpu-painting",
+    "force-fontconfig",
+    "collect-garbage-on-every-allocation",
+    "disable-scrollbar-painting",
+    "dot",
+    "dnssec",
+    "devtools",
+];
+
+/// Flags of the Ladybird browser that may carry a value after `=`.
+const LADYBIRD_OPTIONAL_VALUE_OPTIONS: &[&str] = &["headless", "devtools"];
+
 /// Parsed CLI options supporting Riptide flags, `:command` invocations, URLs, and Hub passthrough args.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliOptions {
     pub basedir: Option<PathBuf>,
     pub show_paths: bool,
     pub show_lua_types: bool,
+    pub show_help: bool,
+    pub show_version: bool,
     pub hub_path: Option<PathBuf>,
-    pub profile: Option<PathBuf>,
+    /// Set when a Ladybird option chooses the profile, so the UI does not choose one.
+    pub has_profile_option: bool,
+    /// `--private`, which Ladybird only takes with `--new-window`.
+    pub is_private: bool,
     pub uses_cpu_frames: bool,
     pub target: Option<OpenTarget>,
     pub commands: Vec<String>,
@@ -80,11 +168,6 @@ impl CliOptions {
                 options.hub_path = Some(PathBuf::from(value));
                 continue;
             }
-            if let Some(value) = arg.strip_prefix("--profile=") {
-                ensure!(!value.is_empty(), "--profile needs a directory");
-                options.profile = Some(PathBuf::from(value));
-                continue;
-            }
             if let Some(value) = arg.strip_prefix("--target=") {
                 options.target = Some(parse_target(value)?);
                 continue;
@@ -101,14 +184,40 @@ impl CliOptions {
                     let path = iter.next().context("--hub needs a path")?;
                     options.hub_path = Some(PathBuf::from(path));
                 }
-                "--profile" => {
-                    let dir = iter.next().context("--profile needs a directory")?;
-                    options.profile = Some(PathBuf::from(dir));
-                }
                 "--cpu-frames" => options.uses_cpu_frames = true,
+                "-h" | "--help" => options.show_help = true,
+                "--version" => options.show_version = true,
+                "-n" => options.push_ladybird_option("new-window", None),
+                "-g" => options.push_ladybird_option("collect-garbage-on-every-allocation", None),
+                "-C" => {
+                    let value = iter.next().context("-C needs a certificate")?;
+                    options.push_ladybird_option("certificate", Some(value));
+                }
                 "--target" => {
                     let where_at = iter.next().context("--target needs a value")?;
                     options.target = Some(parse_target(&where_at)?);
+                }
+                _ if arg.starts_with("--") => {
+                    let (name, value) = match arg[2..].split_once('=') {
+                        Some((name, value)) => (name, Some(value.to_owned())),
+                        None => (&arg[2..], None),
+                    };
+                    if LADYBIRD_VALUE_OPTIONS.contains(&name) {
+                        let value = match value {
+                            Some(value) => value,
+                            None => iter.next().with_context(|| format!("--{name} needs a value"))?,
+                        };
+                        ensure!(!value.is_empty(), "--{name} needs a value");
+                        options.push_ladybird_option(name, Some(value));
+                    } else if LADYBIRD_FLAG_OPTIONS.contains(&name) {
+                        ensure!(
+                            value.is_none() || LADYBIRD_OPTIONAL_VALUE_OPTIONS.contains(&name),
+                            "--{name} takes no value"
+                        );
+                        options.push_ladybird_option(name, value);
+                    } else {
+                        bail!("unknown option {arg}");
+                    }
                 }
                 _ if arg.starts_with('-') => bail!("unknown option {arg}"),
                 _ if arg.starts_with(':') => {
@@ -121,6 +230,18 @@ impl CliOptions {
         }
 
         Ok(options)
+    }
+
+    fn push_ladybird_option(&mut self, name: &str, value: Option<String>) {
+        match name {
+            "profile" | "profile-path" | "temporary-profile" => self.has_profile_option = true,
+            "private" => self.is_private = true,
+            _ => {}
+        }
+        self.extra_hub_args.push(match value {
+            Some(value) => format!("--{name}={value}"),
+            None => format!("--{name}"),
+        });
     }
 
     /// Resolves configuration and data paths using `--basedir` when supplied.
