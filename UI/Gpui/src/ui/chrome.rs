@@ -40,8 +40,8 @@ use crate::ui::text_field::TextField;
 use crate::ui::theme::{color, effective_page_inset, ui_font_size};
 
 pub use builtin_views::{
-    BuiltinView, BuiltinViewState, HelpCommandEntry, KeyBindingEntry, LinkEntry, LogMessageEntry, PluginEntry,
-    SettingEntry,
+    BuiltinView, HelpCommandEntry, KeyBindingEntry, LinkEntry, LogMessageEntry, PAGE_PROMPT, PageData, PluginEntry,
+    SettingControl, SettingEntry, control_text, file_url, render_page, theme_css,
 };
 pub use favicon::{convert_favicon_to_render_image, monogram_letter};
 pub use hints_overlay::split_hint_label;
@@ -149,8 +149,6 @@ pub struct ChromeModel {
     pub input_overlay: Option<InputOverlay>,
     pub input_field: Option<Entity<TextField>>,
     pub file_picker: Option<FilePickerOverlay>,
-    pub builtin_view: Option<BuiltinViewState>,
-    pub builtin_filter: Option<Entity<TextField>>,
 }
 
 /// User interactions emitted by chrome widgets and overlays.
@@ -187,11 +185,6 @@ pub enum ChromeAction {
     ToggleFilePickerMark { id: u64, index: usize },
     ConfirmFilePicker { id: u64 },
     DismissPrompt,
-    OpenBuiltinView(BuiltinView),
-    CloseBuiltinView,
-    TogglePlugin(String),
-    ClearMessages,
-    OpenUrl(String),
 }
 
 /// Renders the full chrome shell with an action callback that does not require `&mut S`.
@@ -267,10 +260,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             // No shadow either: it would darken the clear page area.
             el.border_1().border_color(color(theme.frame_border))
         })
-        .child(split_area)
-        .children(model.builtin_view.as_ref().map(|view| {
-            builtin_views::render_builtin_view(view, model.builtin_filter.as_ref(), theme, cx, &action_handler)
-        }));
+        .child(split_area);
 
     let left_panels: Vec<AnyElement> = model
         .panels

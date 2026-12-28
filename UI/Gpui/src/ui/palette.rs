@@ -99,7 +99,11 @@ impl Shell {
         let choice = self.choices(&palette.field.read(cx).text).into_iter().nth(index);
         self.close_palette(window, cx);
         match choice {
-            Some((_, Choice::Open(url))) => self.with_active_view(|hub, view| hub.load(view, &url)),
+            Some((_, Choice::Open(url))) => {
+                if let Some(view) = self.panes.get(self.active).map(|pane| pane.view) {
+                    self.load_url(view, &url);
+                }
+            }
             Some((_, Choice::Run(command))) => command(self, window, cx),
             None => {}
         }

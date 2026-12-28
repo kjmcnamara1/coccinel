@@ -4,117 +4,148 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Tests of the `:help`, `:map`, `:settings`, `:plugins` and `:messages` view models.
+use std::collections::BTreeMap;
 
 use super::*;
 
-#[test]
-fn every_view_has_a_label_and_command() {
-    let names: Vec<(&str, &str)> = BuiltinView::ALL
-        .iter()
-        .map(|view| (view.label(), view.command_name()))
-        .collect();
-    assert_eq!(
-        names,
-        vec![
-            ("Settings", ":settings"),
-            ("History", ":history"),
-            ("Bookmarks", ":bookmarks"),
-            ("Downloads", ":download-list"),
-            ("Keymaps", ":map"),
-            ("Help", ":help"),
-            ("Plugins", ":plugins"),
-            ("Messages", ":messages"),
-        ]
-    );
-    assert_eq!(BuiltinViewState::default().active, BuiltinView::Help);
-}
-
-#[test]
-fn filter_matches_any_field_ignoring_case_and_padding() {
-    assert!(matches_filter("", &[]));
-    assert!(matches_filter("   ", &["anything"]));
-    assert!(matches_filter(" TAB ", &["normal", "tab-close"]));
-    assert!(matches_filter("close", &["normal", "tab-close"]));
-    assert!(!matches_filter("open", &["normal", "tab-close"]));
-    assert!(!matches_filter("x", &[]));
-    assert!(matches_filter("tab clo", &["normal", "tab-close"]));
-    assert!(!matches_filter("tab open", &["normal", "tab-close"]));
-}
-
-#[test]
-fn settings_rows_filter_by_every_word() {
-    let setting = |name: &str, description: &str| SettingEntry {
-        group: "tabs".to_owned(),
+fn setting(name: &str, value: &str, control: SettingControl) -> SettingEntry {
+    SettingEntry {
+        group: name.split('.').next().unwrap().to_owned(),
         name: name.to_owned(),
-        value: "1".to_owned(),
-        default_value: "1".to_owned(),
-        description: description.to_owned(),
+        value: value.to_owned(),
+        default_value: "x".to_owned(),
+        description: "What it does.".to_owned(),
         is_modified: false,
+        control,
+    }
+}
+
+fn settings_page(settings: Vec<SettingEntry>) -> String {
+    let data = PageData {
+        settings,
+        ..PageData::default()
     };
-    let state = BuiltinViewState {
-        active: BuiltinView::Settings,
-        settings: vec![
-            setting("tabs.width", "Width of the sidebar."),
-            setting("tabs.position", "Where tabs go."),
-        ],
-        ..BuiltinViewState::default()
-    };
-    let rows = rows_of(&state);
-    let names: Vec<&str> = rows
-        .iter()
-        .filter(|row| row.matches("sidebar width"))
-        .map(|row| row.title.as_str())
-        .collect();
-    assert_eq!(names, ["tabs.width"]);
+    render_page(BuiltinView::Settings, &data, None, &ResolvedTheme::default(), "tok")
 }
 
 #[test]
-fn entry_count_follows_the_active_view() {
-    let mut state = BuiltinViewState {
-        help_entries: vec![HelpCommandEntry {
-            category: "Tabs".to_owned(),
-            command: "tab-close".to_owned(),
-            desc: "Close the tab".to_owned(),
-            shortcut: Some("d".to_owned()),
-        }],
-        keybindings: vec![
-            KeyBindingEntry {
-                mode: Mode::Normal,
-                keys: "d".to_owned(),
-                command: "tab-close".to_owned(),
-                desc: None,
-            };
-            2
-        ],
-        messages: vec![
-            LogMessageEntry {
-                level: MessageLevel::Info,
-                timestamp: "00:00".to_owned(),
-                source: "lua".to_owned(),
-                text: "hi".to_owned(),
-            };
-            3
-        ],
-        ..BuiltinViewState::default()
-    };
-    let counts: Vec<usize> = BuiltinView::ALL
-        .iter()
-        .map(|&view| {
-            state.active = view;
-            entry_count(&state)
-        })
-        .collect();
-    assert_eq!(counts, vec![0, 0, 0, 0, 2, 1, 0, 3]);
+fn every_page_has_its_address_and_title() {
+    for view in BuiltinView::ALL {
+        assert_eq!(BuiltinView::for_url(&view.url()), Some((view, None)));
+        let dir = Path::new("/d/pages");
+        assert_eq!(BuiltinView::for_file_url(&file_url(&view.file(dir)), dir), Some(view));
+    }
 }
 
 #[test]
-fn ladybird_page_addresses_open_the_views() {
-    assert_eq!(BuiltinView::for_url("about:settings"), Some(BuiltinView::Settings));
-    assert_eq!(BuiltinView::for_url(" About:History/ "), Some(BuiltinView::History));
-    assert_eq!(BuiltinView::for_url("about:bookmarks#x"), Some(BuiltinView::Bookmarks));
-    assert_eq!(BuiltinView::for_url("about:downloads?a"), Some(BuiltinView::Downloads));
-    for url in ["about:blank", "about:settings-old", "https://a.test/about:settings", ""] {
+fn addresses_open_pages_with_their_filter() {
+    assert_eq!(
+        BuiltinView::for_url(" About:History/ "),
+        Some((BuiltinView::History, None))
+    );
+    assert_eq!(
+        BuiltinView::for_url("about:help?q=tab%20close"),
+        Some((BuiltinView::Help, Some("tab close".to_owned())))
+    );
+    assert_eq!(
+        BuiltinView::for_url("about:keymaps?q=normal#top"),
+        Some((BuiltinView::KeyMap, Some("normal#top".to_owned())))
+    );
+    assert_eq!(BuiltinView::for_url("about:licenses"), Some((BuiltinView::About, None)));
+    for url in [
+        "about:blank",
+        "about:settings-old",
+        "https://a.test/about:settings",
+        "about:",
+        "",
+    ] {
         assert_eq!(BuiltinView::for_url(url), None, "{url}");
     }
+}
+
+#[test]
+fn settings_get_the_control_their_type_needs() {
+    let html = settings_page(vec![
+        setting("a.flag", "true", SettingControl::Switch),
+        setting(
+            "a.size",
+            "3",
+            SettingControl::Number {
+                is_float: false,
+                min: Some(0),
+                max: None,
+            },
+        ),
+        setting("b.name", "x", SettingControl::Text),
+        setting("b.few", "one", SettingControl::Choice(vec!["one".into(), "two".into()])),
+        setting(
+            "b.many",
+            "c",
+            SettingControl::Choice(["a", "b", "c", "d", "e"].map(String::from).to_vec()),
+        ),
+        setting("c.list", "x\ny", SettingControl::List),
+    ]);
+    assert!(html.contains("role=\"switch\" aria-label=\"a.flag\" aria-checked=\"true\""));
+    assert!(html.contains("type=\"number\" step=\"1\" min=\"0\" value=\"3\""));
+    assert!(html.contains("<input type=\"radio\" name=\"b.few\" value=\"one\" checked>"));
+    assert!(html.contains("<option value=\"c\" selected>c</option>"));
+    assert!(html.contains("<textarea rows=\"2\" spellcheck=\"false\" aria-label=\"c.list\">x\ny</textarea>"));
+    // A heading and a table of contents entry for each group.
+    assert_eq!(html.matches("<h2>").count(), 3);
+    assert!(html.contains("<h3>On this page</h3>"));
+    assert!(html.contains("const TOKEN = \"tok\""));
+}
+
+#[test]
+fn page_text_is_escaped() {
+    let html = settings_page(vec![setting("a.<b>", "\"</textarea><script>", SettingControl::List)]);
+    assert!(!html.contains("</textarea><script>"));
+    assert!(html.contains("&quot;&lt;/textarea&gt;&lt;script&gt;"));
+    assert!(!html.contains("a.<b>"));
+}
+
+#[test]
+fn control_text_puts_one_item_a_line() {
+    assert_eq!(
+        control_text(&SettingValue::StringList(vec!["a".into(), "b".into()])),
+        "a\nb"
+    );
+    let map = BTreeMap::from([("g".to_owned(), "https://g.test/?q={}".to_owned())]);
+    assert_eq!(control_text(&SettingValue::StringMap(map)), "g = https://g.test/?q={}");
+    assert_eq!(control_text(&SettingValue::Bool(true)), "true");
+}
+
+#[test]
+fn empty_pages_say_so() {
+    let html = render_page(
+        BuiltinView::History,
+        &PageData::default(),
+        None,
+        &ResolvedTheme::default(),
+        "t",
+    );
+    assert!(html.contains("No history."));
+    assert!(html.contains("<title>History</title>"));
+}
+
+#[test]
+fn theme_colors_become_css_properties() {
+    let css = theme_css(&ResolvedTheme::default());
+    assert!(css.starts_with("--bg:#282c33;"));
+    assert!(css.ends_with("color-scheme:dark"));
+}
+
+#[test]
+fn only_page_files_are_pages() {
+    let dir = Path::new("/home/a b/pages");
+    assert_eq!(
+        file_url(&BuiltinView::Help.file(dir)),
+        "file:///home/a%20b/pages/help.html"
+    );
+    assert_eq!(
+        BuiltinView::for_file_url("file:///home/a%20b/pages/help.html?x", dir),
+        Some(BuiltinView::Help)
+    );
+    assert_eq!(BuiltinView::for_file_url("file:///home/a/other/help.html", dir), None);
+    assert_eq!(BuiltinView::for_file_url("https://x.test/pages/help.html", dir), None);
 }

@@ -12,17 +12,13 @@ use std::fs;
 use super::*;
 use crate::config::test_support::TempDir;
 
-const DARK_BUILTINS: &[&str] = &[
-    "coccinel",
-    "nord",
-    "catppuccin",
-    "gruvbox",
-    "dracula",
-    "tokyo-night",
-    "solarized",
-    "riptide",
-];
-const LIGHT_BUILTINS: &[&str] = &["coccinel-light", "riptide-light"];
+fn builtins_where(is_dark: bool) -> Vec<&'static str> {
+    BUILTIN_THEME_NAMES
+        .iter()
+        .copied()
+        .filter(|name| *name != "auto" && builtin_theme(name).unwrap().is_dark == is_dark)
+        .collect()
+}
 
 fn spec(palette: &[(&str, &str)], colors: &[(&str, &str)]) -> ThemeSpec {
     ThemeSpec {
@@ -54,25 +50,32 @@ fn resolve(name: &str, prefers_dark: bool) -> ResolvedTheme {
 }
 
 #[test]
-fn builtin_list_has_ten_themes_plus_auto() {
-    assert_eq!(BUILTIN_THEME_NAMES.len(), 11);
+fn builtin_list_has_the_common_themes_plus_auto() {
     assert_eq!(BUILTIN_THEME_NAMES.last(), Some(&"auto"));
-    let mut expected: Vec<&str> = DARK_BUILTINS.iter().chain(LIGHT_BUILTINS).copied().collect();
-    expected.push("auto");
-    let mut actual = BUILTIN_THEME_NAMES.to_vec();
-    expected.sort_unstable();
-    actual.sort_unstable();
-    assert_eq!(actual, expected);
+    for name in [
+        "nord",
+        "dracula",
+        "catppuccin-latte",
+        "catppuccin-mocha",
+        "gruvbox-dark",
+        "tokyo-night",
+    ] {
+        assert!(BUILTIN_THEME_NAMES.contains(&name), "{name}");
+    }
+    // The older names still work.
+    assert_eq!(builtin_theme("one-dark").unwrap().name, "coccinel");
+    assert_eq!(builtin_theme("catppuccin").unwrap().name, "catppuccin-mocha");
+    assert_eq!(builtin_theme("Gruvbox").unwrap().name, "gruvbox-dark");
 }
 
 #[test]
 fn every_builtin_resolves_with_its_own_name_and_brightness() {
-    for name in DARK_BUILTINS {
+    for name in &builtins_where(true) {
         let theme = builtin_theme(name).unwrap_or_else(|| panic!("missing built-in {name}"));
         assert_eq!(theme.name, *name);
         assert!(theme.is_dark, "{name} should be dark");
     }
-    for name in LIGHT_BUILTINS {
+    for name in &builtins_where(false) {
         let theme = builtin_theme(name).unwrap_or_else(|| panic!("missing built-in {name}"));
         assert_eq!(theme.name, *name);
         assert!(!theme.is_dark, "{name} should be light");
@@ -81,7 +84,11 @@ fn every_builtin_resolves_with_its_own_name_and_brightness() {
 
 #[test]
 fn builtin_palettes_are_distinct() {
-    let names: Vec<&str> = DARK_BUILTINS.iter().chain(LIGHT_BUILTINS).copied().collect();
+    let names: Vec<&str> = BUILTIN_THEME_NAMES
+        .iter()
+        .copied()
+        .filter(|name| *name != "auto")
+        .collect();
     for (i, a) in names.iter().enumerate() {
         for b in &names[i + 1..] {
             assert_ne!(

@@ -334,6 +334,9 @@ impl Shell {
             }
             OmniboxEvent::SettingsChanged(json) => state.search = SearchSettings::from_settings_json(&json),
             OmniboxEvent::VisitedPage { .. } | OmniboxEvent::VisitedPageTitleChange { .. } if self.is_private => {}
+            // The browser's own pages are not history.
+            OmniboxEvent::VisitedPage { url, .. } | OmniboxEvent::VisitedPageTitleChange { url, .. }
+                if self.shown_url(&url) != url => {}
             OmniboxEvent::VisitedPage { url, title, transition } => {
                 let visited = state
                     .history
@@ -691,13 +694,10 @@ impl Shell {
     fn navigate(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.omnibox.host_offer = None;
         self.stop_editing(window, cx);
-        if self.open_if_builtin_url(url, window, cx) {
-            return;
+        if let Some(view) = self.panes.get(self.active).map(|pane| pane.view) {
+            self.hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
+            self.load_url(view, url);
         }
-        self.with_active_view(|hub, view| {
-            hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
-            hub.load(view, url);
-        });
     }
 
     /// What Enter does with the text: opens it if it looks like a URL, or else searches for it. A single word that

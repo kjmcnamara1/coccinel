@@ -21,6 +21,7 @@ use gpui::{
 use libipc_rust::wire::File;
 
 use super::Shell;
+use super::chrome::PAGE_PROMPT;
 use super::keys::{Backspace, Confirm, Delete, Dismiss, End, Home, Left, Right, SelectAll};
 use super::palette::Command;
 use super::text_field::TextField;
@@ -263,6 +264,11 @@ impl Shell {
                 Request::Select(menu) => self.open_select(view, request_id, menu, window, cx),
                 Request::Files { multiple } => self.pick_files(request_id, multiple, cx),
                 Request::DownloadPath(file) => self.ask_for_download_path(request_id, file, cx),
+                Request::Prompt {
+                    message, default_value, ..
+                } if message == PAGE_PROMPT && self.is_builtin_page(view) => {
+                    self.answer_page_request(view, request_id, &default_value, window, cx);
+                }
                 request => self.open_page_dialog(view, request_id, request, window, cx),
             },
             DialogsEvent::ColorPicker(view, color) => self.open_page_dialog(view, 0, Request::Color(color), window, cx),

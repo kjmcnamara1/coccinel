@@ -20,7 +20,8 @@ use gpui::{ClipboardItem, Context, Div, Entity, KeyDownEvent, KeyUpEvent, Render
 
 use crate::config::{
     CliOptions, Config, ConfigPaths, ConfigWatcher, PlainBookmarks, Quickmarks, Session, SessionSaveOutcome,
-    SessionStore, SessionTab, SessionWindow, SettingType, WatchKind, all_settings, setting_names,
+    SessionStore, SessionTab, SessionWindow, SettingMeta, SettingType, WatchKind, all_settings, setting_meta,
+    setting_names,
 };
 use crate::contract::{
     ConfigAccess, FilePickerOverlay, FloatOverlay, HintGroup, HintTarget, InputOverlay, LuaAction, LuaEvent,
@@ -45,14 +46,13 @@ use crate::page_bridge::{
 use crate::types::{MouseEvent, MouseEventType, ViewId};
 use crate::ui::Shell;
 use crate::ui::chrome::{
-    self, BuiltinView, BuiltinViewState, ChromeAction, ChromeConfig, ChromeModel, CommandOverlayState,
-    HelpCommandEntry, KeyBindingEntry, LayoutRect, LogMessageEntry, PluginEntry, SettingEntry as ChromeSettingEntry,
-    StatusbarData, convert_favicon_to_render_image,
+    self, BuiltinView, ChromeAction, ChromeConfig, ChromeModel, CommandOverlayState, HelpCommandEntry, KeyBindingEntry,
+    LayoutRect, LogMessageEntry, PageData, PluginEntry, SettingControl, SettingEntry as ChromeSettingEntry,
+    StatusbarData, control_text, convert_favicon_to_render_image, render_page, theme_css,
 };
 use crate::ui::keys::{
     CommandConfirm, CommandDismiss, CommandHistoryNext, CommandHistoryPrev, CommandNext, CommandPrev,
-    CommandToggleMark, Confirm, Dismiss, FilterClose, FilterDone, InputConfirm, InputDismiss, Next, Previous,
-    ToggleCompact,
+    CommandToggleMark, Confirm, Dismiss, InputConfirm, InputDismiss, Next, Previous, ToggleCompact,
 };
 use crate::ui::text_field::TextField;
 
@@ -330,6 +330,67 @@ pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptio
 
 /// Resolves a user-supplied open target using configured search engines, `url.auto_search`, and `input`.
 /// Splits a command line text into its sigil (`:`, `/` or `?`, `:` if missing) and the text after it.
+/// The token that the browser's pages send with their requests; a web page cannot know it.
+fn page_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut token = String::new();
+        for _ in 0..2 {
+            // RandomState is seeded from the system's randomness.
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u8(0);
+            token.push_str(&format!("{:016x}", hasher.finish()));
+        }
+        token
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+struct PageRequest {
+    token: String,
+    op: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    value: String,
+}
+
+fn parse_page_request(text: &str, token: &str) -> Result<PageRequest, String> {
+    let request: PageRequest = serde_json::from_str(text).map_err(|error| format!("bad request: {error}"))?;
+    if request.token != token {
+        return Err("the request did not come from a browser page".to_owned());
+    }
+    Ok(request)
+}
+
+/// The control that edits a setting on the settings page.
+fn setting_control(meta: &SettingMeta, themes: &[String]) -> SettingControl {
+    if matches!(meta.name, "ui.theme" | "ui.auto_theme.dark" | "ui.auto_theme.light") {
+        return SettingControl::Choice(themes.to_vec());
+    }
+    match meta.setting_type {
+        SettingType::Bool => SettingControl::Switch,
+        SettingType::Int => SettingControl::Number {
+            is_float: false,
+            min: meta.min_int,
+            max: meta.max_int,
+        },
+        SettingType::Float => SettingControl::Number {
+            is_float: true,
+            min: None,
+            max: None,
+        },
+        SettingType::String => SettingControl::Text,
+        SettingType::Color => SettingControl::Color,
+        SettingType::TriState | SettingType::Enum(_) => {
+            SettingControl::Choice(meta.possible_values().iter().map(|value| (*value).to_owned()).collect())
+        }
+        SettingType::StringList | SettingType::EnumList(_) => SettingControl::List,
+        SettingType::StringMap => SettingControl::Map,
+    }
+}
+
 fn split_command_sigil(text: &str) -> (&str, &str) {
     match text.chars().next() {
         Some(sigil @ (':' | '/' | '?')) => text.split_at(sigil.len_utf8()),
@@ -415,6 +476,8 @@ pub(super) struct RiptideState {
     pub(super) page_bridge: PageBridgeState,
     pub(super) favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub(super) split_root: Option<SplitNode>,
+    /// The browser page whose request is being answered.
+    answering_view: Option<ViewId>,
     /// The active view when `split_root` was last synced; a newly chosen tab takes its place.
     shown_view: ViewId,
     pub(super) pane_rects: BTreeMap<ViewId, LayoutRect>,
@@ -442,9 +505,6 @@ pub(super) struct RiptideState {
     input_overlay: Option<InputOverlay>,
     input_field: Option<Entity<TextField>>,
     file_picker: Option<FilePickerOverlay>,
-    builtin_view: Option<BuiltinViewState>,
-    builtin_filter: Option<Entity<TextField>>,
-    _builtin_filter_sub: Option<Subscription>,
 
     active_scroll_steps: Vec<(Instant, ViewId, MouseEvent)>,
     forwarded_keys: HashSet<String>,
@@ -467,6 +527,7 @@ impl RiptideState {
             page_bridge: PageBridgeState::new(),
             favicon_cache: BTreeMap::new(),
             split_root: None,
+            answering_view: None,
             shown_view: 0,
             pane_rects: BTreeMap::new(),
             workspaces: vec![WorkspaceInfo {
@@ -496,9 +557,6 @@ impl RiptideState {
             input_overlay: None,
             input_field: None,
             file_picker: None,
-            builtin_view: None,
-            builtin_filter: None,
-            _builtin_filter_sub: None,
             active_scroll_steps: Vec::new(),
             forwarded_keys: HashSet::new(),
             last_url: String::new(),
@@ -675,8 +733,6 @@ impl Shell {
         .on_action(cx.listener(|shell, _: &CommandHistoryNext, _, cx| shell.step_command_history(false, cx)))
         .on_action(cx.listener(|shell, _: &InputConfirm, window, cx| shell.submit_input_overlay(window, cx)))
         .on_action(cx.listener(|shell, _: &InputDismiss, window, cx| shell.dismiss_prompt_overlay(window, cx)))
-        .on_action(cx.listener(|shell, _: &FilterClose, window, cx| shell.close_builtin_view(window, cx)))
-        .on_action(cx.listener(|shell, _: &FilterDone, window, cx| shell.focus_pane(shell.active, window, cx)))
         .on_action(cx.listener(|shell, _: &Previous, _, cx| {
             if shell.omnibox_has_keyboard() {
                 shell.move_suggestion(-1, cx);
@@ -704,7 +760,6 @@ impl Shell {
             || self.riptide.input_overlay.is_some()
             || self.riptide.select_overlay.is_some()
             || self.riptide.file_picker.is_some()
-            || self.riptide.builtin_view.is_some()
             || !self.riptide.floats.is_empty()
     }
 
@@ -1139,18 +1194,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = event.keystroke.key.as_str();
-        if self.riptide.builtin_view.is_some() {
-            match key {
-                "escape" | "q" => self.close_builtin_view(window, cx),
-                "/" | "i" => {
-                    if let Some(field) = &self.riptide.builtin_filter {
-                        window.focus(&field.read(cx).focus.clone(), cx);
-                    }
-                }
-                _ => {}
-            }
-            return true;
-        }
         if let Some(select) = self.riptide.select_overlay.clone() {
             if key == "escape" {
                 self.dismiss_prompt_overlay(window, cx);
@@ -1353,14 +1396,14 @@ impl Shell {
                     match self.riptide.modal.marks_mut().jump(tab_id, reg, &current_url, 0.0, 0.0) {
                         Ok(crate::modal::MarkTarget::Local(mark)) => {
                             let url = mark.url;
-                            self.hub.load(tab_id, &url);
+                            self.load_url(tab_id, &url);
                         }
                         Ok(crate::modal::MarkTarget::Global(mark)) => {
                             let url = mark.url;
                             if let Some(existing) = self.panes.iter().position(|p| p.state.url == url) {
                                 self.select_tab(existing, window, cx);
                             } else {
-                                self.hub.load(tab_id, &url);
+                                self.load_url(tab_id, &url);
                             }
                         }
                         Err(error) => {
@@ -1788,12 +1831,11 @@ impl Shell {
 
     fn open_url_with_target(&mut self, url: &str, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
         match target {
-            _ if self.open_if_builtin_url(url, window, cx) => {}
             OpenTarget::Current => {
-                self.with_active_view(|hub, view| {
-                    hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
-                    hub.load(view, url);
-                });
+                if let Some(view) = self.panes.get(self.active).map(|pane| pane.view) {
+                    self.hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
+                    self.load_url(view, url);
+                }
             }
             OpenTarget::Tab => {
                 self.open_tabs(vec![Opening::Url(url.to_owned())], true, window, cx);
@@ -2843,44 +2885,31 @@ impl Shell {
                 self.open_url_with_target("about:history", target, window, cx);
             }
             BrowserCommand::Bookmarks { target } => {
-                self.open_url_with_target("about:bookmarks", target, window, cx);
+                self.open_builtin_page(BuiltinView::Bookmarks, None, target, window, cx);
             }
             BrowserCommand::Downloads { target } => {
-                self.open_url_with_target("about:downloads", target, window, cx);
+                self.open_builtin_page(BuiltinView::Downloads, None, target, window, cx);
             }
             BrowserCommand::Settings { target } => {
-                let _ = target;
-                self.open_builtin_view(BuiltinView::Settings, window, cx);
+                self.open_builtin_page(BuiltinView::Settings, None, target, window, cx)
             }
             BrowserCommand::Messages { target } => {
-                let _ = target;
-                self.open_builtin_view(BuiltinView::Messages, window, cx);
+                self.open_builtin_page(BuiltinView::Messages, None, target, window, cx)
             }
             BrowserCommand::ClearMessages => {
                 self.riptide.app.borrow_mut().messages.clear();
                 self.riptide.status_message = None;
-                if let Some(view) = &mut self.riptide.builtin_view {
-                    view.messages.clear();
-                }
             }
             BrowserCommand::Map { mode } => {
-                self.open_builtin_view(BuiltinView::KeyMap, window, cx);
-                if let Some(mode) = mode
-                    && let Some(view) = &mut self.riptide.builtin_view
-                {
-                    view.filter = mode.as_str().to_owned();
-                }
+                let filter = mode.map(|mode| mode.as_str().to_owned());
+                self.open_builtin_page(BuiltinView::KeyMap, filter, OpenTarget::Current, window, cx);
             }
             BrowserCommand::Help { topic, target } => {
-                let _ = target;
-                self.open_builtin_view(BuiltinView::Help, window, cx);
-                if let Some(topic) = topic
-                    && let Some(view) = &mut self.riptide.builtin_view
-                {
-                    view.filter = topic;
-                }
+                self.open_builtin_page(BuiltinView::Help, topic, target, window, cx);
             }
-            BrowserCommand::Plugins => self.open_builtin_view(BuiltinView::Plugins, window, cx),
+            BrowserCommand::Plugins => {
+                self.open_builtin_page(BuiltinView::Plugins, None, OpenTarget::Current, window, cx);
+            }
             BrowserCommand::PackAdd { spec } => {
                 let data_dir = self.riptide.app.borrow().config.paths().data_dir.clone();
                 let res = lua_rt::git_install_plugin(&spec, &data_dir.join("plugins"), None);
@@ -2926,7 +2955,7 @@ impl Shell {
             }
             BrowserCommand::Set { option, value, pattern } => {
                 let Some(option) = option else {
-                    self.open_builtin_view(BuiltinView::Settings, window, cx);
+                    self.open_builtin_page(BuiltinView::Settings, None, OpenTarget::Current, window, cx);
                     return;
                 };
                 let Some(value) = value else {
@@ -3295,8 +3324,25 @@ impl Shell {
         fields.insert("name".to_owned(), name.to_owned());
         fields.insert("value".to_owned(), value.to_display_string());
         self.emit_lua_event(LuaEvent::SettingChanged, fields, window, cx);
-        if name == "ui.theme" || name.starts_with("colors.") {
+        if name.starts_with("ui.theme") || name.starts_with("ui.auto_theme") || name.starts_with("colors.") {
             self.emit_lua_event(LuaEvent::ThemeChanged, BTreeMap::new(), window, cx);
+            self.refresh_builtin_pages();
+        }
+    }
+
+    /// Rewrites and reloads the browser's pages that are open, so they take a new theme. The page that asked for
+    /// the change restyles itself, and keeps its scroll position and focus.
+    fn refresh_builtin_pages(&mut self) {
+        let open: Vec<(ViewId, BuiltinView)> = self
+            .panes
+            .iter()
+            .filter(|pane| Some(pane.view) != self.riptide.answering_view)
+            .filter_map(|pane| BuiltinView::for_url(&pane.state.url).map(|(page, _)| (pane.view, page)))
+            .collect();
+        for (view, page) in open {
+            if self.write_builtin_page(page, None).is_some() {
+                self.hub.reload(view);
+            }
         }
     }
 
@@ -3886,118 +3932,252 @@ impl Shell {
         self.focus_pane(self.active, window, cx);
     }
 
-    /// The browser draws its own settings, history, bookmarks and downloads, so the addresses of Ladybird's pages
-    /// for them open those instead.
-    pub(super) fn open_if_builtin_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let view = BuiltinView::for_url(url);
-        if let Some(view) = view {
-            self.open_builtin_view(view, window, cx);
+    /// Opens one of the browser's pages, in a new tab unless a target is given.
+    fn open_builtin_page(
+        &mut self,
+        page: BuiltinView,
+        filter: Option<String>,
+        target: OpenTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut url = page.url();
+        if let Some(filter) = filter {
+            url = format!(
+                "{url}?q={}",
+                filter.replace('%', "%25").replace(' ', "%20").replace('&', "%26")
+            );
         }
-        view.is_some()
+        let target = if target == OpenTarget::Current {
+            OpenTarget::Tab
+        } else {
+            target
+        };
+        self.open_url_with_target(&url, target, window, cx);
     }
 
-    fn open_builtin_view(&mut self, active: BuiltinView, window: &mut Window, cx: &mut Context<Self>) {
-        let help_entries: Vec<HelpCommandEntry> = self
-            .riptide
-            .modal
-            .commands()
-            .all_commands()
-            .into_iter()
-            .map(|meta| HelpCommandEntry {
-                category: if meta.is_lua { "Lua" } else { "Command" }.to_owned(),
-                command: format!(":{}", meta.name),
-                desc: meta.desc,
-                shortcut: None,
-            })
-            .collect();
-        let keybindings: Vec<KeyBindingEntry> = self
-            .riptide
-            .modal
-            .keymap()
-            .list_bindings(None)
-            .into_iter()
-            .map(|binding| KeyBindingEntry {
-                mode: binding.mode,
-                keys: binding.keys_display,
-                command: binding.command,
-                desc: binding.desc,
-            })
-            .collect();
-        let (settings, plugins, messages) = {
-            let app = self.riptide.app.borrow();
-            let settings: Vec<ChromeSettingEntry> = all_settings()
-                .iter()
-                .map(|meta| {
-                    let value = app
-                        .config
-                        .get(meta.name)
-                        .map(|val| val.to_display_string())
-                        .unwrap_or_default();
-                    let default_value = meta.default.to_display_string();
-                    ChromeSettingEntry {
-                        group: meta.name.split('.').next().unwrap_or("general").to_owned(),
-                        name: meta.name.to_owned(),
-                        is_modified: value != default_value,
-                        value,
-                        default_value,
-                        description: meta.description.to_owned(),
+    /// Where the browser's pages are written for the engine to load.
+    fn pages_dir(&self) -> PathBuf {
+        self.riptide.app.borrow().config.paths().data_dir.join("pages")
+    }
+
+    /// Loads `url` in `view`; the address of one of the browser's pages loads that page.
+    pub(super) fn load_url(&mut self, view: ViewId, url: &str) {
+        match BuiltinView::for_url(url) {
+            Some((page, filter)) => self.serve_builtin_page(view, page, filter.as_deref()),
+            None => self.hub.load(view, url),
+        }
+    }
+
+    /// Writes one of the browser's pages and loads it into a view.
+    /// shortcut: back and reload show a page as it was last written, which is when it opened or, for the settings,
+    /// when one changed; regenerate pages when the engine loads them if the other pages need to be fresher.
+    pub(super) fn serve_builtin_page(&mut self, view: ViewId, page: BuiltinView, filter: Option<&str>) {
+        if let Some(file) = self.write_builtin_page(page, filter) {
+            self.hub.load(view, &chrome::file_url(&file));
+        }
+    }
+
+    fn write_builtin_page(&mut self, page: BuiltinView, filter: Option<&str>) -> Option<PathBuf> {
+        let data = self.builtin_page_data(page);
+        let theme = self.riptide.app.borrow().config.theme();
+        let html = render_page(page, &data, filter, &theme, page_token());
+        let dir = self.pages_dir();
+        let file = page.file(&dir);
+        match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, html)) {
+            Ok(()) => Some(file),
+            Err(error) => {
+                let message = format!("Could not write {}: {error}", file.display());
+                self.push_status_message(MessageLevel::Error, "pages", message);
+                None
+            }
+        }
+    }
+
+    /// The address to show for `url`: the `about:` address of one of the browser's pages, or `url` itself.
+    pub(super) fn shown_url(&self, url: &str) -> String {
+        BuiltinView::for_file_url(url, &self.pages_dir()).map_or_else(|| url.to_owned(), BuiltinView::url)
+    }
+
+    /// Whether `view` shows one of the browser's pages, the only pages whose requests the browser answers.
+    pub(super) fn is_builtin_page(&self, view: ViewId) -> bool {
+        self.pane_of(view)
+            .and_then(|index| BuiltinView::for_url(&self.panes[index].state.url))
+            .is_some()
+    }
+
+    fn builtin_page_data(&self, page: BuiltinView) -> PageData {
+        let mut data = PageData {
+            links: self.builtin_links(page),
+            ..PageData::default()
+        };
+        let app = self.riptide.app.borrow();
+        match page {
+            BuiltinView::Help => {
+                data.help_entries = self
+                    .riptide
+                    .modal
+                    .commands()
+                    .all_commands()
+                    .into_iter()
+                    .map(|meta| HelpCommandEntry {
+                        category: if meta.is_lua { "Lua" } else { "Commands" }.to_owned(),
+                        command: format!(":{}", meta.name),
+                        desc: meta.desc,
+                        shortcut: None,
+                    })
+                    .collect();
+            }
+            BuiltinView::KeyMap => {
+                data.keybindings = self
+                    .riptide
+                    .modal
+                    .keymap()
+                    .list_bindings(None)
+                    .into_iter()
+                    .map(|binding| KeyBindingEntry {
+                        mode: binding.mode,
+                        keys: binding.keys_display,
+                        command: binding.command,
+                        desc: binding.desc,
+                    })
+                    .collect();
+            }
+            BuiltinView::Settings => {
+                let themes = app.config.available_themes();
+                data.settings = all_settings()
+                    .iter()
+                    .map(|meta| {
+                        let value = app.config.get(meta.name).unwrap_or_else(|| meta.default.clone());
+                        ChromeSettingEntry {
+                            group: meta.name.split('.').next().unwrap_or("general").to_owned(),
+                            name: meta.name.to_owned(),
+                            is_modified: value != meta.default,
+                            value: control_text(&value),
+                            default_value: meta.default.to_display_string(),
+                            description: meta.description.to_owned(),
+                            control: setting_control(meta, &themes),
+                        }
+                    })
+                    .collect();
+            }
+            BuiltinView::Plugins => {
+                data.plugins = app
+                    .lua
+                    .list_plugins()
+                    .into_iter()
+                    .map(|info| PluginEntry {
+                        name: info.name,
+                        version: String::new(),
+                        status: format!("{:?}", info.status),
+                        enabled: true,
+                        description: info.description,
+                        approved_permissions: vec![format!("{:?}", info.approved_permissions)],
+                        requested_permissions: vec![format!("{:?}", info.requested_permissions)],
+                    })
+                    .collect();
+            }
+            BuiltinView::Messages => data.messages = app.messages.clone(),
+            BuiltinView::Version => {
+                let paths = app.config.paths();
+                data.facts = vec![
+                    ("Version".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
+                    ("Engine".to_owned(), "Ladybird".to_owned()),
+                    ("Config".to_owned(), paths.config_dir.display().to_string()),
+                    ("Data".to_owned(), paths.data_dir.display().to_string()),
+                ];
+            }
+            BuiltinView::History | BuiltinView::Bookmarks | BuiltinView::Downloads | BuiltinView::About => {}
+        }
+        data
+    }
+
+    /// Answers a request of one of the browser's pages, which it sends through `prompt()`.
+    pub(super) fn answer_page_request(
+        &mut self,
+        view: ViewId,
+        request_id: u64,
+        request: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = match parse_page_request(request, page_token()) {
+            Ok(request) => self.run_page_request(view, request, window, cx),
+            Err(error) => serde_json::json!({ "ok": false, "error": error }),
+        };
+        self.hub.answer_prompt(request_id, Some(&answer.to_string()));
+    }
+
+    fn run_page_request(
+        &mut self,
+        view: ViewId,
+        request: PageRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        let fail = |error: String| serde_json::json!({ "ok": false, "error": error });
+        match request.op.as_str() {
+            "set" | "reset" => {
+                let result = {
+                    let mut app = self.riptide.app.borrow_mut();
+                    let result = if request.op == "set" {
+                        app.config.set_from_str(&request.name, &request.value, None).map(|_| ())
+                    } else {
+                        app.config.unset_setting(&request.name, None)
+                    };
+                    if result.is_ok() {
+                        let _ = app.config.save_autoconfig();
+                        app.sync_lua_settings();
                     }
+                    result
+                };
+                if let Err(error) = result {
+                    return fail(error.to_string());
+                }
+                let Some(meta) = setting_meta(&request.name) else {
+                    return fail(format!("no setting {}", request.name));
+                };
+                let value = self
+                    .riptide
+                    .app
+                    .borrow()
+                    .config
+                    .get(&request.name)
+                    .unwrap_or_else(|| meta.default.clone());
+                self.riptide.answering_view = Some(view);
+                self.after_setting_changed(&request.name, &value, window, cx);
+                self.riptide.answering_view = None;
+                self.write_builtin_page(BuiltinView::Settings, None);
+                let theme = self.riptide.app.borrow().config.theme();
+                serde_json::json!({
+                    "ok": true,
+                    "value": control_text(&value),
+                    "modified": value != meta.default,
+                    "css": theme_css(&theme),
                 })
-                .collect();
-            let plugins: Vec<PluginEntry> = app
-                .lua
-                .list_plugins()
-                .into_iter()
-                .map(|info| PluginEntry {
-                    name: info.name,
-                    version: "local".to_owned(),
-                    status: format!("{:?}", info.status),
-                    enabled: true,
-                    description: info.description,
-                    approved_permissions: vec![format!("{:?}", info.approved_permissions)],
-                    requested_permissions: vec![format!("{:?}", info.requested_permissions)],
-                })
-                .collect();
-            let messages = app.messages.clone();
-            (settings, plugins, messages)
-        };
-        self.riptide.builtin_view = Some(BuiltinViewState {
-            active,
-            filter: String::new(),
-            help_entries,
-            keybindings,
-            settings,
-            plugins,
-            messages,
-            links: self.builtin_links(active),
-        });
-        let field = match &self.riptide.builtin_filter {
-            Some(field) => {
-                field.update(cx, |field, cx| field.set_text(String::new(), 0..0, cx));
-                field.clone()
             }
-            None => {
-                let field = cx.new(|cx| {
-                    let mut field = TextField::new(String::new(), cx);
-                    field.placeholder = "Filter";
-                    field
-                });
-                self.riptide._builtin_filter_sub = Some(cx.observe(&field, |_, _, cx| cx.notify()));
-                self.riptide.builtin_filter = Some(field.clone());
-                field
+            "reload-plugin" => {
+                let result = self.riptide.app.borrow_mut().lua.reload_plugin(&request.name);
+                match result {
+                    Ok(actions) => {
+                        self.apply_lua_actions(actions, window, cx);
+                        self.serve_builtin_page(view, BuiltinView::Plugins, None);
+                        serde_json::json!({ "ok": true })
+                    }
+                    Err(error) => fail(error.to_string()),
+                }
             }
-        };
-        window.focus(&field.read(cx).focus.clone(), cx);
-        self.sync_views(window);
-        cx.notify();
-    }
-
-    fn close_builtin_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.riptide.builtin_view = None;
-        self.riptide.builtin_filter = None;
-        self.riptide._builtin_filter_sub = None;
-        self.focus_pane(self.active, window, cx);
-        cx.notify();
+            "open" => {
+                self.load_url(view, &request.name);
+                serde_json::json!({ "ok": true })
+            }
+            "clear-messages" => {
+                self.execute_browser_command(BrowserCommand::ClearMessages, window, cx);
+                self.serve_builtin_page(view, BuiltinView::Messages, None);
+                serde_json::json!({ "ok": true })
+            }
+            op => fail(format!("unknown request {op}")),
+        }
     }
 
     pub(super) fn handle_chrome_action(&mut self, action: ChromeAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -4145,23 +4325,6 @@ impl Shell {
             }
             ChromeAction::ConfirmFilePicker { id } => self.confirm_file_picker(id, window, cx),
             ChromeAction::DismissPrompt => self.dismiss_prompt_overlay(window, cx),
-            ChromeAction::OpenBuiltinView(view) => self.open_builtin_view(view, window, cx),
-            ChromeAction::CloseBuiltinView => self.close_builtin_view(window, cx),
-            ChromeAction::TogglePlugin(name) => {
-                let res = self.riptide.app.borrow_mut().lua.reload_plugin(&name);
-                match res {
-                    Ok(actions) => self.apply_lua_actions(actions, window, cx),
-                    Err(error) => self.push_status_message(MessageLevel::Error, "plugins", error.to_string()),
-                }
-                self.open_builtin_view(BuiltinView::Plugins, window, cx);
-            }
-            ChromeAction::OpenUrl(url) => {
-                self.close_builtin_view(window, cx);
-                self.open_url_with_target(&url, OpenTarget::Current, window, cx);
-            }
-            ChromeAction::ClearMessages => {
-                self.execute_browser_command(BrowserCommand::ClearMessages, window, cx);
-            }
         }
     }
 
@@ -4270,6 +4433,7 @@ impl Shell {
                 cx.notify();
             }
             PageBridgeEvent::UrlChanged { view, url } => {
+                let url = self.shown_url(&url);
                 if self.panes.get(self.active).is_some_and(|pane| pane.view == view) && self.riptide.last_url != url {
                     self.riptide.last_url = url.clone();
                     let mut fields = BTreeMap::new();
@@ -4452,8 +4616,6 @@ impl Shell {
             input_overlay: self.riptide.input_overlay.clone(),
             input_field: self.riptide.input_field.clone(),
             file_picker: self.riptide.file_picker.clone(),
-            builtin_view: self.riptide.builtin_view.clone(),
-            builtin_filter: self.riptide.builtin_filter.clone(),
         }
     }
 }

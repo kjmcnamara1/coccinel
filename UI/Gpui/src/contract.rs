@@ -331,26 +331,8 @@ pub struct ResolvedTheme {
 }
 
 impl Default for ResolvedTheme {
-    /// The Coccinel theme, which takes its colors from Zed's One Dark.
     fn default() -> Self {
-        crate::config::themes::from_palette(
-            "coccinel",
-            true,
-            ThemePalette {
-                base: 0x282c_33ff,
-                surface: 0x2f34_3eff,
-                surface2: 0x363c_46ff,
-                surface3: 0x454a_56ff,
-                fg: 0xdce0_e5ff,
-                muted: 0xa9af_bcff,
-                accent: 0x74ad_e8ff,
-                yellow: 0xdec1_84ff,
-                red: 0xd072_77ff,
-                green: 0xa1c1_81ff,
-                blue: 0x74ad_e8ff,
-                orange: 0xbf95_6aff,
-            },
-        )
+        crate::config::themes::builtin_theme("coccinel").expect("the coccinel theme is built in")
     }
 }
 

@@ -64,7 +64,6 @@ fn model(workspaces: Vec<WorkspaceInfo>, active_workspace_id: Option<u64>) -> Ch
         tabs: Vec::new(),
         favicon_cache: BTreeMap::new(),
         location_field: None,
-        builtin_filter: None,
         location_bounds: None,
         split_root: SplitNode::Leaf(1),
         active_view: 1,
@@ -81,7 +80,6 @@ fn model(workspaces: Vec<WorkspaceInfo>, active_workspace_id: Option<u64>) -> Ch
         input_overlay: None,
         input_field: None,
         file_picker: None,
-        builtin_view: None,
     }
 }
 

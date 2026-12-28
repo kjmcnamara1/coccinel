@@ -16,16 +16,73 @@ use crate::contract::{ResolvedTheme, SettingValue, ThemePalette, ThemeSpec};
 
 use super::schema::parse_color;
 
+/// The built-in themes: a name, whether it is dark, and its palette. `coccinel` and `coccinel-light` are Zed's
+/// One Dark and One Light.
+#[rustfmt::skip]
+const PRESETS: &[(&str, bool, ThemePalette)] = &[
+    ("coccinel", true, ThemePalette { base: 0x282c_33ff, surface: 0x2f34_3eff, surface2: 0x363c_46ff, surface3: 0x454a_56ff, fg: 0xdce0_e5ff, muted: 0xa9af_bcff, accent: 0x74ad_e8ff, yellow: 0xdec1_84ff, red: 0xd072_77ff, green: 0xa1c1_81ff, blue: 0x74ad_e8ff, orange: 0xbf95_6aff }),
+    ("coccinel-light", false, ThemePalette { base: 0xfafa_faff, surface: 0xebeb_ecff, surface2: 0xdfdf_e0ff, surface3: 0xc9c9_caff, fg: 0x2425_29ff, muted: 0x5858_5aff, accent: 0x5c78_e2ff, yellow: 0xa488_19ff, red: 0xd361_51ff, green: 0x669f_59ff, blue: 0x5c78_e2ff, orange: 0xad6e_25ff }),
+    ("nord", true, ThemePalette { base: 0x2e34_40ff, surface: 0x3b42_52ff, surface2: 0x434c_5eff, surface3: 0x4c56_6aff, fg: 0xecef_f4ff, muted: 0xa5b1_c5ff, accent: 0x88c0_d0ff, yellow: 0xebcb_8bff, red: 0xbf61_6aff, green: 0xa3be_8cff, blue: 0x81a1_c1ff, orange: 0xd087_70ff }),
+    ("dracula", true, ThemePalette { base: 0x282a_36ff, surface: 0x2f31_40ff, surface2: 0x383b_4dff, surface3: 0x4447_5aff, fg: 0xf8f8_f2ff, muted: 0x9aa5_c9ff, accent: 0xbd93_f9ff, yellow: 0xf1fa_8cff, red: 0xff55_55ff, green: 0x50fa_7bff, blue: 0x8be9_fdff, orange: 0xffb8_6cff }),
+    ("catppuccin-latte", false, ThemePalette { base: 0xeff1_f5ff, surface: 0xe6e9_efff, surface2: 0xccd0_daff, surface3: 0xbcc0_ccff, fg: 0x4c4f_69ff, muted: 0x6c6f_85ff, accent: 0x1e66_f5ff, yellow: 0xdf8e_1dff, red: 0xd20f_39ff, green: 0x40a0_2bff, blue: 0x209f_b5ff, orange: 0xfe64_0bff }),
+    ("catppuccin-frappe", true, ThemePalette { base: 0x3034_46ff, surface: 0x373b_50ff, surface2: 0x4145_59ff, surface3: 0x5157_6dff, fg: 0xc6d0_f5ff, muted: 0xa5ad_ceff, accent: 0x8caa_eeff, yellow: 0xe5c8_90ff, red: 0xe782_84ff, green: 0xa6d1_89ff, blue: 0x85c1_dcff, orange: 0xef9f_76ff }),
+    ("catppuccin-macchiato", true, ThemePalette { base: 0x2427_3aff, surface: 0x2b2f_45ff, surface2: 0x363a_4fff, surface3: 0x494d_64ff, fg: 0xcad3_f5ff, muted: 0xa5ad_cbff, accent: 0x8aad_f4ff, yellow: 0xeed4_9fff, red: 0xed87_96ff, green: 0xa6da_95ff, blue: 0x7dc4_e4ff, orange: 0xf5a9_7fff }),
+    ("catppuccin-mocha", true, ThemePalette { base: 0x1e1e_2eff, surface: 0x2427_3aff, surface2: 0x3132_44ff, surface3: 0x4547_5aff, fg: 0xcdd6_f4ff, muted: 0xa6ad_c8ff, accent: 0x89b4_faff, yellow: 0xf9e2_afff, red: 0xf38b_a8ff, green: 0xa6e3_a1ff, blue: 0x74c7_ecff, orange: 0xfab3_87ff }),
+    ("gruvbox-dark", true, ThemePalette { base: 0x2828_28ff, surface: 0x3230_2fff, surface2: 0x3c38_36ff, surface3: 0x5049_45ff, fg: 0xebdb_b2ff, muted: 0xa899_84ff, accent: 0x83a5_98ff, yellow: 0xfabd_2fff, red: 0xfb49_34ff, green: 0xb8bb_26ff, blue: 0x83a5_98ff, orange: 0xfe80_19ff }),
+    ("gruvbox-light", false, ThemePalette { base: 0xfbf1_c7ff, surface: 0xf2e5_bcff, surface2: 0xebdb_b2ff, surface3: 0xd5c4_a1ff, fg: 0x3c38_36ff, muted: 0x7c6f_64ff, accent: 0x0766_78ff, yellow: 0xb576_14ff, red: 0x9d00_06ff, green: 0x7974_0eff, blue: 0x0766_78ff, orange: 0xaf3a_03ff }),
+    ("tokyo-night", true, ThemePalette { base: 0x1a1b_26ff, surface: 0x2023_33ff, surface2: 0x292e_42ff, surface3: 0x3b42_61ff, fg: 0xc0ca_f5ff, muted: 0x8994_b8ff, accent: 0x7aa2_f7ff, yellow: 0xe0af_68ff, red: 0xf776_8eff, green: 0x9ece_6aff, blue: 0x7dcf_ffff, orange: 0xff9e_64ff }),
+    ("tokyo-night-storm", true, ThemePalette { base: 0x2428_3bff, surface: 0x292e_42ff, surface2: 0x2f35_49ff, surface3: 0x3b42_61ff, fg: 0xc0ca_f5ff, muted: 0x9aa5_ceff, accent: 0x7aa2_f7ff, yellow: 0xe0af_68ff, red: 0xf776_8eff, green: 0x9ece_6aff, blue: 0x7dcf_ffff, orange: 0xff9e_64ff }),
+    ("tokyo-night-day", false, ThemePalette { base: 0xe1e2_e7ff, surface: 0xd5d6_dbff, surface2: 0xc4c8_daff, surface3: 0xb4b5_c9ff, fg: 0x3760_bfff, muted: 0x6172_b0ff, accent: 0x2e7d_e9ff, yellow: 0x8c6c_3eff, red: 0xf52a_65ff, green: 0x5875_39ff, blue: 0x0071_97ff, orange: 0xb15c_00ff }),
+    ("solarized-dark", true, ThemePalette { base: 0x002b_36ff, surface: 0x0736_42ff, surface2: 0x1142_4fff, surface3: 0x2150_5dff, fg: 0xeee8_d5ff, muted: 0x93a1_a1ff, accent: 0x268b_d2ff, yellow: 0xb589_00ff, red: 0xdc32_2fff, green: 0x8599_00ff, blue: 0x2aa1_98ff, orange: 0xcb4b_16ff }),
+    ("solarized-light", false, ThemePalette { base: 0xfdf6_e3ff, surface: 0xeee8_d5ff, surface2: 0xe4dd_c8ff, surface3: 0xd3cb_b7ff, fg: 0x586e_75ff, muted: 0x7b8a_8bff, accent: 0x268b_d2ff, yellow: 0xb589_00ff, red: 0xdc32_2fff, green: 0x8599_00ff, blue: 0x2aa1_98ff, orange: 0xcb4b_16ff }),
+    ("rose-pine", true, ThemePalette { base: 0x1917_24ff, surface: 0x1f1d_2eff, surface2: 0x2623_3aff, surface3: 0x403d_52ff, fg: 0xe0de_f4ff, muted: 0x908c_aaff, accent: 0xc4a7_e7ff, yellow: 0xf6c1_77ff, red: 0xeb6f_92ff, green: 0x9ccf_d8ff, blue: 0x3174_8fff, orange: 0xebbc_baff }),
+    ("rose-pine-moon", true, ThemePalette { base: 0x2321_36ff, surface: 0x2a27_3fff, surface2: 0x3935_52ff, surface3: 0x4441_5aff, fg: 0xe0de_f4ff, muted: 0x908c_aaff, accent: 0xc4a7_e7ff, yellow: 0xf6c1_77ff, red: 0xeb6f_92ff, green: 0x9ccf_d8ff, blue: 0x3e8f_b0ff, orange: 0xea9a_97ff }),
+    ("rose-pine-dawn", false, ThemePalette { base: 0xfaf4_edff, surface: 0xfffa_f3ff, surface2: 0xf2e9_e1ff, surface3: 0xdfda_d9ff, fg: 0x5752_79ff, muted: 0x7975_93ff, accent: 0x907a_a9ff, yellow: 0xea9d_34ff, red: 0xb463_7aff, green: 0x5694_9fff, blue: 0x2869_83ff, orange: 0xd782_7eff }),
+    ("everforest-dark", true, ThemePalette { base: 0x2d35_3bff, surface: 0x343f_44ff, surface2: 0x3d48_4dff, surface3: 0x4752_58ff, fg: 0xd3c6_aaff, muted: 0x9da9_a0ff, accent: 0xa7c0_80ff, yellow: 0xdbbc_7fff, red: 0xe67e_80ff, green: 0xa7c0_80ff, blue: 0x7fbb_b3ff, orange: 0xe698_75ff }),
+    ("kanagawa", true, ThemePalette { base: 0x1f1f_28ff, surface: 0x2a2a_37ff, surface2: 0x3636_46ff, surface3: 0x5454_6dff, fg: 0xdcd7_baff, muted: 0xa6a6_9cff, accent: 0x7e9c_d8ff, yellow: 0xe6c3_84ff, red: 0xe468_76ff, green: 0x98bb_6cff, blue: 0x7fb4_caff, orange: 0xffa0_66ff }),
+    ("monokai", true, ThemePalette { base: 0x2728_22ff, surface: 0x3132_2cff, surface2: 0x3e3d_32ff, surface3: 0x4948_3eff, fg: 0xf8f8_f2ff, muted: 0xa59f_85ff, accent: 0x66d9_efff, yellow: 0xe6db_74ff, red: 0xf926_72ff, green: 0xa6e2_2eff, blue: 0x66d9_efff, orange: 0xfd97_1fff }),
+    ("github-dark", true, ThemePalette { base: 0x0d11_17ff, surface: 0x161b_22ff, surface2: 0x2126_2dff, surface3: 0x3036_3dff, fg: 0xe6ed_f3ff, muted: 0x8b94_9eff, accent: 0x58a6_ffff, yellow: 0xd299_22ff, red: 0xf851_49ff, green: 0x3fb9_50ff, blue: 0x58a6_ffff, orange: 0xdb6d_28ff }),
+    ("github-light", false, ThemePalette { base: 0xffff_ffff, surface: 0xf6f8_faff, surface2: 0xeaee_f2ff, surface3: 0xd0d7_deff, fg: 0x1f23_28ff, muted: 0x656d_76ff, accent: 0x0969_daff, yellow: 0x9a67_00ff, red: 0xcf22_2eff, green: 0x1a7f_37ff, blue: 0x0969_daff, orange: 0xbc4c_00ff }),
+    ("ayu-dark", true, ThemePalette { base: 0x0b0e_14ff, surface: 0x1115_1cff, surface2: 0x1a1f_29ff, surface3: 0x2d36_40ff, fg: 0xbfbd_b6ff, muted: 0x8a91_99ff, accent: 0xe6b4_50ff, yellow: 0xe6b4_50ff, red: 0xf071_78ff, green: 0xaad9_4cff, blue: 0x59c2_ffff, orange: 0xff8f_40ff }),
+    ("riptide", true, ThemePalette { base: 0x1c1d_24ff, surface: 0x2426_30ff, surface2: 0x2e31_3eff, surface3: 0x3a3e_4eff, fg: 0xe6e9_f0ff, muted: 0x969d_adff, accent: 0x6c9e_f8ff, yellow: 0xe5c0_7bff, red: 0xe06c_75ff, green: 0x98c3_79ff, blue: 0x61af_efff, orange: 0xd19a_66ff }),
+    ("riptide-light", false, ThemePalette { base: 0xf5f5_f7ff, surface: 0xffff_ffff, surface2: 0xe8ea_efff, surface3: 0xd8dc_e4ff, fg: 0x2022_2aff, muted: 0x646a_78ff, accent: 0x2b6c_d6ff, yellow: 0xa674_10ff, red: 0xc23a_3aff, green: 0x2e7d_4bff, blue: 0x2268_b0ff, orange: 0xb85a_1cff }),
+];
+
+/// Older names of built-in themes.
+const ALIASES: &[(&str, &str)] = &[
+    ("one-dark", "coccinel"),
+    ("one-light", "coccinel-light"),
+    ("catppuccin", "catppuccin-mocha"),
+    ("gruvbox", "gruvbox-dark"),
+    ("solarized", "solarized-dark"),
+];
+
 /// Names of all built-in themes plus the dynamic `"auto"` theme selector.
 pub const BUILTIN_THEME_NAMES: &[&str] = &[
     "coccinel",
     "coccinel-light",
     "nord",
-    "catppuccin",
-    "gruvbox",
     "dracula",
+    "catppuccin-latte",
+    "catppuccin-frappe",
+    "catppuccin-macchiato",
+    "catppuccin-mocha",
+    "gruvbox-dark",
+    "gruvbox-light",
     "tokyo-night",
-    "solarized",
+    "tokyo-night-storm",
+    "tokyo-night-day",
+    "solarized-dark",
+    "solarized-light",
+    "rose-pine",
+    "rose-pine-moon",
+    "rose-pine-dawn",
+    "everforest-dark",
+    "kanagawa",
+    "monokai",
+    "github-dark",
+    "github-light",
+    "ayu-dark",
     "riptide",
     "riptide-light",
     "auto",
@@ -187,173 +244,14 @@ pub(crate) fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> 
 /// Returns a built-in theme by name (excluding `"auto"`).
 pub fn builtin_theme(name: &str) -> Option<ResolvedTheme> {
     let normalized = name.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "coccinel" => Some(ResolvedTheme::default()),
-        "coccinel-light" => Some(from_palette(
-            "coccinel-light",
-            false,
-            // Zed's One Light.
-            ThemePalette {
-                base: 0xfafa_faff,
-                surface: 0xebeb_ecff,
-                surface2: 0xdfdf_e0ff,
-                surface3: 0xc9c9_caff,
-                fg: 0x2425_29ff,
-                muted: 0x5858_5aff,
-                accent: 0x5c78_e2ff,
-                yellow: 0xa488_19ff,
-                red: 0xd361_51ff,
-                green: 0x669f_59ff,
-                blue: 0x5c78_e2ff,
-                orange: 0xad6e_25ff,
-            },
-        )),
-        "nord" => Some(from_palette(
-            "nord",
-            true,
-            ThemePalette {
-                base: 0x2e34_40ff,
-                surface: 0x3b42_52ff,
-                surface2: 0x434c_5eff,
-                surface3: 0x4c56_6aff,
-                fg: 0xecef_f4ff,
-                muted: 0xa5b1_c5ff,
-                accent: 0x88c0_d0ff,
-                yellow: 0xebcb_8bff,
-                red: 0xbf61_6aff,
-                green: 0xa3be_8cff,
-                blue: 0x81a1_c1ff,
-                orange: 0xd087_70ff,
-            },
-        )),
-        "catppuccin" => Some(from_palette(
-            "catppuccin",
-            true,
-            ThemePalette {
-                base: 0x1e1e_2eff,
-                surface: 0x2427_3aff,
-                surface2: 0x3132_44ff,
-                surface3: 0x4547_5aff,
-                fg: 0xcdd6_f4ff,
-                muted: 0xa6ad_c8ff,
-                accent: 0x89b4_faff,
-                yellow: 0xf9e2_afff,
-                red: 0xf38b_a8ff,
-                green: 0xa6e3_a1ff,
-                blue: 0x74c7_ecff,
-                orange: 0xfab3_87ff,
-            },
-        )),
-        "gruvbox" => Some(from_palette(
-            "gruvbox",
-            true,
-            ThemePalette {
-                base: 0x2828_28ff,
-                surface: 0x3230_2fff,
-                surface2: 0x3c38_36ff,
-                surface3: 0x5049_45ff,
-                fg: 0xebdb_b2ff,
-                muted: 0xa899_84ff,
-                accent: 0x83a5_98ff,
-                yellow: 0xfabd_2fff,
-                red: 0xfb49_34ff,
-                green: 0xb8bb_26ff,
-                blue: 0x83a5_98ff,
-                orange: 0xfe80_19ff,
-            },
-        )),
-        "dracula" => Some(from_palette(
-            "dracula",
-            true,
-            ThemePalette {
-                base: 0x282a_36ff,
-                surface: 0x2f31_40ff,
-                surface2: 0x383b_4dff,
-                surface3: 0x4447_5aff,
-                fg: 0xf8f8_f2ff,
-                muted: 0x9aa5_c9ff,
-                accent: 0xbd93_f9ff,
-                yellow: 0xf1fa_8cff,
-                red: 0xff55_55ff,
-                green: 0x50fa_7bff,
-                blue: 0x8be9_fdff,
-                orange: 0xffb8_6cff,
-            },
-        )),
-        "tokyo-night" => Some(from_palette(
-            "tokyo-night",
-            true,
-            ThemePalette {
-                base: 0x1a1b_26ff,
-                surface: 0x2023_33ff,
-                surface2: 0x292e_42ff,
-                surface3: 0x3b42_61ff,
-                fg: 0xc0ca_f5ff,
-                muted: 0x8994_b8ff,
-                accent: 0x7aa2_f7ff,
-                yellow: 0xe0af_68ff,
-                red: 0xf776_8eff,
-                green: 0x9ece_6aff,
-                blue: 0x7dcf_ffff,
-                orange: 0xff9e_64ff,
-            },
-        )),
-        "solarized" => Some(from_palette(
-            "solarized",
-            true,
-            ThemePalette {
-                base: 0x002b_36ff,
-                surface: 0x0736_42ff,
-                surface2: 0x1142_4fff,
-                surface3: 0x2150_5dff,
-                fg: 0xeee8_d5ff,
-                muted: 0x93a1_a1ff,
-                accent: 0x268b_d2ff,
-                yellow: 0xb589_00ff,
-                red: 0xdc32_2fff,
-                green: 0x8599_00ff,
-                blue: 0x2aa1_98ff,
-                orange: 0xcb4b_16ff,
-            },
-        )),
-        "riptide" => Some(from_palette(
-            "riptide",
-            true,
-            ThemePalette {
-                base: 0x1c1d_24ff,
-                surface: 0x2426_30ff,
-                surface2: 0x2e31_3eff,
-                surface3: 0x3a3e_4eff,
-                fg: 0xe6e9_f0ff,
-                muted: 0x969d_adff,
-                accent: 0x6c9e_f8ff,
-                yellow: 0xe5c0_7bff,
-                red: 0xe06c_75ff,
-                green: 0x98c3_79ff,
-                blue: 0x61af_efff,
-                orange: 0xd19a_66ff,
-            },
-        )),
-        "riptide-light" => Some(from_palette(
-            "riptide-light",
-            false,
-            ThemePalette {
-                base: 0xf5f5_f7ff,
-                surface: 0xffff_ffff,
-                surface2: 0xe8ea_efff,
-                surface3: 0xd8dc_e4ff,
-                fg: 0x2022_2aff,
-                muted: 0x646a_78ff,
-                accent: 0x2b6c_d6ff,
-                yellow: 0xa674_10ff,
-                red: 0xc23a_3aff,
-                green: 0x2e7d_4bff,
-                blue: 0x2268_b0ff,
-                orange: 0xb85a_1cff,
-            },
-        )),
-        _ => None,
-    }
+    let name = ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == normalized)
+        .map_or(normalized.as_str(), |(_, name)| name);
+    PRESETS
+        .iter()
+        .find(|(preset, ..)| *preset == name)
+        .map(|(name, is_dark, palette)| from_palette(name, *is_dark, *palette))
 }
 
 /// Loads a custom theme specification (`[palette]` and `[colors]`) from a TOML file.

@@ -196,9 +196,10 @@ impl Shell {
 
     fn start_loading(&mut self, index: usize) {
         let pane = &mut self.panes[index];
+        let view = pane.view;
         match replace(&mut pane.opening, Opening::Nothing) {
-            Opening::Url(url) => self.hub.load(pane.view, &url),
-            Opening::Navigation(navigation_id) => self.hub.load_held_navigation(pane.view, &navigation_id),
+            Opening::Url(url) => self.load_url(view, &url),
+            Opening::Navigation(navigation_id) => self.hub.load_held_navigation(view, &navigation_id),
             Opening::Nothing => {}
         }
     }
@@ -389,8 +390,10 @@ impl Shell {
                 let Some(index) = self.pane_of(view) else {
                     return;
                 };
+                let mut state = *state;
+                state.url = self.shown_url(&state.url);
                 let pane = &mut self.panes[index];
-                let mut previous = replace(&mut pane.state, *state);
+                let mut previous = replace(&mut pane.state, state);
                 let ime_changed = previous.input_method.is_enabled != pane.state.input_method.is_enabled;
                 let ime_enabled = pane.state.input_method.is_enabled;
                 let url = pane.state.url.clone();
