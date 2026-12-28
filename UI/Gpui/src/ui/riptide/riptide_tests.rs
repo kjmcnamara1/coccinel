@@ -518,3 +518,23 @@ fn startup_urls_restore_the_auto_saved_session() {
     );
     let _ = fs::remove_dir_all(&basedir);
 }
+
+#[test]
+fn only_the_settings_address_opens_the_settings() {
+    for url in [
+        "about:settings",
+        " About:Settings ",
+        "about:settings/",
+        "about:settings#search",
+    ] {
+        assert!(is_settings_url(url), "{url}");
+    }
+    for url in [
+        "about:blank",
+        "about:settings-old",
+        "https://example.com/about:settings",
+        "",
+    ] {
+        assert!(!is_settings_url(url), "{url}");
+    }
+}

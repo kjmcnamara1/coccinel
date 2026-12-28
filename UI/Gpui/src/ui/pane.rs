@@ -301,18 +301,7 @@ impl Shell {
             && self.palette.is_none()
             && !self.omnibox_has_keyboard()
             && !self.overlay_has_keyboard();
-        let split_views: Vec<ViewId> = self
-            .riptide
-            .split_root
-            .as_ref()
-            .map(super::chrome::all_views)
-            .unwrap_or_else(|| {
-                if self.is_split {
-                    self.tabs.split.to_vec()
-                } else {
-                    Vec::new()
-                }
-            });
+        let split_views = super::chrome::all_views(&self.ensure_split_sync());
         for (index, pane) in self.panes.iter_mut().enumerate() {
             if pane.viewport.is_none() {
                 continue;

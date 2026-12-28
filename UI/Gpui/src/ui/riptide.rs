@@ -329,6 +329,11 @@ pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptio
 
 /// Resolves a user-supplied open target using configured search engines, `url.auto_search`, and `input`.
 /// Splits a command line text into its sigil (`:`, `/` or `?`, `:` if missing) and the text after it.
+pub(super) fn is_settings_url(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    matches!(url.strip_prefix("about:settings"), Some("" | "/")) || url.starts_with("about:settings#")
+}
+
 fn split_command_sigil(text: &str) -> (&str, &str) {
     match text.chars().next() {
         Some(sigil @ (':' | '/' | '?')) => text.split_at(sigil.len_utf8()),
@@ -444,6 +449,8 @@ pub(super) struct RiptideState {
     pub(super) page_bridge: PageBridgeState,
     pub(super) favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub(super) split_root: Option<SplitNode>,
+    /// The active view when `split_root` was last synced; a newly chosen tab takes its place.
+    shown_view: ViewId,
     pub(super) pane_rects: BTreeMap<ViewId, LayoutRect>,
     pub(super) workspaces: Vec<WorkspaceInfo>,
     pub(super) active_workspace_id: u64,
@@ -492,6 +499,7 @@ impl RiptideState {
             page_bridge: PageBridgeState::new(),
             favicon_cache: BTreeMap::new(),
             split_root: None,
+            shown_view: 0,
             pane_rects: BTreeMap::new(),
             workspaces: vec![WorkspaceInfo {
                 id: DEFAULT_WORKSPACE_ID,
@@ -860,7 +868,18 @@ impl Shell {
                     pruned = chrome::close_pane(root, view);
                 }
             }
-            if let Some(root) = pruned {
+            if let Some(mut root) = pruned {
+                // A tab chosen outside the tree replaces the one it was chosen from.
+                if !chrome::contains_view(&root, active_view) {
+                    let views = chrome::all_views(&root);
+                    let shown = views
+                        .iter()
+                        .copied()
+                        .find(|view| *view == self.riptide.shown_view)
+                        .unwrap_or(views[0]);
+                    chrome::replace_view(&mut root, shown, active_view);
+                }
+                self.riptide.shown_view = active_view;
                 self.is_split = chrome::leaf_count(&root) > 1;
                 self.riptide.split_root = Some(root.clone());
                 return root;
@@ -881,6 +900,7 @@ impl Shell {
         } else {
             SplitNode::Leaf(active_view)
         };
+        self.riptide.shown_view = active_view;
         self.riptide.split_root = Some(root.clone());
         root
     }
@@ -1795,6 +1815,7 @@ impl Shell {
 
     fn open_url_with_target(&mut self, url: &str, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
         match target {
+            _ if self.open_if_settings_url(url, window, cx) => {}
             OpenTarget::Current => {
                 self.with_active_view(|hub, view| {
                     hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
@@ -3890,6 +3911,15 @@ impl Shell {
             let _ = self.riptide.modal.leave_mode();
         }
         self.focus_pane(self.active, window, cx);
+    }
+
+    /// Coccinel has its own settings, so the address that Ladybird serves its settings page at opens them instead.
+    pub(super) fn open_if_settings_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let is_settings = is_settings_url(url);
+        if is_settings {
+            self.open_builtin_view(BuiltinView::Settings, window, cx);
+        }
+        is_settings
     }
 
     fn open_builtin_view(&mut self, active: BuiltinView, window: &mut Window, cx: &mut Context<Self>) {

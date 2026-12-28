@@ -367,6 +367,18 @@ pub fn contains_view(root: &SplitNode, target: ViewId) -> bool {
     }
 }
 
+/// Shows `new_view` in the leaf that shows `target`.
+pub fn replace_view(root: &mut SplitNode, target: ViewId, new_view: ViewId) {
+    match root {
+        SplitNode::Leaf(view) if *view == target => *view = new_view,
+        SplitNode::Leaf(_) => {}
+        SplitNode::Split { first, second, .. } => {
+            replace_view(first, target, new_view);
+            replace_view(second, target, new_view);
+        }
+    }
+}
+
 pub fn all_views(root: &SplitNode) -> Vec<ViewId> {
     let mut views = Vec::new();
     collect_views(root, &mut views);
@@ -660,6 +672,16 @@ pub fn rect_from_window(_window: &Window, bounds: Bounds<Pixels>) -> LayoutRect 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_view_swaps_only_the_target_leaf() {
+        let mut root = split_pane(SplitNode::Leaf(1), 1, 2, SplitDirection::Horizontal);
+        replace_view(&mut root, 2, 3);
+        assert_eq!(all_views(&root), vec![1, 3]);
+        let mut leaf = SplitNode::Leaf(1);
+        replace_view(&mut leaf, 1, 4);
+        assert_eq!(all_views(&leaf), vec![4]);
+    }
 
     #[test]
     fn single_leaf_fills_bounds_with_no_dividers() {

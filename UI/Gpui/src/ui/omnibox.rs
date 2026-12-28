@@ -34,6 +34,7 @@ use self::search::SearchSettings;
 use super::Shell;
 use super::keys::{Confirm, Dismiss, Next, Previous};
 use super::palette::{Choice, Command};
+use super::riptide::is_settings_url;
 use super::text_field::TextField;
 use super::theme::{ACCENT, EDGE, FIELD, HOVER, MUTED, PALETTE, SELECTED_ROW, TEXT, TOOLBAR_HEIGHT};
 use crate::hub::{Download, DownloadStatus, OmniboxEvent, TRANSITION_OMNIBOX};
@@ -618,11 +619,17 @@ impl Shell {
     /// Loads a URL in the active pane as typed into the location, and gives the page the keyboard.
     fn navigate(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.omnibox.host_offer = None;
-        self.with_active_view(|hub, view| {
-            hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
-            hub.load(view, url);
-        });
+        let is_settings = is_settings_url(url);
+        if !is_settings {
+            self.with_active_view(|hub, view| {
+                hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
+                hub.load(view, url);
+            });
+        }
         self.stop_editing(window, cx);
+        if is_settings {
+            self.open_if_settings_url(url, window, cx);
+        }
     }
 
     /// What Enter does with the text: opens it if it looks like a URL, or else searches for it. A single word that

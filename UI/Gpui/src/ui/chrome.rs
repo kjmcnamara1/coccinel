@@ -52,7 +52,7 @@ pub use sidebar::{
 };
 pub use splits::{
     DividerRect, FocusDir, LayoutRect, all_views, close_pane, compute_layout, contains_view, focus_direction,
-    leaf_count, resize_pane, split_pane,
+    leaf_count, replace_view, resize_pane, split_pane,
 };
 pub use statusbar::{
     RenderedWidget, StatusbarData, WidgetTone, format_unix_timestamp, mode_pill_label, resolve_statusbar_widgets,
