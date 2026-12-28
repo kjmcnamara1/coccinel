@@ -42,6 +42,7 @@ pub fn render_horizontal_chrome<S: 'static>(
         .w_full()
         .when(is_bottom, |el| el.border_t_1().border_color(border_col))
         .when(!is_bottom, |el| el.border_b_1().border_color(border_col))
+        .when_some(model.tab_bar_focus_handle.clone(), |el, handle| el.track_focus(&handle))
         .child(tab_strip)
         .into_any_element()
 }
@@ -86,6 +87,7 @@ fn render_horizontal_tab_strip<S: 'static>(
 
     div()
         .id("topbar-tabs")
+        .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
         .flex()
         .flex_none()
         .items_center()
@@ -167,14 +169,30 @@ fn render_horizontal_tab<S: 'static>(
     let close_btn_handler = on_action.clone();
     let mute_handler = on_action.clone();
 
-    let bg = if tab.is_active {
+    let is_focused = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.cursor_view == Some(view));
+    let is_selected = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.selected_views.contains(&view));
+    let group_accent = tab
+        .group_id
+        .and_then(|gid| model.groups.iter().find(|g| g.id == gid))
+        .map(|g| g.accent);
+    let bg = if is_selected {
+        blend_colors(theme.tab_selected_bg, accent, 0.28)
+    } else if tab.is_active {
         blend_colors(theme.tab_selected_bg, accent, 0.12)
+    } else if is_focused {
+        color(theme.tab_hover_bg)
     } else if is_pinned {
         color(theme.tab_pinned_bg)
     } else {
         color(theme.tab_bg)
     };
-    let fg = if tab.is_active {
+    let fg = if tab.is_active || is_focused || is_selected {
         theme.tab_selected_fg
     } else {
         theme.tab_fg
@@ -197,11 +215,18 @@ fn render_horizontal_tab<S: 'static>(
         .h(px(28.0))
         .rounded(px(theme.tab_radius))
         .bg(bg)
-        .when(tab.is_active, |el| {
+        .when(is_focused, |el| el.border_1().border_color(color(accent)))
+        .when(!is_focused && is_selected, |el| {
+            el.border_1().border_color(color_with_alpha(accent, 0.65))
+        })
+        .when(!is_focused && !is_selected && tab.is_active, |el| {
             el.border_1().border_color(color(theme.frame_border))
         })
-        .when(!tab.is_active, |el| {
+        .when(!is_focused && !is_selected && !tab.is_active, |el| {
             el.hover(|style| style.bg(color(theme.tab_hover_bg)))
+        })
+        .when_some(group_accent, |el, g_accent| {
+            el.child(div().flex_none().size(px(6.0)).rounded_full().bg(color(g_accent)))
         })
         .map(|el| {
             if is_pinned {

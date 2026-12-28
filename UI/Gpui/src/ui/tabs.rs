@@ -19,7 +19,7 @@ use super::theme::{HOVER, ICON, MUTED, STRIP, TEXT, TOOLBAR};
 use super::{BLANK_PAGE, Shell};
 use crate::hub::{Opening, TabsEvent};
 use crate::types::ViewId;
-pub(super) use windows::{open_window, route_events};
+pub(super) use windows::{TransferredTab, open_window, open_window_with_views, route_events, webapp_app_id};
 
 #[allow(dead_code)]
 const TAB_STRIP_HEIGHT: f32 = 35.0;
@@ -338,7 +338,16 @@ impl Shell {
     }
 
     pub(super) fn open_new_window_with_privacy(&self, urls: Vec<Opening>, is_private: bool, cx: &mut App) {
-        let task = open_window(self.hub.clone(), self.uses_cpu_frames, true, is_private, urls, cx);
+        let task = open_window(
+            self.hub.clone(),
+            self.uses_cpu_frames,
+            true,
+            is_private,
+            false,
+            None,
+            urls,
+            cx,
+        );
         cx.spawn(async move |_| {
             if let Err(error) = task.await {
                 eprintln!("Could not open a window: {error:#}");

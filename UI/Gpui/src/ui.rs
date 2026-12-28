@@ -8,6 +8,7 @@
 
 mod chrome;
 mod dialogs;
+mod extension_popup;
 mod extensions;
 mod inspector;
 mod interaction;
@@ -74,6 +75,11 @@ pub fn run() -> anyhow::Result<()> {
     let app = riptide::init_app_runtime(&cli)?;
     let startup_urls = riptide::resolve_startup_urls(&app, &cli);
     let is_private = cli.is_private || cli.target == Some(OpenTarget::Private);
+    let is_app_mode = cli.app_url.is_some();
+    let app_id = cli
+        .app_url
+        .as_deref()
+        .map(|raw| tabs::webapp_app_id(startup_urls.first().map_or(raw, String::as_str)));
     let profile = if cli.has_profile_option {
         HubProfile::FromArguments
     } else {
@@ -109,7 +115,16 @@ pub fn run() -> anyhow::Result<()> {
         move |cx| {
             bind_keys(cx);
             let urls = startup_urls.into_iter().map(Opening::Url).collect();
-            let window = tabs::open_window(hub, cli.uses_cpu_frames, false, is_private, urls, cx);
+            let window = tabs::open_window(
+                hub,
+                cli.uses_cpu_frames,
+                false,
+                is_private,
+                is_app_mode,
+                app_id,
+                urls,
+                cx,
+            );
             if let Some(download) = ublock_download {
                 cx.spawn(async move |cx| {
                     let done = cx
@@ -156,6 +171,7 @@ struct Shell {
     hub: Hub,
     uses_cpu_frames: bool,
     pub(super) is_private: bool,
+    pub(super) is_app_mode: bool,
     compositor: Option<PageCompositor>,
     /// The tabs of the window, in the order of the strip. One shows, or two while the window is split.
     panes: Vec<Pane>,
@@ -178,11 +194,12 @@ struct Shell {
 }
 
 impl Shell {
-    fn new(hub: Hub, uses_cpu_frames: bool, is_private: bool) -> Self {
+    fn new(hub: Hub, uses_cpu_frames: bool, is_private: bool, is_app_mode: bool) -> Self {
         Self {
             hub,
             uses_cpu_frames,
             is_private,
+            is_app_mode,
             compositor: None,
             panes: Vec::new(),
             is_split: false,
@@ -201,29 +218,7 @@ impl Shell {
         }
     }
 
-    fn start(&mut self, urls: Vec<Opening>, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        let hub = self.hub.clone();
-        let release = Arc::new(move |page, bitmap| hub.release_backing_store(page, bitmap));
-        self.compositor = Some(PageCompositor::new(window, release)?);
-
-        // The page surfaces are children of the window's, so they have to go first.
-        cx.on_app_quit(|shell, _| {
-            shell.auto_save_session_if_enabled(false);
-            let mut app = shell.riptide.app.borrow_mut();
-            let _ = app.lua.emit_event(LuaEvent::Quit, BTreeMap::new());
-            drop(app);
-            shell.panes.clear();
-            shell.compositor = None;
-            async {}
-        })
-        .detach();
-        let shell = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            let _ = shell.update(cx, |shell, cx| shell.close_window(window, cx));
-            false
-        });
-
-        self.open_first_tabs(urls, window, cx)?;
+    fn finish_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run_startup_hooks(window, cx);
         cx.observe_window_activation(window, |shell, window, _| shell.sync_views(window))
             .detach();
@@ -262,6 +257,66 @@ impl Shell {
         }
 
         cx.notify();
+    }
+
+    fn init_window_compositor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let hub = self.hub.clone();
+        let release = Arc::new(move |page, bitmap| hub.release_backing_store(page, bitmap));
+        self.compositor = Some(PageCompositor::new(window, release)?);
+        self.riptide.tab_bar_focus_handle = Some(cx.focus_handle());
+
+        // The page surfaces are children of the window's, so they have to go first.
+        cx.on_app_quit(|shell, _| {
+            if !shell.is_app_mode {
+                shell.auto_save_session_if_enabled(false);
+            }
+            let mut app = shell.riptide.app.borrow_mut();
+            let _ = app.lua.emit_event(LuaEvent::Quit, BTreeMap::new());
+            drop(app);
+            shell.panes.clear();
+            shell.compositor = None;
+            async {}
+        })
+        .detach();
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| shell.close_window(window, cx));
+            false
+        });
+        Ok(())
+    }
+
+    fn start(&mut self, urls: Vec<Opening>, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        self.init_window_compositor(window, cx)?;
+        self.open_first_tabs(urls, window, cx)?;
+        self.finish_start(window, cx);
+        Ok(())
+    }
+
+    fn start_with_views(
+        &mut self,
+        tabs: Vec<tabs::TransferredTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.init_window_compositor(window, cx)?;
+        for tab in tabs {
+            let idx = self.adopt_tab(tab.view, tab.state, self.panes.len(), cx)?;
+            if let Some(pane) = self.panes.get_mut(idx) {
+                pane.is_pinned = tab.is_pinned;
+                pane.is_muted = tab.is_muted;
+                pane.is_playing_audio = tab.is_playing_audio;
+                pane.memory_bytes = tab.memory_bytes;
+            }
+        }
+        if self.panes.is_empty() {
+            self.open_first_tabs(Vec::new(), window, cx)?;
+        } else {
+            self.active = 0;
+            window.focus(&self.panes[0].focus, cx);
+            self.sync_views(window);
+        }
+        self.finish_start(window, cx);
         Ok(())
     }
 
@@ -271,6 +326,7 @@ impl Shell {
             HubEvent::View(event) => self.handle_view_event(event, window, cx),
             HubEvent::Tabs(event) => self.handle_tabs_event(event, window, cx),
             HubEvent::Dialogs(event) => self.handle_dialogs_event(event, window, cx),
+            HubEvent::Extensions(event) => self.handle_extensions_event(event, window, cx),
             HubEvent::Interaction(event) => self.handle_interaction_event(event, window, cx),
             HubEvent::Omnibox(event) => self.handle_omnibox_event(event, window, cx),
             HubEvent::PageBridge(event) => self.handle_page_bridge_event(event, window, cx),
@@ -334,6 +390,7 @@ impl Render for Shell {
                     zoom_percent: (state.zoom_level * 100.0).round() as u32,
                     memory_bytes: active.memory_bytes,
                     workspace_id: active.workspace_id,
+                    group_id: active.group_id,
                     favicon: None,
                 };
                 (fmt, summary, self.panes.len().max(1))
@@ -372,7 +429,13 @@ impl Render for Shell {
             },
             |shell, action, window, cx| shell.handle_chrome_action(action, window, cx),
         )
-        .key_context(root_context);
+        .key_context(root_context)
+        .on_mouse_move(cx.listener(|shell, event: &gpui::MouseMoveEvent, window, cx| {
+            shell.update_tab_bar_hover(event.position, window, cx);
+        }))
+        .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, window, cx| {
+            shell.handle_tab_bar_key_down(event, window, cx);
+        }));
 
         let root = self.on_tabs_actions(root, cx);
         let root = self.on_dialogs_actions(root, cx);

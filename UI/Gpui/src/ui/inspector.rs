@@ -54,12 +54,13 @@ enum Tab {
 }
 
 /// What to do once the session of a view is ready.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Request {
     Show,
     Inspect(i64),
     Hide(i64),
     Delete(i64),
+    Eval { request_id: u64, source: String },
 }
 
 #[derive(Default)]
@@ -117,7 +118,7 @@ impl Shell {
             .as_ref()
             .is_none_or(|session| session.view != view)
         {
-            self.connect_inspector(port, view, cx);
+            self.connect_inspector(port, view, window, cx);
         }
         let Some(session) = self.inspector.session.as_mut() else {
             return;
@@ -130,6 +131,7 @@ impl Shell {
             }
             Request::Hide(node_id) => session.hide(node_id),
             Request::Delete(node_id) => session.delete(node_id),
+            Request::Eval { request_id, source } => session.evaluate_for_request(request_id, &source),
         }
         self.flush_inspector();
     }
@@ -159,7 +161,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn connect_inspector(&mut self, port: u16, view: ViewId, cx: &mut Context<Self>) {
+    fn connect_inspector(&mut self, port: u16, view: ViewId, window: &mut Window, cx: &mut Context<Self>) {
         // The server takes one client at a time.
         self.inspector.client = None;
         self.inspector.reader = None;
@@ -167,12 +169,15 @@ impl Shell {
             Ok((client, mut packets)) => {
                 self.inspector.client = Some(client);
                 self.inspector.session = Some(Session::new(view));
-                self.inspector.reader = Some(cx.spawn(async move |shell, cx| {
+                let shell = cx.weak_entity();
+                self.inspector.reader = Some(window.spawn(cx, async move |cx| {
                     while let Some(packet) = packets.next().await {
-                        if shell
-                            .update(cx, |shell, cx| shell.inspector_packet(&packet, cx))
-                            .is_err()
-                        {
+                        let ok = cx
+                            .update(|window, cx| {
+                                shell.update(cx, |shell, cx| shell.inspector_packet(&packet, window, cx))
+                            })
+                            .is_ok();
+                        if !ok {
                             break;
                         }
                     }
@@ -186,17 +191,32 @@ impl Shell {
         }
     }
 
-    fn inspector_packet(&mut self, packet: &Value, cx: &mut Context<Self>) {
+    fn inspector_packet(&mut self, packet: &Value, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.inspector.session.as_mut() else {
             return;
         };
         let view = session.view;
-        for effect in session.handle(packet) {
+        let effects = session.handle(packet);
+        self.flush_inspector();
+        for effect in effects {
             match effect {
                 Effect::Hide(selector) => self.hide_on_site(view, &selector),
+                Effect::EvalResult {
+                    request_id,
+                    value_json,
+                    error,
+                } => {
+                    let follow_up = self
+                        .riptide
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .resolve_page_eval(request_id, value_json.as_deref(), error.as_deref(), None)
+                        .unwrap_or_default();
+                    self.apply_lua_actions(follow_up, window, cx);
+                }
             }
         }
-        self.flush_inspector();
         cx.notify();
     }
 
@@ -292,7 +312,7 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|session| session.view != view)
         {
-            self.connect_inspector(port, view, cx);
+            self.connect_inspector(port, view, window, cx);
         }
         let tab_button = |id: &'static str, label: &'static str, tab: Tab, current: Tab| {
             div()

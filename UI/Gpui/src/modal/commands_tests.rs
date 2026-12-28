@@ -781,7 +781,8 @@ fn workspace_new_and_toggle_compact() {
     );
     assert_eq!(parse_one("toggle-compact"), BrowserCommand::ToggleCompact);
     assert_eq!(parse_one("tab-bar-toggle"), BrowserCommand::ToggleCompact);
-    assert_eq!(parse_one("sidebar-collapse"), BrowserCommand::ToggleSidebarCollapsed);
+    assert_eq!(parse_one("tab-bar-focus"), BrowserCommand::FocusTabBar);
+    assert_eq!(parse_one("sidebar-focus"), BrowserCommand::FocusTabBar);
     assert_eq!(parse_one("tab-bar-collapse"), BrowserCommand::ToggleSidebarCollapsed);
 }
 
@@ -1812,6 +1813,14 @@ fn lua_code_and_call() {
             args: vec!["a".to_owned(), "b".to_owned()]
         }
     );
+    assert_eq!(
+        parse_one("lua-call 42"),
+        BrowserCommand::LuaCall {
+            name: "42".to_owned(),
+            args: Vec::new()
+        }
+    );
+    assert_eq!(invalid("lua-call"), "lua-call requires an id or name");
     assert_eq!(invalid("lua --call"), "lua --call requires a function name");
 }
 

@@ -1568,6 +1568,8 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
         "None",
     ),
+    ("tabs.autoshow", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
+    ("tabs.autoshow_edge_px", r#"Int"#, r#"Int(12)"#, "Some(2)", "Some(100)"),
     (
         "tabs.close_mouse_button",
         r#"Enum(["right", "middle", "none"])"#,
@@ -1582,6 +1584,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
         "None",
     ),
+    ("tabs.collapsed", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
     (
         "tabs.favicons.show",
         r#"Enum(["always", "never", "pinned"])"#,

@@ -8,6 +8,7 @@
 //! `impl Hub` block, the events that it decodes from what the Hub sends, and its answers to what the Hub asks.
 
 mod dialogs;
+mod extensions;
 mod frames;
 pub mod interaction;
 mod omnibox;
@@ -24,6 +25,7 @@ use crate::types::{FrameEvent, ViewId};
 pub use dialogs::{
     DialogsEvent, Origin, PermissionRequest, Request, SelectItem, SelectMenu, SelectOption, SelectedFile,
 };
+pub use extensions::{ExtensionAction, ExtensionsEvent};
 pub use interaction::{Cursor, InteractionEvent};
 pub use omnibox::{Download, DownloadStatus, OmniboxEvent, TRANSITION_OMNIBOX};
 pub use page_bridge::PageBridgeEvent;
@@ -36,6 +38,7 @@ pub enum HubEvent {
     View(ViewEvent),
     Tabs(TabsEvent),
     Dialogs(DialogsEvent),
+    Extensions(ExtensionsEvent),
     Interaction(InteractionEvent),
     Omnibox(OmniboxEvent),
     PageBridge(PageBridgeEvent),
@@ -88,6 +91,7 @@ pub(super) fn areas() -> Vec<Box<dyn Area>> {
         Box::<view::View>::default(),
         Box::<tabs::Tabs>::default(),
         Box::<dialogs::Dialogs>::default(),
+        Box::<extensions::Extensions>::default(),
         Box::<interaction::Interaction>::default(),
         Box::<omnibox::Omnibox>::default(),
         Box::<page_bridge::PageBridge>::default(),

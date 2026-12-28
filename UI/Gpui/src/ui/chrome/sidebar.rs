@@ -87,74 +87,110 @@ pub fn format_memory_bytes(bytes: u64) -> String {
 
 impl Render for TabTooltipCard {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let font = self.theme.font("tooltip");
-        let meta = meta_font_size(&self.theme);
-        let url_fg = url_color(&self.theme, &self.url, false);
         let max_w = self.max_width.max(120.0);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .w(px(max_w))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(self.theme.overlay_radius.max(6.0)))
-            .bg(color(self.theme.tab_selected_bg))
-            .border_1()
-            .border_color(color(self.theme.frame_border))
-            .shadow_md()
-            .map(|el| crate::ui::theme::with_font(el, &font))
-            .when_some(self.preview.clone(), |el, preview| {
-                el.child(
-                    div()
-                        .w_full()
-                        .h(px((max_w * 0.56).clamp(80.0, 180.0)))
-                        .mb(px(2.0))
-                        .rounded(px(4.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(color(self.theme.frame_border))
-                        .child(img(preview).size_full().object_fit(ObjectFit::Cover)),
-                )
-            })
-            .when(self.show_title && !self.title.is_empty(), |el| {
-                el.child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(self.theme.text))
-                        .truncate()
-                        .child(self.title.clone()),
-                )
-            })
-            .when(self.show_url && !self.url.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(meta.max(10.0)))
-                        .text_color(url_fg)
-                        .truncate()
-                        .child(self.url.clone()),
-                )
-            })
-            .when(self.show_status && !self.statuses.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .pt(px(2.0))
-                        .children(self.statuses.iter().map(|badge| {
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(color_with_alpha(self.accent, 0.16))
-                                .text_size(px((meta - 1.0).max(9.0)))
-                                .text_color(color(self.theme.muted))
-                                .child(badge.clone())
-                        })),
-                )
-            })
+        render_tab_tooltip_body(self, max_w)
     }
+}
+
+fn render_tab_tooltip_body(card: &TabTooltipCard, max_w: f32) -> Div {
+    let font = card.theme.font("tooltip");
+    let meta = meta_font_size(&card.theme);
+    let url_fg = url_color(&card.theme, &card.url, false);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w(px(max_w))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(card.theme.overlay_radius.max(6.0)))
+        .bg(color(card.theme.tab_selected_bg))
+        .border_1()
+        .border_color(color(card.theme.frame_border))
+        .shadow_md()
+        .map(|el| crate::ui::theme::with_font(el, &font))
+        .when_some(card.preview.clone(), |el, preview| {
+            el.child(
+                div()
+                    .w_full()
+                    .h(px((max_w * 0.56).clamp(80.0, 180.0)))
+                    .mb(px(2.0))
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(color(card.theme.frame_border))
+                    .child(img(preview).size_full().object_fit(ObjectFit::Cover)),
+            )
+        })
+        .when(card.show_title && !card.title.is_empty(), |el| {
+            el.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(card.theme.text))
+                    .truncate()
+                    .child(card.title.clone()),
+            )
+        })
+        .when(card.show_url && !card.url.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(meta.max(10.0)))
+                    .text_color(url_fg)
+                    .truncate()
+                    .child(card.url.clone()),
+            )
+        })
+        .when(card.show_status && !card.statuses.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .pt(px(2.0))
+                    .children(card.statuses.iter().map(|badge| {
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(color_with_alpha(card.accent, 0.16))
+                            .text_size(px((meta - 1.0).max(9.0)))
+                            .text_color(color(card.theme.muted))
+                            .child(badge.clone())
+                    })),
+            )
+        })
+}
+
+/// Renders a floating preview card for the currently keyboard-focused tab in the tab bar.
+pub(super) fn render_focused_tab_preview(model: &ChromeModel, show_status: bool) -> Option<AnyElement> {
+    let focus = model.tab_bar_focus.as_ref()?;
+    let cursor_view = focus.cursor_view?;
+    let tab = model.tabs.iter().find(|t| t.view == cursor_view)?;
+    let ws = active_workspace_info(model);
+    let accent = effective_accent(&model.config.theme, ws.map(|w| w.accent), model.is_private);
+    let card = tab_tooltip_card(tab, model, accent)?;
+    let max_w = card.max_width.max(120.0);
+    let status_offset = if show_status { 28.0 } else { 0.0 };
+    let width = model.config.sidebar_width.max(44.0);
+    let is_rail = model.config.sidebar_collapsed || width < SIDEBAR_RAIL_THRESHOLD;
+    let sidebar_w = if is_rail {
+        width.clamp(48.0, 60.0)
+    } else {
+        width.max(SIDEBAR_EXPANDED_THRESHOLD)
+    };
+    let (_, regular) = filter_workspace_tabs(&model.tabs, model.active_workspace_id);
+    let approx_row_y = regular
+        .iter()
+        .position(|t| t.view == cursor_view)
+        .map_or(12.0, |pos| (pos as f32 * 37.0 + 16.0).min(420.0));
+    let body = render_tab_tooltip_body(&card, max_w).absolute();
+    let placed = match model.config.tab_position {
+        TabPosition::Left => body.left(px(sidebar_w + 8.0)).top(px(approx_row_y)),
+        TabPosition::Right => body.right(px(sidebar_w + 8.0)).top(px(approx_row_y)),
+        TabPosition::Top => body.left(px(16.0)).top(px(44.0 + status_offset)),
+        TabPosition::Bottom => body.left(px(16.0)).bottom(px(44.0 + status_offset)),
+    };
+    Some(placed.into_any_element())
 }
 
 pub(super) fn tab_tooltip_card(tab: &TabSummary, model: &ChromeModel, accent: u32) -> Option<TabTooltipCard> {
@@ -471,7 +507,8 @@ pub fn render_sidebar<S: 'static>(model: &ChromeModel, cx: &Context<S>, on_actio
         .w(px(effective_width))
         .bg(surface)
         .when(is_right, |el| el.border_l_1().border_color(border_col))
-        .when(!is_right, |el| el.border_r_1().border_color(border_col));
+        .when(!is_right, |el| el.border_r_1().border_color(border_col))
+        .when_some(model.tab_bar_focus_handle.clone(), |el, handle| el.track_focus(&handle));
 
     if is_rail {
         render_icon_rail(container, model, &pinned, &regular, accent, cx, on_action)
@@ -542,8 +579,59 @@ fn render_expanded_sidebar<S: 'static>(
         .child(div().text_size(px(15.0)).child("+"))
         .child("New tab");
 
+    let mut tab_rows: Vec<AnyElement> = Vec::new();
+    let mut seen_groups: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for tab in regular {
+        if let Some(group_id) = tab.group_id
+            && let Some(group) = model.groups.iter().find(|g| g.id == group_id)
+        {
+            if seen_groups.insert(group_id) {
+                let count = regular.iter().filter(|t| t.group_id == Some(group_id)).count();
+                let handler = on_action.clone();
+                let glyph = if group.collapsed { "▸" } else { "▾" };
+                let g_accent = group.accent;
+                tab_rows.push(
+                    div()
+                        .id(("tab-group-hdr", group_id))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .mt(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(color_with_alpha(g_accent, 0.12))
+                        .border_l_2()
+                        .border_color(color(g_accent))
+                        .text_size(px(font_meta))
+                        .text_color(color(theme.text))
+                        .hover(|s| s.bg(color_with_alpha(g_accent, 0.22)))
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            handler(state, ChromeAction::ToggleTabGroup(group_id), window, cx);
+                        }))
+                        .child(
+                            div().flex().items_center().gap(px(5.0)).min_w_0().child(glyph).child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(group.name.clone()),
+                            ),
+                        )
+                        .child(div().text_color(color(theme.muted)).child(format!("{count}")))
+                        .into_any_element(),
+                );
+            }
+            if group.collapsed {
+                continue;
+            }
+        }
+        tab_rows.push(render_sidebar_tab_row(tab, total_tabs, model, accent, cx, on_action));
+    }
+
     let tab_list = div()
         .id("sidebar-tabs-scroll")
+        .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
         .flex()
         .flex_1()
         .flex_col()
@@ -551,12 +639,28 @@ fn render_expanded_sidebar<S: 'static>(
         .min_h_0()
         .overflow_y_scroll()
         .children(ws_header)
-        .children(
-            regular
-                .iter()
-                .map(|tab| render_sidebar_tab_row(tab, total_tabs, model, accent, cx, on_action)),
-        )
+        .children(tab_rows)
         .child(new_tab_btn);
+
+    let focus_hint = model.tab_bar_focus.as_ref().map(|focus| {
+        let label = if focus.is_caret {
+            format!("SEL {} · d r W f u p M Esc", focus.selection_count)
+        } else {
+            "TABS · j/k J/K v d r W f ⏎".to_owned()
+        };
+        div()
+            .flex_none()
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(5.0))
+            .bg(color_with_alpha(accent, 0.14))
+            .border_1()
+            .border_color(color_with_alpha(accent, 0.45))
+            .text_size(px((font_meta - 0.5).max(9.0)))
+            .text_color(color(theme.text))
+            .truncate()
+            .child(label)
+    });
 
     let footer = render_workspace_bar(model, accent, cx, on_action);
 
@@ -566,6 +670,7 @@ fn render_expanded_sidebar<S: 'static>(
         .children(essentials)
         .child(div().h(px(1.0)).w_full().bg(color_with_alpha(theme.frame_border, 0.7)))
         .child(tab_list)
+        .children(focus_hint)
         .child(footer)
         .into_any_element()
 }
@@ -710,14 +815,30 @@ fn render_sidebar_tab_row<S: 'static>(
     let mute_handler = on_action.clone();
     let drop_handler = on_action.clone();
 
-    let row_bg = if tab.is_active {
+    let is_focused = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.cursor_view == Some(view));
+    let is_selected = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.selected_views.contains(&view));
+    let group_accent = tab
+        .group_id
+        .and_then(|gid| model.groups.iter().find(|g| g.id == gid))
+        .map(|g| g.accent);
+    let row_bg = if is_selected {
+        blend_colors(theme.tab_selected_bg, accent, 0.28)
+    } else if tab.is_active {
         blend_colors(theme.tab_selected_bg, accent, 0.12)
+    } else if is_focused {
+        color(theme.tab_hover_bg)
     } else if tab.index.is_multiple_of(2) {
         color(theme.tab_even_bg)
     } else {
         color(theme.tab_bg)
     };
-    let fg = if tab.is_active {
+    let fg = if tab.is_active || is_focused || is_selected {
         theme.tab_selected_fg
     } else {
         theme.tab_fg
@@ -757,11 +878,28 @@ fn render_sidebar_tab_row<S: 'static>(
         .pl(px(pad.3))
         .rounded(px(theme.tab_radius))
         .bg(row_bg)
-        .when(tab.is_active, |row| {
+        .when(tab.group_id.is_some(), |row| row.ml(px(8.0)))
+        .when(is_focused, |row| row.border_1().border_color(color(accent)))
+        .when(!is_focused && is_selected, |row| {
+            row.border_1().border_color(color_with_alpha(accent, 0.65))
+        })
+        .when(!is_focused && !is_selected && tab.is_active, |row| {
             row.border_1().border_color(color(theme.frame_border))
         })
-        .when(!tab.is_active, |row| {
+        .when(!is_focused && !is_selected && !tab.is_active, |row| {
             row.hover(|style| style.bg(color(theme.tab_hover_bg)))
+        })
+        .when_some(group_accent, |row, g_accent| {
+            row.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(4.0))
+                    .bottom(px(4.0))
+                    .w(px(2.0))
+                    .rounded_full()
+                    .bg(color_with_alpha(g_accent, 0.85)),
+            )
         })
         .when(tab.is_active && indicator_w > 0.0, |row| {
             row.child(
@@ -1006,6 +1144,7 @@ fn render_icon_rail<S: 'static>(
 
     let tab_scroll = div()
         .id("rail-tabs-scroll")
+        .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
         .flex()
         .flex_1()
         .flex_col()
@@ -1096,14 +1235,30 @@ fn render_rail_tile<S: 'static>(
     let select_handler = on_action.clone();
     let close_handler = on_action.clone();
 
-    let bg = if tab.is_active {
+    let is_focused = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.cursor_view == Some(view));
+    let is_selected = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.selected_views.contains(&view));
+    let bg = if is_selected {
+        blend_colors(theme.tab_selected_bg, accent, 0.28)
+    } else if tab.is_active {
         blend_colors(theme.tab_selected_bg, accent, 0.16)
+    } else if is_focused {
+        color(theme.tab_hover_bg)
     } else if tab.is_pinned {
         color(theme.tab_pinned_bg)
     } else {
         color(theme.tab_bg)
     };
-    let border = if tab.is_active {
+    let border = if is_focused {
+        accent
+    } else if is_selected {
+        with_alpha_u32(accent, 0xb0)
+    } else if tab.is_active {
         with_alpha_u32(accent, 0xcc)
     } else if tab.is_pinned {
         theme.frame_border
@@ -1237,6 +1392,7 @@ mod tests {
             zoom_percent: 100,
             memory_bytes: None,
             workspace_id,
+            group_id: None,
             favicon: None,
         }
     }

@@ -498,9 +498,10 @@ impl Keymap {
         self.def(
             Mode::Normal,
             "<Ctrl-Shift-s>",
-            "sidebar-collapse",
+            "tab-bar-collapse",
             "Toggle collapsing the vertical tab bar",
         );
+        self.def(Mode::Normal, "<Ctrl-Shift-e>", "tab-bar-focus", "Focus the tab bar");
         self.def(Mode::Normal, "wi", "devtools", "Toggle developer tools");
         self.def(Mode::Normal, "<F1>", "help", "Open help");
         self.def(Mode::Normal, "<Ctrl-n>", "window-new", "New window");
@@ -526,7 +527,7 @@ impl Keymap {
             "Toggle dark mode for this domain",
         );
         self.def(Mode::Normal, "cm", "call-mute", "Toggle call mute");
-        self.def(Mode::Normal, "gp", "pip-toggle", "Toggle picture-in-picture");
+        self.def(Mode::Normal, "gP", "pip-toggle", "Toggle picture-in-picture");
 
         // Insert
         self.def(Mode::Insert, "<Escape>", "mode-leave", "Leave insert mode");

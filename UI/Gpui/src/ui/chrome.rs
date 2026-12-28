@@ -20,6 +20,7 @@ mod plugin_ui;
 mod sidebar;
 mod splits;
 mod statusbar;
+mod tab_bar_focus;
 mod topbar;
 
 use std::cell::Cell;
@@ -28,12 +29,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, Div, Entity, Pixels, RenderImage, Window, div, px};
+use gpui::{AnyElement, Bounds, Context, Div, Entity, FocusHandle, Pixels, RenderImage, ScrollHandle, Window, div, px};
 
 use crate::contract::{
     CaretOverlay, FilePickerOverlay, FloatOverlay, HintBadge, InputOverlay, KeyhintEntry, Mode, OverlayPosition,
     PanelOverlay, PanelSide, PromptPosition, ResolvedTheme, SelectOverlay, SplitNode, StatusbarPosition, StatusbarShow,
-    TabPosition, TabShow, TabSummary, WorkspaceInfo,
+    TabGroupInfo, TabPosition, TabShow, TabSummary, WorkspaceInfo,
 };
 use crate::types::ViewId;
 use crate::ui::text_field::TextField;
@@ -58,6 +59,10 @@ pub use splits::{
 pub use statusbar::{
     RenderedWidget, StatusbarData, WidgetTone, format_local_timestamp, format_unix_timestamp, local_utc_offset_secs,
     mode_pill_label, resolve_statusbar_widgets, should_show_statusbar,
+};
+pub use tab_bar_focus::{
+    TabBarFocusSnapshot, TabBarFocusState, half_page_step, is_pointer_in_tab_bar_zone, is_pointer_near_tab_edge,
+    move_cursor_index, selected_range,
 };
 
 /// Shared callback wrapper invoked by interactive chrome controls.
@@ -88,6 +93,10 @@ pub struct ChromeConfig {
     pub statusbar_padding: (f32, f32, f32, f32),
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
+    pub tab_autoshow: bool,
+    pub tab_autoshow_edge_px: f32,
+    pub tab_bar_revealed: bool,
+    pub is_app_mode: bool,
     pub compact: bool,
     pub is_fullscreen: bool,
     pub is_switching_tabs: bool,
@@ -125,6 +134,10 @@ impl Default for ChromeConfig {
             statusbar_padding: (2.0, 6.0, 2.0, 6.0),
             sidebar_width: 220.0,
             sidebar_collapsed: false,
+            tab_autoshow: false,
+            tab_autoshow_edge_px: 12.0,
+            tab_bar_revealed: false,
+            is_app_mode: false,
             compact: false,
             is_fullscreen: false,
             is_switching_tabs: false,
@@ -151,6 +164,20 @@ impl Default for ChromeConfig {
     }
 }
 
+/// Compact view-model for a loaded WebExtension toolbar action button in the status bar.
+#[derive(Clone, Debug)]
+pub struct ExtensionActionChip {
+    pub extension_id: String,
+    pub display_name: String,
+    pub title: String,
+    pub icon: Option<Arc<RenderImage>>,
+    pub badge_text: String,
+    pub badge_bg: Option<u32>,
+    pub badge_fg: Option<u32>,
+    pub enabled: bool,
+    pub is_sidebar: bool,
+}
+
 /// Complete view-model rendered by `render_chrome_shell`.
 pub struct ChromeModel {
     pub config: ChromeConfig,
@@ -162,7 +189,12 @@ pub struct ChromeModel {
     pub force_dark: bool,
     pub workspaces: Vec<WorkspaceInfo>,
     pub active_workspace_id: Option<u64>,
+    pub groups: Vec<TabGroupInfo>,
     pub tabs: Vec<TabSummary>,
+    pub extension_actions: Vec<ExtensionActionChip>,
+    pub tab_bar_focus: Option<TabBarFocusSnapshot>,
+    pub tab_bar_focus_handle: Option<FocusHandle>,
+    pub tab_bar_scroll: Option<ScrollHandle>,
     pub favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub preview_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub location_field: Option<Entity<TextField>>,
@@ -203,6 +235,8 @@ pub enum ChromeAction {
     ToggleMute(ViewId),
     SwitchWorkspace(u64),
     NewWorkspace,
+    ToggleTabGroup(u64),
+    ClickExtensionAction { extension_id: String, is_sidebar: bool },
     FocusPane(ViewId),
     SelectCompletion(usize),
     ToggleCompletionMark(usize),
@@ -245,22 +279,33 @@ pub fn render_chrome_shell_with_state<S: 'static>(
     let theme = &model.config.theme;
     let action_handler: ActionHandler<S> = Rc::new(on_action);
 
-    let show_tabs = should_show_tabs(
-        model.config.tab_show,
-        model.tabs.len(),
-        model.config.compact,
-        model.config.is_switching_tabs,
-        model.config.is_fullscreen,
-    );
+    let show_tabs = model.config.tab_bar_revealed
+        || (!model.config.is_app_mode
+            && should_show_tabs(
+                model.config.tab_show,
+                model.tabs.len(),
+                model.config.compact,
+                model.config.is_switching_tabs,
+                model.config.is_fullscreen,
+            ));
     // The address is edited in the status bar, so it shows while that happens.
+    let statusbar_mode = if model.config.is_app_mode && model.config.statusbar_show == StatusbarShow::Always {
+        StatusbarShow::InMode
+    } else {
+        model.config.statusbar_show
+    };
     let show_status = model.location_field.is_some()
         || should_show_statusbar(
-            model.config.statusbar_show,
+            statusbar_mode,
             model.mode,
             model.statusbar.status_message.is_some(),
             model.config.is_fullscreen,
         );
-    let inset = effective_page_inset(theme, model.config.compact || !show_tabs, model.config.is_fullscreen);
+    let inset = effective_page_inset(
+        theme,
+        model.config.compact || !show_tabs || model.config.is_app_mode,
+        model.config.is_fullscreen,
+    );
 
     let mut active_pane_overlays = Vec::new();
     if let Some(caret) = &model.caret {
@@ -370,6 +415,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             &model.config.statusbar_widgets,
             model.config.statusbar_padding,
             &model.statusbar,
+            &model.extension_actions,
             model
                 .location_field
                 .as_ref()
@@ -387,6 +433,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             &model.config.statusbar_widgets,
             model.config.statusbar_padding,
             &model.statusbar,
+            &model.extension_actions,
             model
                 .location_field
                 .as_ref()
@@ -401,8 +448,12 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         show_top_chrome.then(|| topbar::render_horizontal_chrome(model, TabPosition::Top, cx, &action_handler));
     let bottom_bar =
         show_bottom_chrome.then(|| topbar::render_horizontal_chrome(model, TabPosition::Bottom, cx, &action_handler));
-    let compact_indicator = (!show_tabs && !model.config.is_fullscreen)
+    let compact_indicator = (!show_tabs && !model.config.is_fullscreen && !model.config.is_app_mode)
         .then(|| topbar::render_compact_edge_indicator(model, cx, &action_handler));
+
+    let focused_preview_card = show_tabs
+        .then(|| sidebar::render_focused_tab_preview(model, show_status))
+        .flatten();
 
     let float_overlays: Vec<AnyElement> = model
         .floats
@@ -455,6 +506,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .children(bottom_bar)
         .children(bottom_status)
         .children(compact_indicator)
+        .children(focused_preview_card)
         .children(float_overlays)
         .children(keyhint_overlay)
         .children(select_overlay)

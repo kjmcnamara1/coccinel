@@ -442,6 +442,15 @@ pub struct WorkspaceInfo {
     pub accent: u32,
 }
 
+/// Collapsible folder/group of tabs within a window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroupInfo {
+    pub id: u64,
+    pub name: String,
+    pub accent: u32,
+    pub collapsed: bool,
+}
+
 /// Summary of one tab passed from shell state to the chrome renderer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabSummary {
@@ -461,6 +470,7 @@ pub struct TabSummary {
     pub zoom_percent: u32,
     pub memory_bytes: Option<u64>,
     pub workspace_id: u64,
+    pub group_id: Option<u64>,
     pub favicon: Option<FaviconBitmap>,
 }
 

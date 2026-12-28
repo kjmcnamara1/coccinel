@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
-use gpui::{ClipboardItem, Context, Div, Entity, KeyDownEvent, KeyUpEvent, RenderImage, Subscription, Window};
+use gpui::{
+    ClipboardItem, Context, Div, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, Pixels, Point, RenderImage,
+    ScrollHandle, Subscription, Window,
+};
 
 use crate::config::{
     CliOptions, Config, ConfigPaths, ConfigWatcher, PlainBookmarks, Quickmarks, Session, SessionSaveOutcome,
@@ -26,9 +29,9 @@ use crate::config::{
 use crate::contract::{
     ConfigAccess, FilePickerOverlay, FloatOverlay, HintGroup, HintTarget, InputOverlay, LuaAction, LuaEvent,
     LuaHostSnapshot, LuaTabInfo, MessageLevel, Mode, OpenTarget, PanelOverlay, SelectOverlay, SettingValue,
-    SplitDirection, SplitNode, StatusMessage, TabShow, TabSummary, WorkspaceInfo,
+    SplitDirection, SplitNode, StatusMessage, TabGroupInfo, TabShow, TabSummary, WorkspaceInfo,
 };
-use crate::hub::{Opening, PageBridgeEvent, TRANSITION_OMNIBOX};
+use crate::hub::{ExtensionAction, ExtensionsEvent, Opening, PageBridgeEvent, TRANSITION_OMNIBOX};
 use crate::input;
 use crate::lua_rt::{self, LuaRuntime, LuaRuntimeConfig};
 use crate::modal::{
@@ -46,14 +49,15 @@ use crate::page_bridge::{
 use crate::types::{MouseEvent, MouseEventType, ViewId};
 use crate::ui::Shell;
 use crate::ui::chrome::{
-    self, BuiltinView, ChromeAction, ChromeConfig, ChromeModel, CommandOverlayState, HelpCommandEntry, KeyBindingEntry,
-    LayoutRect, LogMessageEntry, PageData, PluginEntry, SettingControl, SettingEntry as ChromeSettingEntry,
-    StatusbarData, control_text, convert_favicon_to_render_image, render_page, theme_css,
+    self, BuiltinView, ChromeAction, ChromeConfig, ChromeModel, CommandOverlayState, ExtensionActionChip,
+    HelpCommandEntry, KeyBindingEntry, LayoutRect, LogMessageEntry, PageData, PluginEntry, SettingControl,
+    SettingEntry as ChromeSettingEntry, StatusbarData, TabBarFocusState, control_text, convert_favicon_to_render_image,
+    half_page_step, is_pointer_in_tab_bar_zone, is_pointer_near_tab_edge, move_cursor_index, render_page, theme_css,
 };
 use crate::ui::inspector::Request as InspectorRequest;
 use crate::ui::keys::{
     CommandConfirm, CommandDismiss, CommandHistoryNext, CommandHistoryPrev, CommandNext, CommandPrev,
-    CommandToggleMark, Confirm, Dismiss, InputConfirm, InputDismiss, Next, Previous, ToggleCompact,
+    CommandToggleMark, Confirm, Dismiss, FocusTabBar, InputConfirm, InputDismiss, Next, Previous, ToggleCompact,
     ToggleSidebarCollapsed,
 };
 use crate::ui::text_field::TextField;
@@ -267,6 +271,20 @@ pub(super) fn init_app_runtime(cli: &CliOptions) -> anyhow::Result<Rc<RefCell<Ap
         }
     }
 
+    if paths.plugins_toml.exists()
+        && let Err(error) = runtime.lua.load_plugins_toml(&paths.plugins_toml)
+    {
+        runtime.push_log(MessageLevel::Warning, "plugins", format!("{error}"));
+    }
+    match runtime.lua.load_eager_plugins() {
+        Ok(actions) => runtime.apply_startup_lua_actions(actions),
+        Err(error) => {
+            runtime.push_log(MessageLevel::Warning, "plugins", format!("{error}"));
+            let partial = runtime.lua.drain_actions();
+            runtime.apply_startup_lua_actions(partial);
+        }
+    }
+
     for (name, desc) in runtime.lua.list_commands() {
         if !runtime.lua_commands.iter().any(|(existing, _)| existing == &name) {
             runtime.lua_commands.push((name, desc));
@@ -292,9 +310,12 @@ pub(super) fn app_runtime() -> Rc<RefCell<AppRuntime>> {
     init_app_runtime(&cli).expect("default app runtime initializes")
 }
 
-/// Resolves startup URLs from CLI arguments, saved session, start pages, or default page.
+/// Resolves startup URLs from `--app`, CLI arguments, saved session, start pages, or default page.
 pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptions) -> Vec<String> {
     let runtime = app.borrow();
+    if let Some(app_url) = &cli.app_url {
+        return vec![resolve_open_url(&runtime.config, app_url)];
+    }
     if !cli.urls.is_empty() {
         return cli
             .urls
@@ -480,6 +501,10 @@ pub(super) struct RiptideState {
     pub(super) page_bridge: PageBridgeState,
     pub(super) favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub(super) preview_cache: BTreeMap<ViewId, Arc<RenderImage>>,
+    pub(super) extension_actions: Vec<ExtensionAction>,
+    pub(super) extension_icon_cache: BTreeMap<String, Arc<RenderImage>>,
+    pub(super) extension_shortcuts: Vec<String>,
+    pub(super) extension_private_shortcuts: Vec<String>,
     pub(super) split_root: Option<SplitNode>,
     /// The browser page whose request is being answered.
     answering_view: Option<ViewId>,
@@ -488,8 +513,15 @@ pub(super) struct RiptideState {
     pub(super) pane_rects: BTreeMap<ViewId, LayoutRect>,
     pub(super) workspaces: Vec<WorkspaceInfo>,
     pub(super) active_workspace_id: u64,
+    pub(super) groups: Vec<TabGroupInfo>,
     pub(super) compact: bool,
     pub(super) sidebar_collapsed: bool,
+    pub(super) tab_bar_focus: TabBarFocusState,
+    pub(super) tab_bar_focus_handle: Option<FocusHandle>,
+    pub(super) tab_bar_scroll: ScrollHandle,
+    pub(super) tab_bar_hover_revealed: bool,
+    pub(super) tab_bar_hide_at: Option<Instant>,
+    pending_group_views: Option<Vec<ViewId>>,
     pub(super) is_switching_tabs: bool,
     pub(super) switching_until: Option<Instant>,
     last_watch_poll: Instant,
@@ -526,6 +558,7 @@ impl RiptideState {
         let app = app_runtime();
         let mut modal = ModalEngine::new();
         app.borrow().sync_modal(&mut modal);
+        let sidebar_collapsed = app.borrow().config.get_bool("tabs.collapsed");
         let now = Instant::now();
         Self {
             app,
@@ -533,6 +566,10 @@ impl RiptideState {
             page_bridge: PageBridgeState::new(),
             favicon_cache: BTreeMap::new(),
             preview_cache: BTreeMap::new(),
+            extension_actions: Vec::new(),
+            extension_icon_cache: BTreeMap::new(),
+            extension_shortcuts: Vec::new(),
+            extension_private_shortcuts: Vec::new(),
             split_root: None,
             answering_view: None,
             shown_view: 0,
@@ -544,8 +581,15 @@ impl RiptideState {
                 accent: DEFAULT_WORKSPACE_ACCENT,
             }],
             active_workspace_id: DEFAULT_WORKSPACE_ID,
+            groups: Vec::new(),
             compact: false,
-            sidebar_collapsed: false,
+            sidebar_collapsed,
+            tab_bar_focus: TabBarFocusState::default(),
+            tab_bar_focus_handle: None,
+            tab_bar_scroll: ScrollHandle::new(),
+            tab_bar_hover_revealed: false,
+            tab_bar_hide_at: None,
+            pending_group_views: None,
             is_switching_tabs: false,
             switching_until: None,
             last_watch_poll: now,
@@ -736,6 +780,9 @@ impl Shell {
             shell.riptide.sidebar_collapsed = !shell.riptide.sidebar_collapsed;
             shell.sync_views(window);
             cx.notify();
+        }))
+        .on_action(cx.listener(|shell, _: &FocusTabBar, window, cx| {
+            shell.focus_tab_bar(window, cx);
         }))
         .on_action(cx.listener(|shell, _: &CommandConfirm, window, cx| shell.submit_command_overlay(window, cx)))
         .on_action(cx.listener(|shell, _: &CommandDismiss, window, cx| shell.dismiss_command_overlay(window, cx)))
@@ -1101,6 +1148,18 @@ impl Shell {
             dirty = true;
         }
 
+        // Expire tabs.autoshow hover reveal after pointer leaves the bar.
+        if let Some(deadline) = self.riptide.tab_bar_hide_at
+            && deadline <= now
+        {
+            self.riptide.tab_bar_hide_at = None;
+            if !self.riptide.tab_bar_focus.active && self.riptide.tab_bar_hover_revealed {
+                self.riptide.tab_bar_hover_revealed = false;
+                self.sync_views(window);
+                dirty = true;
+            }
+        }
+
         // Periodic session autosave.
         let (autosave_enabled, interval_ms) = {
             let app = self.riptide.app.borrow();
@@ -1171,6 +1230,18 @@ impl Shell {
         }
         if index != self.active {
             return false;
+        }
+
+        if let Some(shortcut) = canonical_extension_shortcut(event) {
+            let matches = if self.is_private {
+                self.riptide.extension_private_shortcuts.iter().any(|s| s == &shortcut)
+            } else {
+                self.riptide.extension_shortcuts.iter().any(|s| s == &shortcut)
+            };
+            if matches && let Some(view) = self.panes.get(self.active).map(|p| p.view) {
+                self.hub.extension_command_activated(view, &shortcut);
+                return false;
+            }
         }
 
         let key_spec = format_gpui_key_spec(event);
@@ -2742,6 +2813,7 @@ impl Shell {
                 self.sync_views(window);
                 cx.notify();
             }
+            BrowserCommand::FocusTabBar => self.focus_tab_bar(window, cx),
             BrowserCommand::WindowNew { url, private } => {
                 let openings = url
                     .map(|raw| {
@@ -3516,6 +3588,13 @@ impl Shell {
         fields.insert("name".to_owned(), name.to_owned());
         fields.insert("value".to_owned(), value.to_display_string());
         self.emit_lua_event(LuaEvent::SettingChanged, fields, window, cx);
+        if name == "tabs.collapsed"
+            && let Some(collapsed) = value.as_bool()
+        {
+            self.riptide.sidebar_collapsed = collapsed;
+            self.sync_views(window);
+            cx.notify();
+        }
         if name.starts_with("ui.theme") || name.starts_with("ui.auto_theme") || name.starts_with("colors.") {
             self.emit_lua_event(LuaEvent::ThemeChanged, BTreeMap::new(), window, cx);
             self.refresh_builtin_pages();
@@ -3874,20 +3953,27 @@ impl Shell {
                 } => {
                     self.fill_login_via_a11y(username.as_deref(), password.as_deref(), submit);
                 }
-                LuaAction::PageEval { request_id, .. } => {
-                    let follow_up = self
-                        .riptide
-                        .app
-                        .borrow_mut()
-                        .lua
-                        .resolve_page_eval(
-                            request_id,
-                            None,
-                            Some("page eval is not exposed by HubServer.ipc"),
-                            None,
-                        )
-                        .unwrap_or_default();
-                    self.apply_lua_actions(follow_up, window, cx);
+                LuaAction::PageEval { request_id, code, .. } => {
+                    if let Some(view) = self.panes.get(self.active).map(|pane| pane.view) {
+                        self.request_inspector(
+                            view,
+                            InspectorRequest::Eval {
+                                request_id,
+                                source: code,
+                            },
+                            window,
+                            cx,
+                        );
+                    } else {
+                        let follow_up = self
+                            .riptide
+                            .app
+                            .borrow_mut()
+                            .lua
+                            .resolve_page_eval(request_id, None, Some("no active tab"), None)
+                            .unwrap_or_default();
+                        self.apply_lua_actions(follow_up, window, cx);
+                    }
                 }
                 LuaAction::PageSelection { request_id } => {
                     let text = self
@@ -4043,6 +4129,12 @@ impl Shell {
             .input_field
             .take()
             .map_or(input.text, |field| field.read(cx).text.clone());
+        if input.id == TAB_GROUP_INPUT_ID {
+            let views = self.riptide.pending_group_views.take().unwrap_or_default();
+            self.create_tab_group_with_name(&views, &text, cx);
+            self.focus_tab_bar(window, cx);
+            return;
+        }
         let actions = self
             .riptide
             .app
@@ -4099,6 +4191,11 @@ impl Shell {
         }
         if let Some(input) = self.riptide.input_overlay.take() {
             self.riptide.input_field = None;
+            if input.id == TAB_GROUP_INPUT_ID {
+                self.riptide.pending_group_views = None;
+                self.focus_tab_bar(window, cx);
+                return;
+            }
             let actions = self
                 .riptide
                 .app
@@ -4461,6 +4558,20 @@ impl Shell {
             ChromeAction::NewWorkspace => {
                 self.execute_browser_command(BrowserCommand::WorkspaceNew { name: None }, window, cx);
             }
+            ChromeAction::ToggleTabGroup(group_id) => {
+                if let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id) {
+                    group.collapsed = !group.collapsed;
+                    cx.notify();
+                }
+            }
+            ChromeAction::ClickExtensionAction {
+                extension_id,
+                is_sidebar,
+            } => {
+                if let Some(view) = self.panes.get(self.active).map(|p| p.view) {
+                    self.hub.extension_action_clicked(view, &extension_id, is_sidebar);
+                }
+            }
             ChromeAction::FocusPane(view) => {
                 if let Some(index) = self.pane_of(view) {
                     self.focus_pane(index, window, cx);
@@ -4772,6 +4883,10 @@ impl Shell {
                 statusbar_padding,
                 sidebar_width: cfg.tab_width() as f32,
                 sidebar_collapsed: self.riptide.sidebar_collapsed,
+                tab_autoshow: cfg.get_bool("tabs.autoshow"),
+                tab_autoshow_edge_px: cfg.get_int("tabs.autoshow_edge_px").clamp(2, 100) as f32,
+                tab_bar_revealed: self.riptide.tab_bar_focus.active || self.riptide.tab_bar_hover_revealed,
+                is_app_mode: self.is_app_mode,
                 compact: self.riptide.compact,
                 is_fullscreen: self.is_fullscreen(),
                 is_switching_tabs: self.riptide.is_switching_tabs,
@@ -4817,6 +4932,7 @@ impl Shell {
                 zoom_percent: (pane.state.zoom_level * 100.0).round() as u32,
                 memory_bytes: pane.memory_bytes,
                 workspace_id: pane.workspace_id,
+                group_id: pane.group_id,
                 favicon: self.riptide.page_bridge.favicon(pane.view).cloned(),
             })
             .collect();
@@ -4902,6 +5018,29 @@ impl Shell {
             None
         };
 
+        let visible_views = self.visible_tab_views();
+        let tab_bar_focus = self.riptide.tab_bar_focus.snapshot(&visible_views);
+        let extension_actions: Vec<ExtensionActionChip> = self
+            .riptide
+            .extension_actions
+            .iter()
+            .filter(|action| !self.is_private || action.runs_in_private_windows)
+            .map(|action| {
+                let state = action.state_for_tab(active_view);
+                ExtensionActionChip {
+                    extension_id: action.extension_id.clone(),
+                    display_name: action.display_name.clone(),
+                    title: state.title.clone(),
+                    icon: self.riptide.extension_icon_cache.get(&action.extension_id).cloned(),
+                    badge_text: state.badge_text.clone(),
+                    badge_bg: state.badge_background_color,
+                    badge_fg: state.badge_text_color,
+                    enabled: state.enabled,
+                    is_sidebar: action.is_sidebar,
+                }
+            })
+            .collect();
+
         ChromeModel {
             config,
             mode: self.riptide.modal.mode(),
@@ -4912,7 +5051,12 @@ impl Shell {
             force_dark,
             workspaces: self.riptide.workspaces.clone(),
             active_workspace_id: Some(self.riptide.active_workspace_id),
+            groups: self.riptide.groups.clone(),
             tabs,
+            extension_actions,
+            tab_bar_focus,
+            tab_bar_focus_handle: self.riptide.tab_bar_focus_handle.clone(),
+            tab_bar_scroll: Some(self.riptide.tab_bar_scroll.clone()),
             favicon_cache: self.riptide.favicon_cache.clone(),
             preview_cache: self.riptide.preview_cache.clone(),
             location_field: self.omnibox_location_field(),
@@ -4932,6 +5076,621 @@ impl Shell {
             input_overlay: self.riptide.input_overlay.clone(),
             input_field: self.riptide.input_field.clone(),
             file_picker: self.riptide.file_picker.clone(),
+        }
+    }
+}
+
+const TAB_GROUP_INPUT_ID: u64 = u64::MAX - 10;
+
+/// Formats a GPUI keydown event into Ladybird's canonical WebExtension shortcut key
+/// (alphabetically sorted modifiers such as `Ctrl+Shift+Y`), matching `web_extensions/commands.rs`.
+fn canonical_extension_shortcut(event: &KeyDownEvent) -> Option<String> {
+    let mods = &event.keystroke.modifiers;
+    let mut modifiers = Vec::new();
+    if mods.alt {
+        modifiers.push("Alt");
+    }
+    if mods.control {
+        modifiers.push("Ctrl");
+    }
+    if mods.shift {
+        modifiers.push("Shift");
+    }
+    let key = event.keystroke.key.as_str();
+    let canonical_key = match key {
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "space" => "Space".to_owned(),
+        "insert" => "Insert".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "up" => "Up".to_owned(),
+        "down" => "Down".to_owned(),
+        "left" => "Left".to_owned(),
+        "right" => "Right".to_owned(),
+        "comma" | "," => "Comma".to_owned(),
+        "period" | "." => "Period".to_owned(),
+        k if k.len() == 1 && k.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) => k.to_ascii_uppercase(),
+        k if k.starts_with('f') && k[1..].parse::<u8>().is_ok_and(|n| (1..=19).contains(&n)) => k.to_ascii_uppercase(),
+        _ => return None,
+    };
+    if modifiers.is_empty() || modifiers.len() > 2 {
+        return None;
+    }
+    modifiers.sort_unstable();
+    let mut parts: Vec<String> = modifiers.into_iter().map(str::to_owned).collect();
+    parts.push(canonical_key);
+    Some(parts.join("+"))
+}
+
+impl Shell {
+    pub(super) fn handle_extensions_event(
+        &mut self,
+        event: ExtensionsEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ExtensionsEvent::ShortcutsChanged {
+                shortcuts,
+                private_shortcuts,
+            } => {
+                self.riptide.extension_shortcuts = shortcuts;
+                self.riptide.extension_private_shortcuts = private_shortcuts;
+            }
+            ExtensionsEvent::ActionsChanged { actions, .. } => {
+                let mut icons = BTreeMap::new();
+                for action in &actions {
+                    if let Some(bitmap) = &action.state.icon
+                        && let Some(image) = convert_favicon_to_render_image(bitmap)
+                    {
+                        icons.insert(action.extension_id.clone(), image);
+                    }
+                }
+                self.riptide.extension_icon_cache = icons;
+                self.riptide.extension_actions = actions;
+                cx.notify();
+            }
+            ExtensionsEvent::PopupOpen {
+                view,
+                owner_view: _,
+                extension_id,
+                size,
+            } => {
+                let title = self
+                    .riptide
+                    .extension_actions
+                    .iter()
+                    .find(|a| a.extension_id == extension_id)
+                    .map_or_else(|| "Extension".to_owned(), |a| a.display_name.clone());
+                let task = super::extension_popup::open_extension_popup(
+                    self.hub.clone(),
+                    self.uses_cpu_frames,
+                    view,
+                    title,
+                    size,
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    if let Err(error) = task.await {
+                        eprintln!("Could not open extension popup: {error:#}");
+                    }
+                })
+                .detach();
+            }
+            ExtensionsEvent::PopupResize { .. }
+            | ExtensionsEvent::PopupShow { .. }
+            | ExtensionsEvent::PopupClose { .. } => {}
+        }
+    }
+    /// Returns the views currently shown in the active workspace's tab bar in display order.
+    pub(super) fn visible_tab_views(&self) -> Vec<ViewId> {
+        let ws_id = self.riptide.active_workspace_id;
+        let mut pinned = Vec::new();
+        let mut regular = Vec::new();
+        for pane in &self.panes {
+            if pane.workspace_id != ws_id {
+                continue;
+            }
+            if pane.is_pinned {
+                pinned.push(pane.view);
+                continue;
+            }
+            if let Some(group_id) = pane.group_id
+                && self.riptide.groups.iter().any(|g| g.id == group_id && g.collapsed)
+            {
+                continue;
+            }
+            regular.push(pane.view);
+        }
+        pinned.extend(regular);
+        pinned
+    }
+
+    /// Focuses the tab bar for keyboard navigation and reveals it if hidden.
+    pub(super) fn focus_tab_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_view = self.panes.get(self.active).map(|p| p.view);
+        let visible = self.visible_tab_views();
+        if !self.riptide.tab_bar_focus.active {
+            self.riptide.tab_bar_focus.enter(active_view);
+        }
+        self.riptide.tab_bar_focus.sync_with_visible(&visible, active_view);
+        self.riptide.tab_bar_hide_at = None;
+        if let Some(cursor) = self.riptide.tab_bar_focus.cursor_view {
+            if let Some(pos) = visible.iter().position(|&v| v == cursor) {
+                self.riptide.tab_bar_scroll.scroll_to_item(pos);
+            }
+            self.ensure_preview_for_view(cursor, cx);
+        }
+        if let Some(handle) = self.riptide.tab_bar_focus_handle.clone() {
+            window.focus(&handle, cx);
+        }
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    /// Exits tab bar keyboard focus and hides an auto-shown bar if appropriate.
+    pub(super) fn leave_tab_bar_focus(&mut self, focus_page: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.riptide.tab_bar_focus.active && !self.riptide.tab_bar_hover_revealed {
+            return;
+        }
+        self.riptide.tab_bar_focus.leave();
+        self.riptide.tab_bar_hover_revealed = false;
+        self.riptide.tab_bar_hide_at = None;
+        if focus_page && let Some(pane) = self.panes.get(self.active) {
+            let focus = self.dialog_focus(pane.view, cx).unwrap_or_else(|| pane.focus.clone());
+            window.focus(&focus, cx);
+        }
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    fn ensure_preview_for_view(&self, view: ViewId, cx: &mut Context<Self>) {
+        let is_active = self.panes.get(self.active).is_some_and(|p| p.view == view);
+        if !is_active && !self.riptide.preview_cache.contains_key(&view) {
+            self.capture_tab_preview(view, cx);
+        }
+    }
+
+    /// Reveals or schedules hiding the tab bar when `tabs.autoshow` is enabled and the pointer nears its edge.
+    pub(super) fn update_tab_bar_hover(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_app_mode || self.is_fullscreen() {
+            return;
+        }
+        let (autoshow, edge_px, tab_position, tab_show, sidebar_width) = {
+            let cfg = &self.riptide.app.borrow().config;
+            (
+                cfg.get_bool("tabs.autoshow"),
+                cfg.get_int("tabs.autoshow_edge_px").clamp(2, 100) as f32,
+                cfg.tab_position(),
+                cfg.tab_show(),
+                cfg.tab_width() as f32,
+            )
+        };
+        let is_normally_hidden = self.riptide.compact
+            || tab_show == TabShow::Never
+            || (tab_show == TabShow::Multiple && self.panes.len() <= 1);
+        if !autoshow || !is_normally_hidden {
+            if self.riptide.tab_bar_hover_revealed {
+                self.riptide.tab_bar_hover_revealed = false;
+                self.riptide.tab_bar_hide_at = None;
+                self.sync_views(window);
+                cx.notify();
+            }
+            return;
+        }
+        if self.riptide.tab_bar_focus.active {
+            self.riptide.tab_bar_hide_at = None;
+            return;
+        }
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let x = f32::from(position.x);
+        let y = f32::from(position.y);
+
+        if !self.riptide.tab_bar_hover_revealed {
+            if is_pointer_near_tab_edge(tab_position, x, y, vw, vh, edge_px) {
+                self.riptide.tab_bar_hover_revealed = true;
+                self.riptide.tab_bar_hide_at = None;
+                self.sync_views(window);
+                cx.notify();
+            }
+            return;
+        }
+
+        let bar_extent = match tab_position {
+            crate::contract::TabPosition::Left | crate::contract::TabPosition::Right => {
+                if self.riptide.sidebar_collapsed || sidebar_width < chrome::SIDEBAR_RAIL_THRESHOLD {
+                    sidebar_width.clamp(48.0, 60.0)
+                } else {
+                    sidebar_width.max(chrome::SIDEBAR_EXPANDED_THRESHOLD)
+                }
+            }
+            crate::contract::TabPosition::Top | crate::contract::TabPosition::Bottom => 36.0,
+        };
+        if is_pointer_in_tab_bar_zone(tab_position, x, y, vw, vh, bar_extent, 24.0) {
+            self.riptide.tab_bar_hide_at = None;
+        } else if self.riptide.tab_bar_hide_at.is_none() {
+            self.riptide.tab_bar_hide_at = Some(Instant::now() + Duration::from_millis(250));
+        }
+    }
+
+    fn move_tab_bar_cursor(&mut self, delta: isize, wrap: bool, cx: &mut Context<Self>) {
+        let visible = self.visible_tab_views();
+        if visible.is_empty() {
+            return;
+        }
+        let current = self
+            .riptide
+            .tab_bar_focus
+            .cursor_view
+            .and_then(|v| visible.iter().position(|&item| item == v))
+            .unwrap_or(0);
+        let next = move_cursor_index(current, delta, visible.len(), wrap);
+        let view = visible[next];
+        self.riptide.tab_bar_focus.cursor_view = Some(view);
+        self.riptide.tab_bar_scroll.scroll_to_item(next);
+        self.ensure_preview_for_view(view, cx);
+        cx.notify();
+    }
+
+    fn reorder_focused_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(cursor_view) = self.riptide.tab_bar_focus.cursor_view else {
+            return;
+        };
+        let Some(from_idx) = self.pane_of(cursor_view) else {
+            return;
+        };
+        let last = self.panes.len().saturating_sub(1);
+        let to_idx = (from_idx as isize + delta).clamp(0, last as isize) as usize;
+        if to_idx == from_idx {
+            return;
+        }
+        self.move_tab(cursor_view, to_idx, cx);
+        let visible = self.visible_tab_views();
+        if let Some(pos) = visible.iter().position(|&v| v == cursor_view) {
+            self.riptide.tab_bar_scroll.scroll_to_item(pos);
+        }
+    }
+
+    pub(super) fn prune_empty_tab_groups(&mut self) {
+        let used: HashSet<u64> = self.panes.iter().filter_map(|p| p.group_id).collect();
+        self.riptide.groups.retain(|g| used.contains(&g.id));
+    }
+
+    fn prompt_new_tab_group(&mut self, views: Vec<ViewId>, window: &mut Window, cx: &mut Context<Self>) {
+        if views.is_empty() {
+            return;
+        }
+        self.riptide.pending_group_views = Some(views);
+        let field = cx.new(|cx| TextField::new(String::new(), cx));
+        let focus = field.read(cx).focus.clone();
+        window.focus(&focus, cx);
+        self.riptide.input_field = Some(field);
+        self.riptide.input_overlay = Some(InputOverlay {
+            id: TAB_GROUP_INPUT_ID,
+            prompt: "Join tabs into group (blank for default name):".to_owned(),
+            text: String::new(),
+            secret: false,
+        });
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    fn create_tab_group_with_name(&mut self, views: &[ViewId], raw_name: &str, cx: &mut Context<Self>) {
+        if views.is_empty() {
+            return;
+        }
+        let next_id = self.riptide.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        let name = {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                format!("Group {next_id}")
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let palette = self.riptide.app.borrow().config.theme().palette;
+        let accents = [
+            palette.accent,
+            palette.green,
+            palette.yellow,
+            palette.blue,
+            palette.orange,
+            palette.red,
+        ];
+        let accent = accents[(next_id as usize - 1) % accents.len()];
+        self.riptide.groups.push(TabGroupInfo {
+            id: next_id,
+            name,
+            accent,
+            collapsed: false,
+        });
+        for pane in &mut self.panes {
+            if views.contains(&pane.view) {
+                pane.group_id = Some(next_id);
+            }
+        }
+        self.prune_empty_tab_groups();
+        self.riptide.tab_bar_focus.cancel_caret();
+        cx.notify();
+    }
+
+    fn move_tabs_to_new_window(&mut self, views: Vec<ViewId>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut unique = Vec::new();
+        for view in views {
+            if self.pane_of(view).is_some() && !unique.contains(&view) {
+                unique.push(view);
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
+        if unique.len() >= self.panes.len() {
+            self.push_status_message(MessageLevel::Warning, "tabs", "Cannot move every tab out of the window");
+            cx.notify();
+            return;
+        }
+        self.finish_composition();
+        self.grab = None;
+        let active_view = self.panes.get(self.active).map(|p| p.view);
+        let mut transferred = Vec::with_capacity(unique.len());
+        let mut indices: Vec<usize> = unique.iter().filter_map(|&v| self.pane_of(v)).collect();
+        indices.sort_unstable();
+        for idx in indices.into_iter().rev() {
+            let pane = self.panes.remove(idx);
+            self.riptide.pane_rects.remove(&pane.view);
+            self.riptide.split_root = self
+                .riptide
+                .split_root
+                .take()
+                .and_then(|root| chrome::close_pane(root, pane.view));
+            transferred.push(super::tabs::TransferredTab {
+                view: pane.view,
+                state: pane.state,
+                is_pinned: pane.is_pinned,
+                is_muted: pane.is_muted,
+                is_playing_audio: pane.is_playing_audio,
+                memory_bytes: pane.memory_bytes,
+            });
+        }
+        transferred.reverse();
+        if let Some(active_view) = active_view {
+            self.active = self.pane_of(active_view).unwrap_or(0);
+        } else {
+            self.active = 0;
+        }
+        self.active = self.active.min(self.panes.len().saturating_sub(1));
+        self.prune_empty_tab_groups();
+        let visible = self.visible_tab_views();
+        let fallback = self.panes.get(self.active).map(|p| p.view);
+        self.riptide.tab_bar_focus.cancel_caret();
+        self.riptide.tab_bar_focus.sync_with_visible(&visible, fallback);
+
+        let task = super::tabs::open_window_with_views(
+            self.hub.clone(),
+            self.uses_cpu_frames,
+            self.is_private,
+            transferred,
+            cx,
+        );
+        cx.spawn(async move |_, _| {
+            if let Err(error) = task.await {
+                eprintln!("Could not move tabs to a new window: {error:#}");
+            }
+        })
+        .detach();
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    /// Handles keyboard input while the tab bar is focused.
+    pub(super) fn handle_tab_bar_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.riptide.tab_bar_focus.active || self.overlay_has_keyboard() || self.omnibox_has_keyboard() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let is_shift = mods.shift || (key.len() == 1 && key.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+        let key_lower = key.to_ascii_lowercase();
+        let visible = self.visible_tab_views();
+        let active_view = self.panes.get(self.active).map(|p| p.view);
+        self.riptide.tab_bar_focus.sync_with_visible(&visible, active_view);
+        let wrap = self.riptide.app.borrow().config.get_bool("tabs.wrap");
+
+        if mods.control {
+            self.riptide.tab_bar_focus.pending_g = false;
+            match key_lower.as_str() {
+                "d" => {
+                    let step = half_page_step(visible.len()) as isize;
+                    self.move_tab_bar_cursor(step, false, cx);
+                    cx.stop_propagation();
+                }
+                "u" => {
+                    let step = half_page_step(visible.len()) as isize;
+                    self.move_tab_bar_cursor(-step, false, cx);
+                    cx.stop_propagation();
+                }
+                "e" if is_shift => {
+                    self.leave_tab_bar_focus(true, window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if key_lower == "g" && !is_shift {
+            if self.riptide.tab_bar_focus.pending_g {
+                self.riptide.tab_bar_focus.pending_g = false;
+                if let Some(&first) = visible.first() {
+                    self.riptide.tab_bar_focus.cursor_view = Some(first);
+                    self.riptide.tab_bar_scroll.scroll_to_item(0);
+                    self.ensure_preview_for_view(first, cx);
+                    cx.notify();
+                }
+            } else {
+                self.riptide.tab_bar_focus.pending_g = true;
+            }
+            cx.stop_propagation();
+            return;
+        }
+        self.riptide.tab_bar_focus.pending_g = false;
+
+        match (key_lower.as_str(), is_shift) {
+            ("j", false) | ("down", _) | ("l", false) | ("right", _) => {
+                self.move_tab_bar_cursor(1, wrap, cx);
+                cx.stop_propagation();
+            }
+            ("k", false) | ("up", _) | ("h", false) | ("left", _) => {
+                self.move_tab_bar_cursor(-1, wrap, cx);
+                cx.stop_propagation();
+            }
+            ("j", true) => {
+                self.reorder_focused_tab(1, cx);
+                cx.stop_propagation();
+            }
+            ("k", true) => {
+                self.reorder_focused_tab(-1, cx);
+                cx.stop_propagation();
+            }
+            ("g", true) => {
+                if let Some(&last) = visible.last() {
+                    self.riptide.tab_bar_focus.cursor_view = Some(last);
+                    self.riptide.tab_bar_scroll.scroll_to_item(visible.len() - 1);
+                    self.ensure_preview_for_view(last, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            ("v", false) => {
+                self.riptide.tab_bar_focus.toggle_caret(false);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("v", true) => {
+                self.riptide.tab_bar_focus.toggle_caret(true);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("d", false) | ("delete", _) | ("backspace", _) => {
+                let targets = self.riptide.tab_bar_focus.selected_views(&visible);
+                let next_cursor = targets
+                    .last()
+                    .and_then(|v| visible.iter().position(|item| item == v))
+                    .and_then(|idx| {
+                        visible
+                            .get(idx + 1)
+                            .copied()
+                            .or_else(|| idx.checked_sub(1).and_then(|i| visible.get(i).copied()))
+                    })
+                    .filter(|v| !targets.contains(v));
+                for view in targets {
+                    self.hub.request_close(view);
+                }
+                self.riptide.tab_bar_focus.cancel_caret();
+                self.riptide.tab_bar_focus.cursor_view = next_cursor;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("r", false) => {
+                for view in self.riptide.tab_bar_focus.selected_views(&visible) {
+                    self.hub.reload(view);
+                }
+                self.riptide.tab_bar_focus.cancel_caret();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("w", true) | ("m", false) => {
+                let targets = self.riptide.tab_bar_focus.selected_views(&visible);
+                self.move_tabs_to_new_window(targets, window, cx);
+                cx.stop_propagation();
+            }
+            ("f", false) => {
+                let targets = self.riptide.tab_bar_focus.selected_views(&visible);
+                self.prompt_new_tab_group(targets, window, cx);
+                cx.stop_propagation();
+            }
+            ("u", false) | ("u", true) => {
+                for view in self.riptide.tab_bar_focus.selected_views(&visible) {
+                    if let Some(index) = self.pane_of(view) {
+                        self.panes[index].group_id = None;
+                    }
+                }
+                self.prune_empty_tab_groups();
+                self.riptide.tab_bar_focus.cancel_caret();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("p", false) => {
+                for view in self.riptide.tab_bar_focus.selected_views(&visible) {
+                    if let Some(index) = self.pane_of(view) {
+                        self.panes[index].is_pinned = !self.panes[index].is_pinned;
+                        let is_pinned = self.panes[index].is_pinned;
+                        self.hub.set_pinned(view, is_pinned);
+                    }
+                }
+                self.riptide.tab_bar_focus.cancel_caret();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("m", true) => {
+                for view in self.riptide.tab_bar_focus.selected_views(&visible) {
+                    if let Some(index) = self.pane_of(view) {
+                        self.panes[index].is_muted = !self.panes[index].is_muted;
+                        self.hub.toggle_mute(view);
+                    }
+                }
+                self.riptide.tab_bar_focus.cancel_caret();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("c", false) => {
+                if let Some(cursor) = self.riptide.tab_bar_focus.cursor_view
+                    && let Some(index) = self.pane_of(cursor)
+                    && let Some(group_id) = self.panes[index].group_id
+                    && let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id)
+                {
+                    group.collapsed = !group.collapsed;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            ("enter", _) | ("return", _) => {
+                if let Some(cursor) = self.riptide.tab_bar_focus.cursor_view
+                    && let Some(index) = self.pane_of(cursor)
+                {
+                    self.select_tab(index, window, cx);
+                }
+                self.leave_tab_bar_focus(true, window, cx);
+                cx.stop_propagation();
+            }
+            ("escape", _) => {
+                if self.riptide.tab_bar_focus.cancel_caret() {
+                    cx.notify();
+                } else {
+                    self.leave_tab_bar_focus(true, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            (":", _) | (";", true) => {
+                self.leave_tab_bar_focus(false, window, cx);
+                self.open_command_overlay(":", "", false, false, window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
         }
     }
 }

@@ -195,6 +195,7 @@ pub enum BrowserCommand {
     },
     ToggleCompact,
     ToggleSidebarCollapsed,
+    FocusTabBar,
     WindowNew {
         url: Option<String>,
         private: bool,
@@ -1304,7 +1305,8 @@ impl CommandRegistry {
                 name: (!args.is_empty()).then(|| args.join(" ")),
             },
             "toggle-compact" | "tab-bar-toggle" => BrowserCommand::ToggleCompact,
-            "sidebar-collapse" | "tab-bar-collapse" => BrowserCommand::ToggleSidebarCollapsed,
+            "tab-bar-collapse" => BrowserCommand::ToggleSidebarCollapsed,
+            "tab-bar-focus" | "sidebar-focus" => BrowserCommand::FocusTabBar,
             "window-new" => {
                 let flags = parse_flags(args)?;
                 let url = (!flags.positional.is_empty()).then(|| flags.positional.join(" "));
@@ -1782,6 +1784,16 @@ impl CommandRegistry {
             }
             "call-mute" => BrowserCommand::CallMute,
             "pip-toggle" => BrowserCommand::PipToggle,
+            "lua-call" => {
+                let target = args
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| CommandParseError::InvalidArguments("lua-call requires an id or name".to_owned()))?;
+                BrowserCommand::LuaCall {
+                    name: target,
+                    args: args[1..].to_vec(),
+                }
+            }
             "lua" => {
                 let (flags, rest) = parse_flags_then_rest(args, 0)?;
                 if flags.call {
@@ -1945,17 +1957,13 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
         CommandMeta::builtin("toggle-compact", "Toggle hiding the tab bar", ":toggle-compact", &[]),
         CommandMeta::builtin("tab-bar-toggle", "Toggle hiding the tab bar", ":tab-bar-toggle", &[]),
         CommandMeta::builtin(
-            "sidebar-collapse",
-            "Toggle collapsing the vertical tab bar",
-            ":sidebar-collapse",
-            &[],
-        ),
-        CommandMeta::builtin(
             "tab-bar-collapse",
             "Toggle collapsing the vertical tab bar",
             ":tab-bar-collapse",
             &[],
         ),
+        CommandMeta::builtin("tab-bar-focus", "Focus the tab bar", ":tab-bar-focus", &[]),
+        CommandMeta::builtin("sidebar-focus", "Focus the tab bar", ":sidebar-focus", &[]),
         CommandMeta::builtin(
             "window-new",
             "Open a new browser window",
@@ -2211,6 +2219,12 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
         CommandMeta::builtin("spawn", "Run external process", ":spawn [-b] <cmd> [args...]", &["-b"]),
         CommandMeta::builtin("call-mute", "Toggle call microphone mute", ":call-mute", &[]),
         CommandMeta::builtin("pip-toggle", "Toggle picture-in-picture", ":pip-toggle", &[]),
+        CommandMeta::builtin(
+            "lua-call",
+            "Invoke a registered Lua callback",
+            ":lua-call <id|name> [args...]",
+            &[],
+        ),
         CommandMeta::builtin(
             "lua",
             "Execute Lua code or call Lua command",

@@ -21,6 +21,7 @@ Coccinel options:
   --basedir DIR        Keep the config in DIR/config, the data in DIR/data and the profile in DIR/profile
   --hub PATH           The ladybird-hub to run (default: $COCCINEL_HUB)
   --target WHERE       Where URLs open: tab, tab-bg, window, current or private
+  --app URL            Open URL in a standalone app-mode window without browser chrome
   --cpu-frames         Show frames the engine painted on the CPU
   --paths              Print the config and data directories, then exit
   --lua-types          Print the Lua API type definitions, then exit
@@ -111,6 +112,7 @@ pub struct CliOptions {
     /// `--private`, which Ladybird only takes with `--new-window`.
     pub is_private: bool,
     pub uses_cpu_frames: bool,
+    pub app_url: Option<String>,
     pub target: Option<OpenTarget>,
     pub commands: Vec<String>,
     pub urls: Vec<String>,
@@ -172,6 +174,11 @@ impl CliOptions {
                 options.target = Some(parse_target(value)?);
                 continue;
             }
+            if let Some(value) = arg.strip_prefix("--app=") {
+                ensure!(!value.is_empty(), "--app needs a URL");
+                options.app_url = Some(value.to_owned());
+                continue;
+            }
 
             match arg.as_str() {
                 "--basedir" => {
@@ -196,6 +203,11 @@ impl CliOptions {
                 "--target" => {
                     let where_at = iter.next().context("--target needs a value")?;
                     options.target = Some(parse_target(&where_at)?);
+                }
+                "--app" => {
+                    let url = iter.next().context("--app needs a URL")?;
+                    ensure!(!url.is_empty(), "--app needs a URL");
+                    options.app_url = Some(url);
                 }
                 _ if arg.starts_with("--") => {
                     let (name, value) = match arg[2..].split_once('=') {

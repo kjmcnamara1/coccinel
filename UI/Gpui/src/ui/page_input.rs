@@ -40,6 +40,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.riptide.tab_bar_focus.active {
+            self.leave_tab_bar_focus(false, window, cx);
+        }
         let index = *self.grab.get_or_insert(index);
         if index != self.active {
             self.focus_pane(index, window, cx);
@@ -163,9 +166,10 @@ pub(super) fn listen_to_mouse(shell: &Entity<Shell>, index: usize, hitbox: &Hitb
         move |event: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble {
                 let is_over_pane = hitbox.is_hovered(window);
-                shell.update(cx, |shell, _| {
+                shell.update(cx, |shell, cx| {
                     let is_in_pane = shell.grab.map_or(is_over_pane, |grab| grab == index);
                     shell.mouse_move(index, is_in_pane, event.position, &event.modifiers, window);
+                    shell.update_tab_bar_hover(event.position, window, cx);
                 });
             }
         }

@@ -10,18 +10,79 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{App, AppContext as _, AsyncApp, Task, WindowBackgroundAppearance, WindowHandle, WindowOptions};
 
-use crate::hub::{Hub, HubEvent, Opening, RoutedEvent};
-use crate::types::ViewId;
+use crate::hub::{ExtensionsEvent, Hub, HubEvent, Opening, RoutedEvent};
+use crate::types::{ViewId, ViewState};
 use crate::ui::Shell;
+use crate::ui::extension_popup::ExtensionPopupWindow;
+
+/// Derives a compositor `app_id` from a webapp URL so window managers can match each webapp window.
+pub(in crate::ui) fn webapp_app_id(url: &str) -> String {
+    let host = crate::ui::chrome::extract_host(url).to_ascii_lowercase();
+    let slug: String = host
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "coccinel-app".to_owned()
+    } else {
+        format!("coccinel-app-{slug}")
+    }
+}
+
+/// Metadata carried when moving existing live views from one window to a newly created window.
+pub(in crate::ui) struct TransferredTab {
+    pub(in crate::ui) view: ViewId,
+    pub(in crate::ui) state: ViewState,
+    pub(in crate::ui) is_pinned: bool,
+    pub(in crate::ui) is_muted: bool,
+    pub(in crate::ui) is_playing_audio: bool,
+    pub(in crate::ui) memory_bytes: Option<u64>,
+}
 
 /// Opens a window with tabs for `urls`, or with the start page. `did_start` is whether the UI told the Hub that it
 /// started, which the first window does.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn open_window(
     hub: Hub,
     uses_cpu_frames: bool,
     did_start: bool,
     is_private: bool,
+    is_app_mode: bool,
+    app_id: Option<String>,
     urls: Vec<Opening>,
+    cx: &mut App,
+) -> Task<anyhow::Result<()>> {
+    let options = WindowOptions {
+        window_background: WindowBackgroundAppearance::Transparent,
+        inactive_frame_interval: None,
+        app_id: Some(app_id.unwrap_or_else(|| "coccinel-gpui".to_owned())),
+        ..Default::default()
+    };
+    let window = cx.open_window(options, move |_, cx| {
+        cx.new(|_| {
+            let mut shell = Shell::new(hub, uses_cpu_frames, is_private, is_app_mode);
+            shell.did_start = did_start;
+            shell
+        })
+    });
+    cx.spawn(async move |cx| {
+        window.await?.update(cx, |shell, window, cx| {
+            let started = shell.start(urls, window, cx);
+            if started.is_err() {
+                shell.close_window(window, cx);
+            }
+            started
+        })?
+    })
+}
+
+/// Opens a new window adopting existing live views without closing them in the Hub.
+pub(in crate::ui) fn open_window_with_views(
+    hub: Hub,
+    uses_cpu_frames: bool,
+    is_private: bool,
+    tabs: Vec<TransferredTab>,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
     let options = WindowOptions {
@@ -32,14 +93,14 @@ pub(in crate::ui) fn open_window(
     };
     let window = cx.open_window(options, move |_, cx| {
         cx.new(|_| {
-            let mut shell = Shell::new(hub, uses_cpu_frames, is_private);
-            shell.did_start = did_start;
+            let mut shell = Shell::new(hub, uses_cpu_frames, is_private, false);
+            shell.did_start = true;
             shell
         })
     });
     cx.spawn(async move |cx| {
         window.await?.update(cx, |shell, window, cx| {
-            let started = shell.start(urls, window, cx);
+            let started = shell.start_with_views(tabs, window, cx);
             if started.is_err() {
                 shell.close_window(window, cx);
             }
@@ -60,11 +121,36 @@ fn route(view: Option<ViewId>, event: HubEvent, cx: &mut App) {
         cx.quit();
         return;
     }
+    if let Some(view) = view {
+        let popups: Vec<WindowHandle<ExtensionPopupWindow>> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast())
+            .collect();
+        if let Some(popup) = popups
+            .into_iter()
+            .find(|popup| popup.read(cx).is_ok_and(|popup| popup.view == view))
+        {
+            let _ = popup.update(cx, |popup, window, cx| popup.handle_hub_event(event, window, cx));
+            return;
+        }
+    }
     let shells: Vec<WindowHandle<Shell>> = cx
         .windows()
         .into_iter()
         .filter_map(|window| window.downcast())
         .collect();
+    if let HubEvent::Extensions(
+        ref ext_event @ (ExtensionsEvent::ActionsChanged { .. } | ExtensionsEvent::ShortcutsChanged { .. }),
+    ) = event
+    {
+        for shell in shells {
+            let _ = shell.update(cx, |shell, window, cx| {
+                shell.handle_extensions_event(ext_event.clone(), window, cx)
+            });
+        }
+        return;
+    }
     let has_view = |shell: &WindowHandle<Shell>, view| shell.read(cx).is_ok_and(|shell| shell.pane_of(view).is_some());
     let target = view
         .and_then(|view| shells.iter().copied().find(|shell| has_view(shell, view)))
@@ -72,5 +158,20 @@ fn route(view: Option<ViewId>, event: HubEvent, cx: &mut App) {
         .or_else(|| shells.first().copied());
     if let Some(target) = target {
         let _ = target.update(cx, |shell, window, cx| shell.handle_hub_event(event, window, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::webapp_app_id;
+
+    #[test]
+    fn webapp_app_id_sanitizes_host() {
+        assert_eq!(webapp_app_id("https://chatgpt.com/"), "coccinel-app-chatgpt-com");
+        assert_eq!(
+            webapp_app_id("https://mail.proton.me:8443/u/0/inbox"),
+            "coccinel-app-mail-proton-me"
+        );
+        assert_eq!(webapp_app_id(""), "coccinel-app");
     }
 }

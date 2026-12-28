@@ -133,7 +133,7 @@ fn decode_encoded_a11y_delta(decoder: &mut Decoder<'_>) -> Result<AccessibilityT
     Decoder::new(&bytes, []).decode()
 }
 
-fn decode_optional_favicon(decoder: &mut Decoder<'_>) -> Result<Option<FaviconBitmap>, DecodeError> {
+pub(super) fn decode_optional_favicon(decoder: &mut Decoder<'_>) -> Result<Option<FaviconBitmap>, DecodeError> {
     if !decoder.decode::<bool>()? {
         return Ok(None);
     }

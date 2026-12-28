@@ -98,6 +98,7 @@ pub(super) struct Pane {
     pub(super) is_muted: bool,
     pub(super) memory_bytes: Option<u64>,
     pub(super) workspace_id: u64,
+    pub(super) group_id: Option<u64>,
     /// When the tab was last current, as a count of tab switches, for listing tabs by recent use.
     pub(super) last_used: u64,
 }
@@ -189,6 +190,7 @@ impl Shell {
                 is_muted: false,
                 memory_bytes: None,
                 workspace_id: self.riptide.active_workspace_id,
+                group_id: None,
                 last_used: 0,
             },
         );
@@ -232,6 +234,7 @@ impl Shell {
             .split_root
             .take()
             .and_then(|root| super::chrome::close_pane(root, pane.view));
+        self.prune_empty_tab_groups();
         let undo_stack_size = self.riptide.app.borrow().config.get_int("tabs.undo_stack_size");
         self.tabs.did_close(&pane, undo_stack_size);
         let mut closed_fields = std::collections::BTreeMap::new();
@@ -334,7 +337,8 @@ impl Shell {
         let has_keyboard = window.is_window_active()
             && self.palette.is_none()
             && !self.omnibox_has_keyboard()
-            && !self.overlay_has_keyboard();
+            && !self.overlay_has_keyboard()
+            && !self.riptide.tab_bar_focus.active;
         let split_views = super::chrome::all_views(&self.ensure_split_sync());
         for (index, pane) in self.panes.iter_mut().enumerate() {
             if pane.viewport.is_none() {
@@ -532,6 +536,7 @@ impl Shell {
             self.active = index;
         }
         if self.palette.is_none()
+            && !self.riptide.tab_bar_focus.active
             && let Some(pane) = self.panes.get(index)
         {
             let focus = self.dialog_focus(pane.view, cx).unwrap_or_else(|| pane.focus.clone());

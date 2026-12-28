@@ -13,9 +13,10 @@ use gpui::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{AnyElement, Bounds, Context, Entity, FontWeight, Pixels, div, px};
+use gpui::{AnyElement, Bounds, Context, Entity, FontWeight, ObjectFit, Pixels, div, img, px};
 
-use super::{ActionHandler, ChromeAction};
+use super::favicon::monogram_letter;
+use super::{ActionHandler, ChromeAction, ExtensionActionChip};
 use crate::contract::{MessageLevel, Mode, ResolvedTheme, StatusMessage, StatusbarPosition, StatusbarShow};
 use crate::ui::text_field::TextField;
 use crate::ui::theme::{color, message_colors, meta_font_size, mode_colors, url_color};
@@ -362,6 +363,7 @@ pub fn render_statusbar<S: 'static>(
     widgets: &[String],
     padding: (f32, f32, f32, f32),
     data: &StatusbarData,
+    extension_actions: &[ExtensionActionChip],
     location: Option<(&Entity<TextField>, Option<LocationBounds>)>,
     theme: &ResolvedTheme,
     cx: &Context<S>,
@@ -457,6 +459,68 @@ pub fn render_statusbar<S: 'static>(
                 .child(widget.text)
         });
 
+    let ext_buttons = extension_actions.iter().map(|ext| {
+        let handler = on_action.clone();
+        let ext_id = ext.extension_id.clone();
+        let is_sidebar = ext.is_sidebar;
+        let label = if ext.title.is_empty() {
+            ext.display_name.clone()
+        } else {
+            ext.title.clone()
+        };
+        let badge_bg = ext.badge_bg.unwrap_or(theme.accent);
+        let badge_fg = ext.badge_fg.unwrap_or(theme.window_bg);
+        div()
+            .id(gpui::SharedString::from(format!("ext-btn-{ext_id}")))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(20.0))
+            .rounded(px(4.0))
+            .aria_label(label)
+            .when(ext.enabled, |btn| {
+                btn.hover(|s| s.bg(color(theme.hover)))
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        handler(
+                            state,
+                            ChromeAction::ClickExtensionAction {
+                                extension_id: ext_id.clone(),
+                                is_sidebar,
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+            })
+            .when(!ext.enabled, |btn| btn.opacity(0.45))
+            .when_some(ext.icon.clone(), |btn, icon| {
+                btn.child(img(icon).size(px(15.0)).object_fit(ObjectFit::Contain))
+            })
+            .when(ext.icon.is_none(), |btn| {
+                btn.text_size(px(meta_font_size(theme).max(9.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(theme.accent))
+                    .child(monogram_letter(&ext.display_name).to_string())
+            })
+            .when(!ext.badge_text.is_empty(), |btn| {
+                btn.child(
+                    div()
+                        .absolute()
+                        .bottom(px(-2.0))
+                        .right(px(-3.0))
+                        .px(px(2.0))
+                        .rounded(px(3.0))
+                        .bg(color(badge_bg))
+                        .text_size(px(8.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color(badge_fg))
+                        .child(ext.badge_text.clone()),
+                )
+            })
+    });
+
     let border_col = color(theme.frame_border);
     div()
         .id(match position {
@@ -486,6 +550,16 @@ pub fn render_statusbar<S: 'static>(
         .child(mode_pill)
         .child(main)
         .children(right_chips)
+        .when(!extension_actions.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.0))
+                    .children(ext_buttons),
+            )
+        })
         .into_any_element()
 }
 

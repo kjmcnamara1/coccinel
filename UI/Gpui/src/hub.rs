@@ -36,9 +36,9 @@ use crate::types::{GpuInfo, ViewId};
 use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
 pub use messages::{
-    Cursor, DialogsEvent, Download, DownloadStatus, HubEvent, InteractionEvent, OmniboxEvent, Opening, Origin,
-    PageBridgeEvent, PermissionRequest, Request, RoutedEvent, SelectItem, SelectMenu, SelectOption, SelectedFile,
-    TRANSITION_OMNIBOX, TabsEvent, ViewEvent, interaction,
+    Cursor, DialogsEvent, Download, DownloadStatus, ExtensionAction, ExtensionsEvent, HubEvent, InteractionEvent,
+    OmniboxEvent, Opening, Origin, PageBridgeEvent, PermissionRequest, Request, RoutedEvent, SelectItem, SelectMenu,
+    SelectOption, SelectedFile, TRANSITION_OMNIBOX, TabsEvent, ViewEvent, interaction,
 };
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));

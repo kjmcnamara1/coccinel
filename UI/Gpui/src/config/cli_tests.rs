@@ -82,6 +82,20 @@ fn target_rejects_unknown_and_missing_values() {
 }
 
 #[test]
+fn app_flag_accepts_inline_and_separate_urls() {
+    assert_eq!(
+        parse(&["--app=https://chatgpt.com/"]).app_url.as_deref(),
+        Some("https://chatgpt.com/")
+    );
+    assert_eq!(
+        parse(&["--app", "https://mail.proton.me/"]).app_url.as_deref(),
+        Some("https://mail.proton.me/")
+    );
+    assert!(CliOptions::parse_args(["--app="]).is_err());
+    assert!(CliOptions::parse_args(["--app"]).is_err());
+}
+
+#[test]
 fn colon_arguments_become_commands_in_order() {
     let options = parse(&[":open https://a.test", ":set tabs.width 300"]);
     assert_eq!(

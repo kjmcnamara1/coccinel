@@ -1150,6 +1150,18 @@ fn build_settings() -> Vec<SettingMeta> {
             "Ordered list of widgets displayed in the statusbar.",
         ),
         // Tabs
+        meta_bool(
+            "tabs.autoshow",
+            false,
+            "Automatically reveal a hidden tab bar on focus or when the pointer nears the window edge.",
+        ),
+        meta_int(
+            "tabs.autoshow_edge_px",
+            12,
+            Some(2),
+            Some(100),
+            "Distance in pixels from the tab bar edge that triggers autoshow on hover.",
+        ),
         meta_enum(
             "tabs.close_mouse_button",
             &["right", "middle", "none"],
@@ -1161,6 +1173,11 @@ fn build_settings() -> Vec<SettingMeta> {
             &["new-tab", "close-current", "close-last", "ignore"],
             "new-tab",
             "Action when clicking the close button on empty tab bar space.",
+        ),
+        meta_bool(
+            "tabs.collapsed",
+            false,
+            "Start with the vertical tab bar collapsed into an icon rail.",
         ),
         meta_enum(
             "tabs.favicons.show",

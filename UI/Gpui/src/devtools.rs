@@ -170,6 +170,12 @@ pub struct ConsoleLine {
 pub enum Effect {
     /// Hide what this selector matches on the site of the page.
     Hide(String),
+    /// The JSON result or error message for a Lua `rt.page.eval` request.
+    EvalResult {
+        request_id: u64,
+        value_json: Option<String>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +211,8 @@ pub struct Session {
     page_style: Option<String>,
     pending: HashMap<String, VecDeque<Ask>>,
     waiting: Vec<(Then, i64)>,
+    waiting_evals: Vec<(u64, String)>,
+    pending_evals: VecDeque<Option<u64>>,
     outbox: Vec<(String, &'static str, Value)>,
     pub nodes: HashMap<String, Node>,
     pub root: Option<String>,
@@ -306,7 +314,20 @@ impl Session {
             level: ConsoleLevel::Input,
             text: source.to_owned(),
         });
+        self.pending_evals.push_back(None);
         self.ask(&console, "evaluateJSAsync", json!({ "text": source }), Ask::Ignore);
+    }
+
+    /// Evaluates a JavaScript expression for a Lua `rt.page.eval` request, returning JSON via `Effect::EvalResult`.
+    pub fn evaluate_for_request(&mut self, request_id: u64, source: &str) {
+        let Some(console) = self.console.clone().filter(|_| self.is_ready()) else {
+            self.waiting_evals.push((request_id, source.to_owned()));
+            return;
+        };
+        let wrapped =
+            format!("JSON.stringify((() => {{ const __v = ({source}); return __v === undefined ? null : __v; }})())");
+        self.pending_evals.push_back(Some(request_id));
+        self.ask(&console, "evaluateJSAsync", json!({ "text": wrapped }), Ask::Ignore);
     }
 
     /// The rows of the DOM tree that show, with their depth.
@@ -338,7 +359,7 @@ impl Session {
             return effects;
         }
         if let Some(kind) = packet["type"].as_str() {
-            self.handle_event(kind, packet);
+            self.handle_event(kind, packet, &mut effects);
             return effects;
         }
         let from = text(&packet["from"]);
@@ -488,7 +509,7 @@ impl Session {
         effects
     }
 
-    fn handle_event(&mut self, kind: &str, packet: &Value) {
+    fn handle_event(&mut self, kind: &str, packet: &Value, effects: &mut Vec<Effect>) {
         match kind {
             // A new document: the old tree is gone.
             "target-available-form" => {
@@ -516,6 +537,29 @@ impl Session {
                 }
             }
             "evaluationResult" => {
+                if let Some(request_id) = self.pending_evals.pop_front().flatten() {
+                    if let Some(message) = packet["exceptionMessage"].as_str() {
+                        effects.push(Effect::EvalResult {
+                            request_id,
+                            value_json: None,
+                            error: Some(message.to_owned()),
+                        });
+                    } else {
+                        let value_json = match &packet["result"] {
+                            Value::String(s) => s.clone(),
+                            Value::Object(map) if map.get("type").and_then(Value::as_str) == Some("undefined") => {
+                                "null".to_owned()
+                            }
+                            other => other.to_string(),
+                        };
+                        effects.push(Effect::EvalResult {
+                            request_id,
+                            value_json: Some(value_json),
+                            error: None,
+                        });
+                    }
+                    return;
+                }
                 let (level, text) = match packet["exceptionMessage"].as_str() {
                     Some(message) => (ConsoleLevel::Error, message.to_owned()),
                     None => (ConsoleLevel::Result, describe(&packet["result"])),
@@ -568,6 +612,9 @@ impl Session {
         if self.is_ready() {
             for (then, node_id) in std::mem::take(&mut self.waiting) {
                 self.find(then, node_id);
+            }
+            for (request_id, source) in std::mem::take(&mut self.waiting_evals) {
+                self.evaluate_for_request(request_id, &source);
             }
         }
     }
@@ -768,6 +815,50 @@ mod tests {
         assert_eq!(
             describe(&json!({ "type": "object", "class": "HTMLDivElement" })),
             "HTMLDivElement"
+        );
+    }
+
+    #[test]
+    fn evaluate_for_request_returns_json_and_errors_without_polluting_console() {
+        let mut session = ready_session();
+        session.evaluate_for_request(7, "1 + 2");
+        session.evaluate("console_expr");
+        session.evaluate_for_request(8, "boom()");
+        let effects_1 = session.handle(&json!({
+            "type": "evaluationResult",
+            "from": "console",
+            "result": "3",
+            "exceptionMessage": null
+        }));
+        assert_eq!(
+            effects_1,
+            vec![Effect::EvalResult {
+                request_id: 7,
+                value_json: Some("3".to_owned()),
+                error: None,
+            }]
+        );
+        let effects_2 = session.handle(&json!({
+            "type": "evaluationResult",
+            "from": "console",
+            "result": 99,
+            "exceptionMessage": null
+        }));
+        assert!(effects_2.is_empty());
+        assert_eq!(session.console_lines.last().unwrap().text, "99");
+        let effects_3 = session.handle(&json!({
+            "type": "evaluationResult",
+            "from": "console",
+            "result": null,
+            "exceptionMessage": "ReferenceError: boom is not defined"
+        }));
+        assert_eq!(
+            effects_3,
+            vec![Effect::EvalResult {
+                request_id: 8,
+                value_json: None,
+                error: Some("ReferenceError: boom is not defined".to_owned()),
+            }]
         );
     }
 
