@@ -51,7 +51,8 @@ use crate::ui::chrome::{
 };
 use crate::ui::keys::{
     CommandConfirm, CommandDismiss, CommandHistoryNext, CommandHistoryPrev, CommandNext, CommandPrev,
-    CommandToggleMark, Confirm, Dismiss, InputConfirm, InputDismiss, Next, Previous, ToggleCompact,
+    CommandToggleMark, Confirm, Dismiss, FilterClose, FilterDone, InputConfirm, InputDismiss, Next, Previous,
+    ToggleCompact,
 };
 use crate::ui::text_field::TextField;
 
@@ -329,11 +330,6 @@ pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptio
 
 /// Resolves a user-supplied open target using configured search engines, `url.auto_search`, and `input`.
 /// Splits a command line text into its sigil (`:`, `/` or `?`, `:` if missing) and the text after it.
-pub(super) fn is_settings_url(url: &str) -> bool {
-    let url = url.trim().to_ascii_lowercase();
-    matches!(url.strip_prefix("about:settings"), Some("" | "/")) || url.starts_with("about:settings#")
-}
-
 fn split_command_sigil(text: &str) -> (&str, &str) {
     match text.chars().next() {
         Some(sigil @ (':' | '/' | '?')) => text.split_at(sigil.len_utf8()),
@@ -447,6 +443,8 @@ pub(super) struct RiptideState {
     input_field: Option<Entity<TextField>>,
     file_picker: Option<FilePickerOverlay>,
     builtin_view: Option<BuiltinViewState>,
+    builtin_filter: Option<Entity<TextField>>,
+    _builtin_filter_sub: Option<Subscription>,
 
     active_scroll_steps: Vec<(Instant, ViewId, MouseEvent)>,
     forwarded_keys: HashSet<String>,
@@ -499,6 +497,8 @@ impl RiptideState {
             input_field: None,
             file_picker: None,
             builtin_view: None,
+            builtin_filter: None,
+            _builtin_filter_sub: None,
             active_scroll_steps: Vec::new(),
             forwarded_keys: HashSet::new(),
             last_url: String::new(),
@@ -675,6 +675,8 @@ impl Shell {
         .on_action(cx.listener(|shell, _: &CommandHistoryNext, _, cx| shell.step_command_history(false, cx)))
         .on_action(cx.listener(|shell, _: &InputConfirm, window, cx| shell.submit_input_overlay(window, cx)))
         .on_action(cx.listener(|shell, _: &InputDismiss, window, cx| shell.dismiss_prompt_overlay(window, cx)))
+        .on_action(cx.listener(|shell, _: &FilterClose, window, cx| shell.close_builtin_view(window, cx)))
+        .on_action(cx.listener(|shell, _: &FilterDone, window, cx| shell.focus_pane(shell.active, window, cx)))
         .on_action(cx.listener(|shell, _: &Previous, _, cx| {
             if shell.omnibox_has_keyboard() {
                 shell.move_suggestion(-1, cx);
@@ -1138,9 +1140,14 @@ impl Shell {
     ) -> bool {
         let key = event.keystroke.key.as_str();
         if self.riptide.builtin_view.is_some() {
-            if key == "escape" || key == "q" {
-                self.riptide.builtin_view = None;
-                self.focus_pane(self.active, window, cx);
+            match key {
+                "escape" | "q" => self.close_builtin_view(window, cx),
+                "/" | "i" => {
+                    if let Some(field) = &self.riptide.builtin_filter {
+                        window.focus(&field.read(cx).focus.clone(), cx);
+                    }
+                }
+                _ => {}
             }
             return true;
         }
@@ -1781,7 +1788,7 @@ impl Shell {
 
     fn open_url_with_target(&mut self, url: &str, target: OpenTarget, window: &mut Window, cx: &mut Context<Self>) {
         match target {
-            _ if self.open_if_settings_url(url, window, cx) => {}
+            _ if self.open_if_builtin_url(url, window, cx) => {}
             OpenTarget::Current => {
                 self.with_active_view(|hub, view| {
                     hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
@@ -3879,13 +3886,14 @@ impl Shell {
         self.focus_pane(self.active, window, cx);
     }
 
-    /// Coccinel has its own settings, so the address that Ladybird serves its settings page at opens them instead.
-    pub(super) fn open_if_settings_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let is_settings = is_settings_url(url);
-        if is_settings {
-            self.open_builtin_view(BuiltinView::Settings, window, cx);
+    /// The browser draws its own settings, history, bookmarks and downloads, so the addresses of Ladybird's pages
+    /// for them open those instead.
+    pub(super) fn open_if_builtin_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let view = BuiltinView::for_url(url);
+        if let Some(view) = view {
+            self.open_builtin_view(view, window, cx);
         }
-        is_settings
+        view.is_some()
     }
 
     fn open_builtin_view(&mut self, active: BuiltinView, window: &mut Window, cx: &mut Context<Self>) {
@@ -3925,7 +3933,7 @@ impl Shell {
                         .get(meta.name)
                         .map(|val| val.to_display_string())
                         .unwrap_or_default();
-                    let default_value = format!("{:?}", meta.default);
+                    let default_value = meta.default.to_display_string();
                     ChromeSettingEntry {
                         group: meta.name.split('.').next().unwrap_or("general").to_owned(),
                         name: meta.name.to_owned(),
@@ -3961,8 +3969,34 @@ impl Shell {
             settings,
             plugins,
             messages,
+            links: self.builtin_links(active),
         });
+        let field = match &self.riptide.builtin_filter {
+            Some(field) => {
+                field.update(cx, |field, cx| field.set_text(String::new(), 0..0, cx));
+                field.clone()
+            }
+            None => {
+                let field = cx.new(|cx| {
+                    let mut field = TextField::new(String::new(), cx);
+                    field.placeholder = "Filter";
+                    field
+                });
+                self.riptide._builtin_filter_sub = Some(cx.observe(&field, |_, _, cx| cx.notify()));
+                self.riptide.builtin_filter = Some(field.clone());
+                field
+            }
+        };
+        window.focus(&field.read(cx).focus.clone(), cx);
         self.sync_views(window);
+        cx.notify();
+    }
+
+    fn close_builtin_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.riptide.builtin_view = None;
+        self.riptide.builtin_filter = None;
+        self.riptide._builtin_filter_sub = None;
+        self.focus_pane(self.active, window, cx);
         cx.notify();
     }
 
@@ -4112,10 +4146,7 @@ impl Shell {
             ChromeAction::ConfirmFilePicker { id } => self.confirm_file_picker(id, window, cx),
             ChromeAction::DismissPrompt => self.dismiss_prompt_overlay(window, cx),
             ChromeAction::OpenBuiltinView(view) => self.open_builtin_view(view, window, cx),
-            ChromeAction::CloseBuiltinView => {
-                self.riptide.builtin_view = None;
-                self.focus_pane(self.active, window, cx);
-            }
+            ChromeAction::CloseBuiltinView => self.close_builtin_view(window, cx),
             ChromeAction::TogglePlugin(name) => {
                 let res = self.riptide.app.borrow_mut().lua.reload_plugin(&name);
                 match res {
@@ -4123,6 +4154,10 @@ impl Shell {
                     Err(error) => self.push_status_message(MessageLevel::Error, "plugins", error.to_string()),
                 }
                 self.open_builtin_view(BuiltinView::Plugins, window, cx);
+            }
+            ChromeAction::OpenUrl(url) => {
+                self.close_builtin_view(window, cx);
+                self.open_url_with_target(&url, OpenTarget::Current, window, cx);
             }
             ChromeAction::ClearMessages => {
                 self.execute_browser_command(BrowserCommand::ClearMessages, window, cx);
@@ -4354,7 +4389,7 @@ impl Shell {
             load_progress: None,
             is_loading: active_state.as_ref().is_some_and(|state| state.is_loading),
             clock_override: None,
-            tz_offset_secs: 0,
+            tz_offset_secs: None,
             lua_widgets,
         };
 
@@ -4418,6 +4453,7 @@ impl Shell {
             input_field: self.riptide.input_field.clone(),
             file_picker: self.riptide.file_picker.clone(),
             builtin_view: self.riptide.builtin_view.clone(),
+            builtin_filter: self.riptide.builtin_filter.clone(),
         }
     }
 }

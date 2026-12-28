@@ -52,8 +52,7 @@ fn is_dark_color(color: u32) -> bool {
     luma < 128_000
 }
 
-fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> ResolvedTheme {
-    let overlay_tint = if is_dark { 0xffff_ff00 } else { 0x0000_0000 };
+pub(crate) fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> ResolvedTheme {
     let text_on_accent = if is_dark_color(palette.accent) {
         0xffff_ffff
     } else {
@@ -94,37 +93,37 @@ fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> ResolvedThe
 
         window_bg: palette.base,
         page_bg: mix_rgb(palette.base, palette.surface, 1, 2),
-        frame_border: rgba_with_alpha(overlay_tint, if is_dark { 0x1a } else { 0x1e }),
-        split_divider: palette.base,
+        frame_border: palette.surface2,
+        split_divider: palette.surface2,
         split_active_border: rgba_with_alpha(palette.accent, 0xaa),
         scrim: if is_dark { 0x0000_0055 } else { 0x0000_0030 },
 
-        tab_bar_bg: mix_rgb(palette.base, palette.surface, 1, 3),
+        tab_bar_bg: palette.surface,
         tab_bg: 0x0000_0000,
-        tab_even_bg: rgba_with_alpha(overlay_tint, if is_dark { 0x06 } else { 0x08 }),
-        tab_fg: mix_rgb(palette.muted, palette.fg, 2, 5),
-        tab_hover_bg: rgba_with_alpha(overlay_tint, if is_dark { 0x10 } else { 0x12 }),
-        tab_selected_bg: palette.surface2,
+        tab_even_bg: 0x0000_0000,
+        tab_fg: palette.muted,
+        tab_hover_bg: palette.surface2,
+        tab_selected_bg: palette.surface3,
         tab_selected_fg: palette.fg,
         tab_selected_accent: palette.accent,
-        tab_pinned_bg: palette.surface,
+        tab_pinned_bg: palette.surface2,
         tab_pinned_fg: palette.fg,
         tab_indicator_start: palette.accent,
         tab_indicator_error: palette.red,
 
         toolbar_bg: palette.surface,
-        field_bg: rgba_with_alpha(overlay_tint, if is_dark { 0x0d } else { 0x0b }),
-        field_border: rgba_with_alpha(overlay_tint, if is_dark { 0x16 } else { 0x1c }),
-        field_focus_border: rgba_with_alpha(palette.accent, 0xcc),
+        field_bg: palette.base,
+        field_border: palette.surface2,
+        field_focus_border: palette.accent,
         text: palette.fg,
         muted: palette.muted,
         icon: mix_rgb(palette.muted, palette.fg, 3, 5),
         disabled: mix_rgb(palette.surface3, palette.muted, 2, 5),
-        hover: rgba_with_alpha(overlay_tint, 0x12),
+        hover: palette.surface2,
         accent: palette.accent,
         accent_soft: rgba_with_alpha(palette.accent, 0x29),
 
-        status_normal_bg: palette.surface,
+        status_normal_bg: palette.surface2,
         status_normal_fg: palette.fg,
         status_insert_bg: palette.green,
         status_insert_fg: text_on_insert,
@@ -150,17 +149,17 @@ fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> ResolvedThe
         msg_error_bg: mix_rgb(palette.surface, palette.red, 2, 10),
         msg_error_fg: palette.red,
 
-        overlay_bg: rgba_with_alpha(palette.surface, 0xee),
-        overlay_border: rgba_with_alpha(overlay_tint, if is_dark { 0x22 } else { 0x24 }),
+        overlay_bg: palette.surface,
+        overlay_border: palette.surface3,
         completion_bg: palette.surface,
-        completion_odd_bg: mix_rgb(palette.surface, palette.surface2, 1, 2),
+        completion_odd_bg: palette.surface,
         completion_fg: palette.fg,
         completion_desc_fg: palette.muted,
         completion_match_fg: palette.accent,
-        completion_category_bg: palette.surface2,
-        completion_category_fg: palette.fg,
-        completion_selected_bg: mix_rgb(palette.surface3, palette.accent, 3, 10),
-        completion_selected_fg: if is_dark { 0xffff_ffff } else { palette.fg },
+        completion_category_bg: palette.surface,
+        completion_category_fg: palette.muted,
+        completion_selected_bg: palette.surface3,
+        completion_selected_fg: palette.fg,
 
         hint_bg: rgba_with_alpha(palette.yellow, 0xf2),
         hint_fg: text_on_hint,
@@ -169,8 +168,8 @@ fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> ResolvedThe
 
         prompt_bg: palette.surface2,
         prompt_fg: palette.fg,
-        prompt_border: rgba_with_alpha(overlay_tint, 0x26),
-        prompt_key_bg: palette.surface3,
+        prompt_border: palette.surface3,
+        prompt_key_bg: palette.surface2,
         keyhint_suffix_fg: palette.accent,
 
         caret_cursor: palette.accent,
@@ -178,10 +177,10 @@ fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> ResolvedThe
 
         font_family: "sans-serif".to_owned(),
         font_size: 13.0,
-        tab_radius: 9.0,
-        overlay_radius: 14.0,
+        tab_radius: 4.0,
+        overlay_radius: 6.0,
         hint_radius: 4.0,
-        page_inset: 6.0,
+        page_inset: 0.0,
     }
 }
 
@@ -193,19 +192,20 @@ pub fn builtin_theme(name: &str) -> Option<ResolvedTheme> {
         "coccinel-light" => Some(from_palette(
             "coccinel-light",
             false,
+            // Zed's One Light.
             ThemePalette {
-                base: 0xf4f6_faff,
-                surface: 0xffff_ffff,
-                surface2: 0xe9ed_f5ff,
-                surface3: 0xd9e0_ecff,
-                fg: 0x1e24_30ff,
-                muted: 0x5c66_7aff,
-                accent: 0x2f68_d8ff,
-                yellow: 0xb779_1fff,
-                red: 0xc530_30ff,
-                green: 0x2f85_5aff,
-                blue: 0x2b6c_b0ff,
-                orange: 0xc056_21ff,
+                base: 0xfafa_faff,
+                surface: 0xebeb_ecff,
+                surface2: 0xdfdf_e0ff,
+                surface3: 0xc9c9_caff,
+                fg: 0x2425_29ff,
+                muted: 0x5858_5aff,
+                accent: 0x5c78_e2ff,
+                yellow: 0xa488_19ff,
+                red: 0xd361_51ff,
+                green: 0x669f_59ff,
+                blue: 0x5c78_e2ff,
+                orange: 0xad6e_25ff,
             },
         )),
         "nord" => Some(from_palette(

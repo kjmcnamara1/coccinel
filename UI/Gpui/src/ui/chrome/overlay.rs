@@ -103,7 +103,7 @@ pub fn render_command_overlay<S: 'static>(
 ) -> AnyElement {
     let font_ui = ui_font_size(theme);
     let font_meta = meta_font_size(theme);
-    let radius = theme.overlay_radius.max(10.0);
+    let radius = theme.overlay_radius;
     let width = width_px.clamp(360.0, 960.0);
     let max_rows = overlay.max_visible_rows.max(1);
     let visible_count = overlay.items.len().min(max_rows);
@@ -112,15 +112,7 @@ pub fn render_command_overlay<S: 'static>(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(24.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .bg(color_with_alpha(theme.accent, 0.2))
-        .border_1()
-        .border_color(color_with_alpha(theme.accent, 0.45))
-        .text_size(px(font_meta))
-        .font_weight(FontWeight::BOLD)
-        .text_color(color(theme.accent))
+        .text_color(color(theme.muted))
         .child(if overlay.prefix.is_empty() {
             ":".to_owned()
         } else {
@@ -222,9 +214,9 @@ pub fn render_command_overlay<S: 'static>(
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
-                .h(px(30.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(4.0))
                 .bg(row_bg)
                 .when(!is_selected, |row| row.hover(|style| style.bg(color(theme.hover))))
                 .on_click(cx.listener(move |state, _, window, cx| {
@@ -303,9 +295,10 @@ pub fn render_command_overlay<S: 'static>(
             .border_t_1()
             .border_color(color_with_alpha(theme.frame_border, 0.6))
             .text_size(px(font_meta - 0.5))
+            .gap(px(12.0))
             .text_color(color(theme.muted))
-            .child(hint.clone())
-            .child("↑↓ navigate · Enter confirm · Esc dismiss")
+            .child(div().min_w_0().truncate().child(hint.clone()))
+            .child(div().flex_none().child("Enter to confirm, Esc to close"))
     });
 
     let card = div()
@@ -319,11 +312,7 @@ pub fn render_command_overlay<S: 'static>(
             px(width)
         })
         .max_w_full()
-        .rounded(px(if position == OverlayPosition::Docked {
-            (radius - 4.0).max(8.0)
-        } else {
-            radius
-        }))
+        .rounded(px(radius))
         .border_1()
         .border_color(color(theme.overlay_border))
         .bg(color(theme.overlay_bg))

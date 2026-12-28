@@ -249,7 +249,12 @@ fn complete_open(query: &str, data: &CompletionData, config: &dyn ConfigAccess, 
                     let item = CompletionItem {
                         category: "Search Engines".to_owned(),
                         label: engine.shortcut.clone(),
-                        detail: engine.name.clone(),
+                        // An engine without a name of its own is named by its keyword already.
+                        detail: if engine.name == engine.shortcut {
+                            engine.url_template.clone()
+                        } else {
+                            engine.name.clone()
+                        },
                         value: engine.shortcut.clone(),
                         timestamp: None,
                         marked: false,

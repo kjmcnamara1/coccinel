@@ -28,7 +28,9 @@ actions!(
         CommandHistoryPrev,
         CommandHistoryNext,
         InputConfirm,
-        InputDismiss
+        InputDismiss,
+        FilterDone,
+        FilterClose
     ]
 );
 
@@ -49,6 +51,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     let location = Some("LocationField");
     let command = Some("CommandOverlay");
     let input = Some("InputOverlay");
+    let filter = Some("BuiltinFilter");
     cx.bind_keys([
         // Non-conflicting browser shortcuts disabled in Passthrough mode.
         KeyBinding::new("ctrl-shift-p", TogglePalette, browser),
@@ -127,5 +130,18 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", Paste, input),
         KeyBinding::new("enter", InputConfirm, input),
         KeyBinding::new("escape", InputDismiss, input),
+        // The filter of the built-in views.
+        KeyBinding::new("backspace", Backspace, filter),
+        KeyBinding::new("delete", Delete, filter),
+        KeyBinding::new("left", Left, filter),
+        KeyBinding::new("right", Right, filter),
+        KeyBinding::new("home", Home, filter),
+        KeyBinding::new("end", End, filter),
+        KeyBinding::new("ctrl-a", SelectAll, filter),
+        KeyBinding::new("ctrl-c", Copy, filter),
+        KeyBinding::new("ctrl-x", Cut, filter),
+        KeyBinding::new("ctrl-v", Paste, filter),
+        KeyBinding::new("enter", FilterDone, filter),
+        KeyBinding::new("escape", FilterClose, filter),
     ]);
 }

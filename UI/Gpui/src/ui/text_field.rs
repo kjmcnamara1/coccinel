@@ -44,6 +44,8 @@ pub(super) struct TextField {
     pub(super) placeholder: &'static str,
     /// Shows a bullet for each character, for passwords.
     pub(super) is_masked: bool,
+    /// Fills its parent with no background, for fields inside bars.
+    pub(super) is_bare: bool,
     selection: Range<usize>,
     marked: Option<Range<usize>>,
     /// The line as it was painted last, and where.
@@ -59,6 +61,7 @@ impl TextField {
             text,
             placeholder: "Search, enter an address or run a command",
             is_masked: false,
+            is_bare: false,
             marked: None,
             layout: None,
         }
@@ -209,10 +212,10 @@ impl Render for TextField {
         div()
             .track_focus(&self.focus)
             .flex_none()
-            .h(px(32.0))
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .bg(rgba(FIELD))
+            .when(self.is_bare, |field| field.h_full())
+            .when(!self.is_bare, |field| {
+                field.h(px(28.0)).px(px(8.0)).rounded(px(4.0)).bg(rgba(FIELD))
+            })
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))

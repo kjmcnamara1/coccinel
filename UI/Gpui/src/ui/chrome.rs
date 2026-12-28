@@ -40,7 +40,8 @@ use crate::ui::text_field::TextField;
 use crate::ui::theme::{color, effective_page_inset, ui_font_size};
 
 pub use builtin_views::{
-    BuiltinView, BuiltinViewState, HelpCommandEntry, KeyBindingEntry, LogMessageEntry, PluginEntry, SettingEntry,
+    BuiltinView, BuiltinViewState, HelpCommandEntry, KeyBindingEntry, LinkEntry, LogMessageEntry, PluginEntry,
+    SettingEntry,
 };
 pub use favicon::{convert_favicon_to_render_image, monogram_letter};
 pub use hints_overlay::split_hint_label;
@@ -55,8 +56,8 @@ pub use splits::{
     leaf_count, replace_view, resize_pane, split_pane,
 };
 pub use statusbar::{
-    RenderedWidget, StatusbarData, WidgetTone, format_unix_timestamp, mode_pill_label, resolve_statusbar_widgets,
-    should_show_statusbar,
+    RenderedWidget, StatusbarData, WidgetTone, format_local_timestamp, format_unix_timestamp, local_utc_offset_secs,
+    mode_pill_label, resolve_statusbar_widgets, should_show_statusbar,
 };
 
 /// Shared callback wrapper invoked by interactive chrome controls.
@@ -149,6 +150,7 @@ pub struct ChromeModel {
     pub input_field: Option<Entity<TextField>>,
     pub file_picker: Option<FilePickerOverlay>,
     pub builtin_view: Option<BuiltinViewState>,
+    pub builtin_filter: Option<Entity<TextField>>,
 }
 
 /// User interactions emitted by chrome widgets and overlays.
@@ -189,6 +191,7 @@ pub enum ChromeAction {
     CloseBuiltinView,
     TogglePlugin(String),
     ClearMessages,
+    OpenUrl(String),
 }
 
 /// Renders the full chrome shell with an action callback that does not require `&mut S`.
@@ -222,12 +225,14 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         model.config.is_switching_tabs,
         model.config.is_fullscreen,
     );
-    let show_status = should_show_statusbar(
-        model.config.statusbar_show,
-        model.mode,
-        model.statusbar.status_message.is_some(),
-        model.config.is_fullscreen,
-    );
+    // The address is edited in the status bar, so it shows while that happens.
+    let show_status = model.location_field.is_some()
+        || should_show_statusbar(
+            model.config.statusbar_show,
+            model.mode,
+            model.statusbar.status_message.is_some(),
+            model.config.is_fullscreen,
+        );
     let inset = effective_page_inset(theme, model.config.compact || !show_tabs, model.config.is_fullscreen);
 
     let mut active_pane_overlays = Vec::new();
@@ -262,7 +267,10 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             // No shadow either: it would darken the clear page area.
             el.border_1().border_color(color(theme.frame_border))
         })
-        .child(split_area);
+        .child(split_area)
+        .children(model.builtin_view.as_ref().map(|view| {
+            builtin_views::render_builtin_view(view, model.builtin_filter.as_ref(), theme, cx, &action_handler)
+        }));
 
     let left_panels: Vec<AnyElement> = model
         .panels
@@ -330,7 +338,13 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             StatusbarPosition::Top,
             &model.config.statusbar_widgets,
             &model.statusbar,
+            model
+                .location_field
+                .as_ref()
+                .map(|field| (field, model.location_bounds.clone())),
             theme,
+            cx,
+            &action_handler,
         )
     });
     let bottom_status = (show_status && model.config.statusbar_position == StatusbarPosition::Bottom).then(|| {
@@ -340,7 +354,13 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             StatusbarPosition::Bottom,
             &model.config.statusbar_widgets,
             &model.statusbar,
+            model
+                .location_field
+                .as_ref()
+                .map(|field| (field, model.location_bounds.clone())),
             theme,
+            cx,
+            &action_handler,
         )
     });
 
@@ -386,10 +406,6 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             &action_handler,
         )
     });
-    let builtin_overlay = model
-        .builtin_view
-        .as_ref()
-        .map(|view| builtin_views::render_builtin_view(view, theme, cx, &action_handler));
 
     div()
         .relative()
@@ -412,5 +428,4 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .children(input_overlay)
         .children(file_picker_overlay)
         .children(cmd_overlay)
-        .children(builtin_overlay)
 }

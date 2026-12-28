@@ -20,8 +20,8 @@ use super::splits::{
     leaf_count, resize_pane, split_pane,
 };
 use super::statusbar::{
-    RenderedWidget, StatusbarData, WidgetTone, format_unix_timestamp, mode_pill_label, resolve_statusbar_widgets,
-    should_show_statusbar,
+    RenderedWidget, StatusbarData, WidgetTone, format_local_timestamp, format_unix_timestamp, local_utc_offset_secs,
+    mode_pill_label, resolve_statusbar_widgets, should_show_statusbar,
 };
 use super::{ChromeConfig, ChromeModel};
 use crate::contract::{
@@ -64,6 +64,7 @@ fn model(workspaces: Vec<WorkspaceInfo>, active_workspace_id: Option<u64>) -> Ch
         tabs: Vec::new(),
         favicon_cache: BTreeMap::new(),
         location_field: None,
+        builtin_filter: None,
         location_bounds: None,
         split_root: SplitNode::Leaf(1),
         active_view: 1,
@@ -732,4 +733,14 @@ fn monogram_falls_back_to_a_dot() {
     assert_eq!(monogram_letter("  — ?"), "•");
     assert_eq!(monogram_letter("ßeta"), "SS");
     assert_eq!(monogram_letter("9gag"), "9");
+}
+
+#[test]
+fn local_timestamps_follow_the_system_time_zone() {
+    let now = 1_798_416_000;
+    let offset = local_utc_offset_secs(now);
+    assert_eq!(
+        format_local_timestamp(now, "%H:%M"),
+        format_unix_timestamp(now + offset, "%H:%M")
+    );
 }

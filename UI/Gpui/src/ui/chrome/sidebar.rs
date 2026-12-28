@@ -226,206 +226,6 @@ pub fn active_workspace_info(model: &ChromeModel) -> Option<&WorkspaceInfo> {
     model.workspaces.iter().find(|ws| ws.id == id)
 }
 
-/// Renders the shared frosted URL / omnibox pill used in both the expanded sidebar and topbar.
-pub fn render_url_pill<S: 'static>(
-    model: &ChromeModel,
-    accent: u32,
-    cx: &Context<S>,
-    on_action: &ActionHandler<S>,
-) -> AnyElement {
-    let theme = &model.config.theme;
-    let font_ui = ui_font_size(theme);
-    let font_meta = meta_font_size(theme);
-    let radius = theme.tab_radius.max(6.0);
-
-    if let Some(field) = &model.location_field {
-        let bounds_cell = model.location_bounds.clone();
-        return div()
-            .id("chrome-url-pill-editing")
-            .key_context("LocationField")
-            .relative()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .h(px(32.0))
-            .px(px(6.0))
-            .rounded(px(radius))
-            .bg(color(theme.field_bg))
-            .border_1()
-            .border_color(color(theme.field_focus_border))
-            .children(bounds_cell.map(|cell| {
-                gpui::canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| ())
-                    .absolute()
-                    .size_full()
-            }))
-            .child(div().flex_1().min_w_0().child(field.clone()))
-            .into_any_element();
-    }
-
-    let active_tab = model.tabs.iter().find(|tab| tab.is_active);
-    let url = active_tab
-        .map(|tab| tab.url.as_str())
-        .unwrap_or(model.statusbar.active_url.as_str());
-    let has_error = active_tab.is_some_and(|tab| tab.has_error) || model.statusbar.has_error;
-    let blocked_count = active_tab.map_or(model.statusbar.blocked_count, |tab| tab.blocked_count);
-    let zoom_percent = active_tab.map_or(model.statusbar.zoom_percent, |tab| tab.zoom_percent);
-
-    let security_glyph = if has_error {
-        "!"
-    } else if url.starts_with("https://") {
-        "🔒"
-    } else if url.starts_with("http://") {
-        "○"
-    } else {
-        "◇"
-    };
-    let security_color = url_color(theme, url, has_error);
-
-    let url_display = if url.trim().is_empty() || url == "about:blank" {
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_size(px(font_ui - 0.5))
-            .text_color(color(theme.muted))
-            .child("Search or enter address")
-    } else {
-        let (_scheme, host, rest) = split_url_parts(url);
-        let host_text = if host.is_empty() { url } else { host };
-        let path_text = if host.is_empty() { "" } else { rest };
-        div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_size(px(font_ui - 0.5))
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(theme.text))
-                    .child(host_text.to_owned()),
-            )
-            .when(!path_text.is_empty() && path_text != "/", |el| {
-                el.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(color(theme.muted))
-                        .child(path_text.to_owned()),
-                )
-            })
-    };
-
-    let click_url = on_action.clone();
-    let click_adblock = on_action.clone();
-    let click_dark = on_action.clone();
-    let click_zoom = on_action.clone();
-
-    div()
-        .id("chrome-url-pill")
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .gap(px(6.0))
-        .h(px(32.0))
-        .px(px(9.0))
-        .rounded(px(radius))
-        .bg(color(theme.field_bg))
-        .border_1()
-        .border_color(color(theme.field_border))
-        .hover(|style| {
-            style
-                .bg(blend_colors(theme.field_bg, theme.hover, 0.7))
-                .border_color(color_with_alpha(accent, 0.45))
-        })
-        .on_click(cx.listener(move |state, _, window, cx| {
-            click_url(state, ChromeAction::EditLocation, window, cx);
-        }))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(font_meta))
-                .text_color(security_color)
-                .child(security_glyph),
-        )
-        .child(url_display)
-        .when(blocked_count > 0, |el| {
-            el.child(
-                div()
-                    .id("url-adblock-chip")
-                    .flex_none()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(5.0))
-                    .bg(color_with_alpha(
-                        if model.adblock_enabled {
-                            theme.status_url_https
-                        } else {
-                            theme.muted
-                        },
-                        0.16,
-                    ))
-                    .text_size(px(font_meta - 1.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color(if model.adblock_enabled {
-                        theme.status_url_https
-                    } else {
-                        theme.muted
-                    }))
-                    .child(format!("🛡 {blocked_count}"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |state, _, window, cx| {
-                        cx.stop_propagation();
-                        click_adblock(state, ChromeAction::ToggleAdblock, window, cx);
-                    })),
-            )
-        })
-        .when(model.force_dark, |el| {
-            el.child(
-                div()
-                    .id("url-dark-chip")
-                    .flex_none()
-                    .px(px(4.0))
-                    .py(px(1.0))
-                    .rounded(px(5.0))
-                    .bg(color_with_alpha(accent, 0.18))
-                    .text_size(px(font_meta - 1.0))
-                    .text_color(color(accent))
-                    .child("◐")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |state, _, window, cx| {
-                        cx.stop_propagation();
-                        click_dark(state, ChromeAction::ToggleDarkMode, window, cx);
-                    })),
-            )
-        })
-        .when(zoom_percent != 100 && zoom_percent > 0, |el| {
-            el.child(
-                div()
-                    .id("url-zoom-chip")
-                    .flex_none()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(5.0))
-                    .bg(color(theme.tab_hover_bg))
-                    .text_size(px(font_meta - 1.0))
-                    .text_color(color(theme.muted))
-                    .child(format!("{zoom_percent}%"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |state, _, window, cx| {
-                        cx.stop_propagation();
-                        click_zoom(state, ChromeAction::ResetZoom, window, cx);
-                    })),
-            )
-        })
-        .into_any_element()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_icon_button<S: 'static>(
     id: &'static str,
@@ -512,98 +312,6 @@ fn render_expanded_sidebar<S: 'static>(
     let font_meta = meta_font_size(theme);
     let total_tabs = model.tabs.len().max(1);
 
-    let header = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(2.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(1.0))
-                .child(render_icon_button(
-                    "sb-back",
-                    "Back",
-                    "←",
-                    model.can_go_back,
-                    theme,
-                    26.0,
-                    ChromeAction::GoBack,
-                    cx,
-                    on_action,
-                ))
-                .child(render_icon_button(
-                    "sb-forward",
-                    "Forward",
-                    "→",
-                    model.can_go_forward,
-                    theme,
-                    26.0,
-                    ChromeAction::GoForward,
-                    cx,
-                    on_action,
-                ))
-                .child(render_icon_button(
-                    "sb-reload",
-                    "Reload",
-                    if model.statusbar.is_loading { "×" } else { "↻" },
-                    true,
-                    theme,
-                    26.0,
-                    ChromeAction::Reload,
-                    cx,
-                    on_action,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .when(model.is_private, |el| {
-                    el.child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(color_with_alpha(theme.status_private_bg, 0.25))
-                            .text_size(px(font_meta - 1.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(theme.status_private_bg))
-                            .child("PRIVATE"),
-                    )
-                })
-                .child(render_icon_button(
-                    "sb-rail-toggle",
-                    "Collapse sidebar",
-                    "◧",
-                    true,
-                    theme,
-                    26.0,
-                    ChromeAction::ToggleSidebarCollapsed,
-                    cx,
-                    on_action,
-                ))
-                .child(render_icon_button(
-                    "sb-compact",
-                    "Toggle compact mode",
-                    "⤢",
-                    true,
-                    theme,
-                    26.0,
-                    ChromeAction::ToggleCompact,
-                    cx,
-                    on_action,
-                )),
-        );
-
-    let url_row = div()
-        .flex()
-        .flex_none()
-        .child(render_url_pill(model, accent, cx, on_action));
-
     let essentials = (!pinned.is_empty()).then(|| {
         div().grid().grid_cols(3).gap(px(6.0)).flex_none().children(
             pinned
@@ -612,7 +320,8 @@ fn render_expanded_sidebar<S: 'static>(
         )
     });
 
-    let ws_header = ws.map(|info| {
+    // With one workspace its name is in the bar below already.
+    let ws_header = ws.filter(|_| model.workspaces.len() > 1).map(|info| {
         div()
             .flex()
             .items_center()
@@ -640,7 +349,7 @@ fn render_expanded_sidebar<S: 'static>(
         .gap(px(8.0))
         .h(px(32.0))
         .px(px(9.0))
-        .rounded(px(theme.tab_radius.max(6.0)))
+        .rounded(px(theme.tab_radius))
         .text_size(px(ui_font_size(theme) - 0.5))
         .text_color(color(theme.muted))
         .hover(|style| style.bg(color(theme.tab_hover_bg)).text_color(color(theme.text)))
@@ -671,8 +380,6 @@ fn render_expanded_sidebar<S: 'static>(
     container
         .p(px(8.0))
         .gap(px(8.0))
-        .child(header)
-        .child(url_row)
         .children(essentials)
         .child(div().h(px(1.0)).w_full().bg(color_with_alpha(theme.frame_border, 0.7)))
         .child(tab_list)
@@ -715,7 +422,7 @@ fn render_essential_tile<S: 'static>(
         .items_center()
         .justify_center()
         .h(px(40.0))
-        .rounded(px(theme.tab_radius.max(8.0)))
+        .rounded(px(theme.tab_radius))
         .bg(bg)
         .border_1()
         .border_color(color(border))
@@ -835,7 +542,7 @@ fn render_sidebar_tab_row<S: 'static>(
         .h(px(34.0))
         .pl(px(10.0))
         .pr(px(6.0))
-        .rounded(px(theme.tab_radius.max(7.0)))
+        .rounded(px(theme.tab_radius))
         .bg(row_bg)
         .when(tab.is_active, |row| {
             row.border_1().border_color(color(theme.frame_border))
@@ -1126,7 +833,7 @@ fn render_icon_rail<S: 'static>(
                 .items_center()
                 .justify_center()
                 .size(px(36.0))
-                .rounded(px(theme.tab_radius.max(8.0)))
+                .rounded(px(theme.tab_radius))
                 .text_size(px(16.0))
                 .text_color(color(theme.muted))
                 .hover(|style| style.bg(color(theme.tab_hover_bg)).text_color(color(theme.text)))
@@ -1230,7 +937,7 @@ fn render_rail_tile<S: 'static>(
         .items_center()
         .justify_center()
         .size(px(40.0))
-        .rounded(px(theme.tab_radius.max(8.0)))
+        .rounded(px(theme.tab_radius))
         .bg(bg)
         .border_1()
         .border_color(color(border))

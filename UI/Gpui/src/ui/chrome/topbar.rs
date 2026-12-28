@@ -11,7 +11,7 @@ use gpui::{AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, div, px
 
 use super::favicon::render_favicon_badge;
 use super::sidebar::{
-    active_workspace_info, extract_host, filter_workspace_tabs, format_tab_title, render_icon_button, render_url_pill,
+    active_workspace_info, extract_host, filter_workspace_tabs, format_tab_title, render_icon_button,
 };
 use super::{ActionHandler, ChromeAction, ChromeModel};
 use crate::contract::{TabPosition, TabSummary};
@@ -32,7 +32,6 @@ pub fn render_horizontal_chrome<S: 'static>(
     let is_bottom = position == TabPosition::Bottom;
 
     let tab_strip = render_horizontal_tab_strip(model, &pinned, &regular, total_tabs, accent, cx, on_action);
-    let toolbar = render_horizontal_toolbar(model, accent, cx, on_action);
 
     let border_col = color(theme.frame_border);
     div()
@@ -43,13 +42,7 @@ pub fn render_horizontal_chrome<S: 'static>(
         .w_full()
         .when(is_bottom, |el| el.border_t_1().border_color(border_col))
         .when(!is_bottom, |el| el.border_b_1().border_color(border_col))
-        .map(|el| {
-            if is_bottom {
-                el.child(toolbar).child(tab_strip)
-            } else {
-                el.child(tab_strip).child(toolbar)
-            }
-        })
+        .child(tab_strip)
         .into_any_element()
 }
 
@@ -180,7 +173,7 @@ fn render_horizontal_tab<S: 'static>(
         .items_center()
         .gap(px(6.0))
         .h(px(28.0))
-        .rounded(px(theme.tab_radius.max(7.0)))
+        .rounded(px(theme.tab_radius))
         .bg(bg)
         .when(tab.is_active, |el| {
             el.border_1().border_color(color(theme.frame_border))
@@ -290,84 +283,6 @@ fn render_horizontal_tab<S: 'static>(
                 close_middle_handler(state, ChromeAction::CloseTab(view), window, cx);
             }),
         )
-        .into_any_element()
-}
-
-fn render_horizontal_toolbar<S: 'static>(
-    model: &ChromeModel,
-    accent: u32,
-    cx: &Context<S>,
-    on_action: &ActionHandler<S>,
-) -> AnyElement {
-    let theme = &model.config.theme;
-    div()
-        .id("topbar-toolbar")
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.0))
-        .h(px(42.0))
-        .px(px(8.0))
-        .bg(color(theme.toolbar_bg))
-        .child(render_icon_button(
-            "tb-back",
-            "Back",
-            "←",
-            model.can_go_back,
-            theme,
-            28.0,
-            ChromeAction::GoBack,
-            cx,
-            on_action,
-        ))
-        .child(render_icon_button(
-            "tb-forward",
-            "Forward",
-            "→",
-            model.can_go_forward,
-            theme,
-            28.0,
-            ChromeAction::GoForward,
-            cx,
-            on_action,
-        ))
-        .child(render_icon_button(
-            "tb-reload",
-            "Reload",
-            if model.statusbar.is_loading { "×" } else { "↻" },
-            true,
-            theme,
-            28.0,
-            ChromeAction::Reload,
-            cx,
-            on_action,
-        ))
-        .child(render_url_pill(model, accent, cx, on_action))
-        .when(model.is_private, |el| {
-            el.child(
-                div()
-                    .flex_none()
-                    .px(px(7.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(color_with_alpha(theme.status_private_bg, 0.24))
-                    .text_size(px(meta_font_size(theme) - 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(theme.status_private_bg))
-                    .child("PRIVATE"),
-            )
-        })
-        .child(render_icon_button(
-            "tb-compact",
-            "Toggle compact mode",
-            "⤢",
-            true,
-            theme,
-            28.0,
-            ChromeAction::ToggleCompact,
-            cx,
-            on_action,
-        ))
         .into_any_element()
 }
 

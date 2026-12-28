@@ -32,9 +32,9 @@ use self::bookmarks::Bookmarks;
 use self::history::History;
 use self::search::SearchSettings;
 use super::Shell;
+use super::chrome::{BuiltinView, LinkEntry, format_local_timestamp};
 use super::keys::{Confirm, Dismiss, Next, Previous};
 use super::palette::{Choice, Command};
-use super::riptide::is_settings_url;
 use super::text_field::TextField;
 use super::theme::{ACCENT, EDGE, FIELD, HOVER, MUTED, PALETTE, SELECTED_ROW, TEXT, TOOLBAR_HEIGHT};
 use crate::hub::{Download, DownloadStatus, OmniboxEvent, TRANSITION_OMNIBOX};
@@ -333,6 +333,7 @@ impl Shell {
                 return;
             }
             OmniboxEvent::SettingsChanged(json) => state.search = SearchSettings::from_settings_json(&json),
+            OmniboxEvent::VisitedPage { .. } | OmniboxEvent::VisitedPageTitleChange { .. } if self.is_private => {}
             OmniboxEvent::VisitedPage { url, title, transition } => {
                 let visited = state
                     .history
@@ -600,6 +601,76 @@ impl Shell {
         ]
     }
 
+    /// The entries of the history, bookmarks or downloads view.
+    pub(super) fn builtin_links(&self, view: BuiltinView) -> Vec<LinkEntry> {
+        // shortcut: the history view shows the most recent entries only, page through it if that is too few.
+        const HISTORY_LIMIT: usize = 1000;
+        let data = self.omnibox.data.borrow();
+        match view {
+            BuiltinView::History => data
+                .history
+                .as_ref()
+                .map(|history| history.list("", 0, HISTORY_LIMIT))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| LinkEntry {
+                    group: format_local_timestamp(entry.last_visited_time / 1000, "%Y-%m-%d"),
+                    title: if entry.title.is_empty() {
+                        entry.url.clone()
+                    } else {
+                        entry.title
+                    },
+                    detail: entry.url.clone(),
+                    value: format_local_timestamp(entry.last_visited_time / 1000, "%H:%M"),
+                    url: Some(entry.url),
+                })
+                .collect(),
+            BuiltinView::Bookmarks => data
+                .bookmarks
+                .as_ref()
+                .map(Bookmarks::items)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| {
+                    let url = item.url?;
+                    Some(LinkEntry {
+                        group: item.path,
+                        title: if item.title.is_empty() { url.clone() } else { item.title },
+                        detail: url.clone(),
+                        value: String::new(),
+                        url: Some(url),
+                    })
+                })
+                .collect(),
+            BuiltinView::Downloads => data
+                .downloads
+                .iter()
+                .rev()
+                .map(|download| {
+                    let name = download.destination.rsplit('/').next().unwrap_or(&download.destination);
+                    let value = match download.status {
+                        DownloadStatus::InProgress => match download.total_size {
+                            Some(total) if total > 0 => format!("{}%", download.downloaded_size * 100 / total),
+                            _ => "Downloading".to_owned(),
+                        },
+                        DownloadStatus::Paused => "Paused".to_owned(),
+                        DownloadStatus::Completed => "Done".to_owned(),
+                        DownloadStatus::Canceled => "Canceled".to_owned(),
+                        DownloadStatus::Failed => download.error.clone().unwrap_or_else(|| "Failed".to_owned()),
+                    };
+                    LinkEntry {
+                        group: String::new(),
+                        title: name.to_owned(),
+                        detail: download.url.clone(),
+                        value,
+                        url: None,
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate("about:history", window, cx);
     }
@@ -619,17 +690,14 @@ impl Shell {
     /// Loads a URL in the active pane as typed into the location, and gives the page the keyboard.
     fn navigate(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.omnibox.host_offer = None;
-        let is_settings = is_settings_url(url);
-        if !is_settings {
-            self.with_active_view(|hub, view| {
-                hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
-                hub.load(view, url);
-            });
-        }
         self.stop_editing(window, cx);
-        if is_settings {
-            self.open_if_settings_url(url, window, cx);
+        if self.open_if_builtin_url(url, window, cx) {
+            return;
         }
+        self.with_active_view(|hub, view| {
+            hub.set_next_history_visit_transition(view, TRANSITION_OMNIBOX);
+            hub.load(view, url);
+        });
     }
 
     /// What Enter does with the text: opens it if it looks like a URL, or else searches for it. A single word that
@@ -687,7 +755,11 @@ impl Shell {
             url
         };
         self.finish_composition();
-        let field = cx.new(|cx| TextField::new(url.clone(), cx));
+        let field = cx.new(|cx| {
+            let mut field = TextField::new(url.clone(), cx);
+            field.is_bare = true;
+            field
+        });
         let focus = field.read(cx).focus.clone();
         let subscriptions = [
             cx.observe(&field, |shell, field, cx| shell.location_changed(field, cx)),
@@ -1019,8 +1091,11 @@ impl Shell {
         self.focus_pane(self.active, window, cx);
     }
 
-    pub(super) fn render_omnibox_overlays(&self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_omnibox_overlays(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let bounds = self.omnibox.location_bounds.get();
+        // The field is in the status bar; the suggestions open toward the middle of the window.
+        let opens_upward = bounds.center().y > window.viewport_size().height / 2.0;
+        let window_height = window.viewport_size().height;
         let mut overlays = Vec::new();
         if let Some(editing) = &self.omnibox.editing {
             let suggestions = self.shown_suggestions();
@@ -1052,9 +1127,15 @@ impl Shell {
                 overlays.push(
                     div()
                         .absolute()
-                        .top(bounds.bottom() + px(4.0))
+                        .map(|list| {
+                            if opens_upward {
+                                list.bottom(window_height - bounds.top() + px(4.0))
+                            } else {
+                                list.top(bounds.bottom() + px(4.0))
+                            }
+                        })
                         .left(bounds.left())
-                        .w(bounds.size.width.max(px(320.0)))
+                        .w(bounds.size.width.clamp(px(320.0), px(720.0)))
                         .flex()
                         .flex_col()
                         .gap(px(2.0))

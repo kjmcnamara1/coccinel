@@ -4,16 +4,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Polished in-chrome views for `:help`, `:map`, `:settings`, `:plugins`, and `:messages`.
+//! The views of `:help`, `:map`, `:settings`, `:plugins` and `:messages`, which fill the page area.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, div, px};
+use gpui::{AnyElement, Context, Entity, div, px, relative};
 
 use super::{ActionHandler, ChromeAction};
 use crate::contract::{MessageLevel, Mode, ResolvedTheme};
-use crate::ui::theme::{color, color_with_alpha, message_colors, meta_font_size, mode_colors, ui_font_size};
+use crate::ui::text_field::TextField;
+use crate::ui::theme::{color, meta_font_size, ui_font_size};
 
-/// Built-in diagnostic and reference views rendered as an in-chrome modal.
+/// The browser's own pages, which the chrome draws over the page area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinView {
     Help,
@@ -21,10 +22,36 @@ pub enum BuiltinView {
     Settings,
     Plugins,
     Messages,
+    History,
+    Bookmarks,
+    Downloads,
 }
 
 impl BuiltinView {
-    pub const ALL: [Self; 5] = [Self::Help, Self::KeyMap, Self::Settings, Self::Plugins, Self::Messages];
+    pub const ALL: [Self; 8] = [
+        Self::Settings,
+        Self::History,
+        Self::Bookmarks,
+        Self::Downloads,
+        Self::KeyMap,
+        Self::Help,
+        Self::Plugins,
+        Self::Messages,
+    ];
+
+    /// The view that an address of Ladybird's own pages opens instead.
+    pub fn for_url(url: &str) -> Option<Self> {
+        let url = url.trim().to_ascii_lowercase();
+        let page = url.strip_prefix("about:")?;
+        let page = page.split(['#', '?']).next()?.trim_end_matches('/');
+        match page {
+            "settings" => Some(Self::Settings),
+            "history" => Some(Self::History),
+            "bookmarks" => Some(Self::Bookmarks),
+            "downloads" => Some(Self::Downloads),
+            _ => None,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -33,6 +60,9 @@ impl BuiltinView {
             Self::Settings => "Settings",
             Self::Plugins => "Plugins",
             Self::Messages => "Messages",
+            Self::History => "History",
+            Self::Bookmarks => "Bookmarks",
+            Self::Downloads => "Downloads",
         }
     }
 
@@ -43,6 +73,9 @@ impl BuiltinView {
             Self::Settings => ":settings",
             Self::Plugins => ":plugins",
             Self::Messages => ":messages",
+            Self::History => ":history",
+            Self::Bookmarks => ":bookmarks",
+            Self::Downloads => ":download-list",
         }
     }
 }
@@ -102,6 +135,18 @@ pub struct BuiltinViewState {
     pub settings: Vec<SettingEntry>,
     pub plugins: Vec<PluginEntry>,
     pub messages: Vec<LogMessageEntry>,
+    /// The entries of the history, bookmarks or downloads view.
+    pub links: Vec<LinkEntry>,
+}
+
+/// An entry of the history, bookmarks or downloads view; one with a URL opens it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkEntry {
+    pub group: String,
+    pub title: String,
+    pub detail: String,
+    pub value: String,
+    pub url: Option<String>,
 }
 
 impl Default for BuiltinViewState {
@@ -114,207 +159,405 @@ impl Default for BuiltinViewState {
             settings: Vec::new(),
             plugins: Vec::new(),
             messages: Vec::new(),
+            links: Vec::new(),
         }
     }
 }
 
+/// Whether every word of `query` is in one of `fields`, ignoring case.
 fn matches_filter(query: &str, fields: &[&str]) -> bool {
-    let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return true;
-    }
-    fields.iter().any(|field| field.to_ascii_lowercase().contains(&needle))
+    let fields: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| fields.iter().any(|field| field.contains(word)))
 }
 
-/// Renders the active built-in view modal (`:help`, `:map`, `:settings`, `:plugins`, `:messages`).
+/// How a row's value is colored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Muted,
+    Accent,
+    Good,
+    Warning,
+    Error,
+}
+
+/// One line of a built-in view; every view is a list of these.
+struct Row {
+    group: String,
+    title: String,
+    detail: String,
+    value: String,
+    tone: Tone,
+    /// A button at the end of the row.
+    action: Option<(ChromeAction, &'static str)>,
+    /// What a click on the row does.
+    click: Option<ChromeAction>,
+}
+
+impl Row {
+    fn matches(&self, filter: &str) -> bool {
+        matches_filter(filter, &[&self.group, &self.title, &self.detail, &self.value])
+    }
+}
+
+fn rows_of(state: &BuiltinViewState) -> Vec<Row> {
+    let row = |group: &str, title: &str, detail: String, value: String, tone| Row {
+        group: group.to_owned(),
+        title: title.to_owned(),
+        detail,
+        value,
+        tone,
+        action: None,
+        click: None,
+    };
+    match state.active {
+        BuiltinView::Help => state
+            .help_entries
+            .iter()
+            .map(|entry| {
+                let shortcut = entry.shortcut.clone().unwrap_or_default();
+                row(
+                    &entry.category,
+                    &entry.command,
+                    entry.desc.clone(),
+                    shortcut,
+                    Tone::Accent,
+                )
+            })
+            .collect(),
+        BuiltinView::KeyMap => Mode::ALL
+            .iter()
+            .flat_map(|mode| {
+                state
+                    .keybindings
+                    .iter()
+                    .filter(move |binding| binding.mode == *mode)
+                    .map(move |binding| {
+                        let desc = binding.desc.clone().unwrap_or_default();
+                        row(mode.as_str(), &binding.keys, desc, binding.command.clone(), Tone::Muted)
+                    })
+            })
+            .collect(),
+        BuiltinView::Settings => state
+            .settings
+            .iter()
+            .map(|entry| {
+                let detail = if entry.is_modified {
+                    format!("{} Default: {}", entry.description, entry.default_value)
+                } else {
+                    entry.description.clone()
+                };
+                let tone = if entry.is_modified { Tone::Accent } else { Tone::Muted };
+                row(&entry.group, &entry.name, detail, entry.value.clone(), tone)
+            })
+            .collect(),
+        BuiltinView::Plugins => state
+            .plugins
+            .iter()
+            .map(|plugin| {
+                let mut detail = plugin.description.clone();
+                if !plugin.requested_permissions.is_empty() {
+                    detail = format!("{detail} Needs: {}", plugin.requested_permissions.join(", "));
+                }
+                let tone = if plugin.enabled { Tone::Good } else { Tone::Muted };
+                let label = if plugin.enabled { "Disable" } else { "Enable" };
+                let title = format!("{} {}", plugin.name, plugin.version);
+                Row {
+                    action: Some((ChromeAction::TogglePlugin(plugin.name.clone()), label)),
+                    ..row("", title.trim(), detail.trim().to_owned(), plugin.status.clone(), tone)
+                }
+            })
+            .collect(),
+        BuiltinView::History | BuiltinView::Bookmarks | BuiltinView::Downloads => state
+            .links
+            .iter()
+            .map(|link| Row {
+                click: link.url.clone().map(ChromeAction::OpenUrl),
+                ..row(
+                    &link.group,
+                    &link.title,
+                    link.detail.clone(),
+                    link.value.clone(),
+                    Tone::Muted,
+                )
+            })
+            .collect(),
+        BuiltinView::Messages => state
+            .messages
+            .iter()
+            .map(|entry| {
+                let (level, tone) = match entry.level {
+                    MessageLevel::Info => ("info", Tone::Muted),
+                    MessageLevel::Warning => ("warning", Tone::Warning),
+                    MessageLevel::Error => ("error", Tone::Error),
+                };
+                let detail = [entry.timestamp.as_str(), entry.source.as_str()]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                row("", &entry.text, detail, level.to_owned(), tone)
+            })
+            .collect(),
+    }
+}
+
+fn tone_color(theme: &ResolvedTheme, tone: Tone) -> u32 {
+    match tone {
+        Tone::Muted => theme.muted,
+        Tone::Accent => theme.accent,
+        Tone::Good => theme.status_url_https,
+        Tone::Warning => theme.status_hint_bg,
+        Tone::Error => theme.status_url_error,
+    }
+}
+
+/// Renders the active built-in view over the page area, with its filter field.
 pub fn render_builtin_view<S: 'static>(
     state: &BuiltinViewState,
+    filter_field: Option<&Entity<TextField>>,
     theme: &ResolvedTheme,
     cx: &Context<S>,
     on_action: &ActionHandler<S>,
 ) -> AnyElement {
-    let font_meta = meta_font_size(theme);
     let font_ui = ui_font_size(theme);
-    let dismiss_handler = on_action.clone();
-    let close_handler = on_action.clone();
+    let font_meta = meta_font_size(theme);
+    let filter = filter_field.map_or_else(|| state.filter.clone(), |field| field.read(cx).text.clone());
+    let all_rows = rows_of(state);
+    let total = all_rows.len();
+    let rows: Vec<Row> = all_rows.into_iter().filter(|row| row.matches(&filter)).collect();
 
     let tabs = BuiltinView::ALL.into_iter().map(|view| {
         let is_active = view == state.active;
         let handler = on_action.clone();
         div()
-            .id(("bv-tab", view as usize))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .h(px(28.0))
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .when(is_active, |el| {
-                el.bg(color_with_alpha(theme.accent, 0.2))
-                    .border_1()
-                    .border_color(color_with_alpha(theme.accent, 0.45))
-                    .text_color(color(theme.tab_selected_fg))
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(!is_active, |el| {
-                el.text_color(color(theme.muted))
-                    .hover(|style| style.bg(color(theme.tab_hover_bg)).text_color(color(theme.text)))
-            })
-            .text_size(px(font_meta))
+            .id(view.label())
+            .flex_none()
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_color(color(if is_active { theme.text } else { theme.muted }))
+            .when(is_active, |el| el.bg(color(theme.tab_selected_bg)))
+            .when(!is_active, |el| el.hover(|style| style.bg(color(theme.hover))))
             .child(view.label())
             .on_click(cx.listener(move |app, _, window, cx| {
                 handler(app, ChromeAction::OpenBuiltinView(view), window, cx);
             }))
     });
 
+    let close_handler = on_action.clone();
     let header = div()
         .flex()
         .flex_none()
         .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .px(px(14.0))
-        .py(px(10.0))
+        .gap(px(2.0))
+        .h(px(36.0))
+        .px(px(8.0))
         .border_b_1()
-        .border_color(color_with_alpha(theme.frame_border, 0.8))
-        .child(div().flex().items_center().gap(px(6.0)).children(tabs))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(color(theme.field_bg))
-                        .font_family("monospace")
-                        .text_size(px(font_meta - 0.5))
-                        .text_color(color(theme.muted))
-                        .child(state.active.command_name()),
-                )
-                .child(
-                    div()
-                        .id("bv-close")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(24.0))
-                        .rounded(px(6.0))
-                        .text_color(color(theme.muted))
-                        .hover(|style| style.bg(color(theme.hover)).text_color(color(theme.text)))
-                        .child("×")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            close_handler(app, ChromeAction::CloseBuiltinView, window, cx);
-                        })),
-                ),
-        );
-
-    let filter_bar = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .px(px(14.0))
-        .py(px(7.0))
-        .border_b_1()
-        .border_color(color_with_alpha(theme.frame_border, 0.6))
-        .bg(color(theme.tab_bar_bg))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .text_size(px(font_meta))
-                .text_color(color(theme.muted))
-                .child("⌕")
-                .child(if state.filter.is_empty() {
-                    format!("Showing all {} entries", entry_count(state))
-                } else {
-                    format!("Filter: \"{}\"", state.filter)
-                }),
-        )
+        .border_color(color(theme.frame_border))
+        .children(tabs)
+        .child(div().flex_1())
         .when(
             state.active == BuiltinView::Messages && !state.messages.is_empty(),
             |el| {
                 let clear_handler = on_action.clone();
                 el.child(
                     div()
-                        .id("bv-clear-messages")
+                        .id("clear-messages")
+                        .flex_none()
                         .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(color(theme.field_bg))
-                        .text_size(px(font_meta - 0.5))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
                         .text_color(color(theme.muted))
-                        .hover(|style| style.bg(color(theme.hover)).text_color(color(theme.text)))
-                        .child("Clear log")
+                        .hover(|style| style.bg(color(theme.hover)))
+                        .child("Clear")
                         .on_click(cx.listener(move |app, _, window, cx| {
                             clear_handler(app, ChromeAction::ClearMessages, window, cx);
                         })),
                 )
             },
-        );
-
-    let body_content: AnyElement = match state.active {
-        BuiltinView::Help => render_help_body(state, theme),
-        BuiltinView::KeyMap => render_keymap_body(state, theme),
-        BuiltinView::Settings => render_settings_body(state, theme),
-        BuiltinView::Plugins => render_plugins_body(state, theme, cx, on_action),
-        BuiltinView::Messages => render_messages_body(state, theme),
-    };
-
-    let card = div()
-        .id("builtin-view-card")
-        .flex()
-        .flex_col()
-        .w(px(780.0))
-        .max_w_full()
-        .h(px(540.0))
-        .max_h_full()
-        .rounded(px(theme.overlay_radius.max(12.0)))
-        .bg(color(theme.overlay_bg))
-        .border_1()
-        .border_color(color(theme.overlay_border))
-        .shadow_lg()
-        .overflow_hidden()
-        .occlude()
-        .text_size(px(font_ui - 0.5))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(header)
-        .child(filter_bar)
+        )
         .child(
             div()
-                .id("builtin-view-body")
-                .flex()
-                .flex_1()
-                .flex_col()
-                .gap(px(4.0))
-                .min_h_0()
-                .p(px(12.0))
-                .overflow_y_scroll()
-                .child(body_content),
+                .id("close-builtin-view")
+                .flex_none()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_color(color(theme.muted))
+                .hover(|style| style.bg(color(theme.hover)))
+                .child("Close")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    close_handler(app, ChromeAction::CloseBuiltinView, window, cx);
+                })),
         );
 
+    let filter_row = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .border_b_1()
+        .border_color(color(theme.frame_border))
+        .child(
+            div()
+                .key_context("BuiltinFilter")
+                .flex_1()
+                .min_w_0()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(color(theme.field_border))
+                .children(filter_field.cloned()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(font_meta))
+                .text_color(color(theme.muted))
+                .child(if filter.trim().is_empty() {
+                    format!("{total}")
+                } else {
+                    format!("{} of {total}", rows.len())
+                }),
+        );
+
+    let mut list: Vec<AnyElement> = Vec::new();
+    let mut last_group: Option<String> = None;
+    for (index, row) in rows.into_iter().enumerate() {
+        if !row.group.is_empty() && last_group.as_deref() != Some(row.group.as_str()) {
+            last_group = Some(row.group.clone());
+            list.push(
+                div()
+                    .px(px(12.0))
+                    .pt(px(if index == 0 { 6.0 } else { 14.0 }))
+                    .pb(px(4.0))
+                    .text_size(px(font_meta))
+                    .text_color(color(theme.muted))
+                    .truncate()
+                    .child(row.group.clone())
+                    .into_any_element(),
+            );
+        }
+        list.push(render_row(row, index, theme, font_meta, cx, on_action));
+    }
+    if list.is_empty() {
+        list.push(
+            div()
+                .px(px(12.0))
+                .py(px(24.0))
+                .text_color(color(theme.muted))
+                .child(match state.active {
+                    BuiltinView::Plugins if total == 0 => "No plugins are installed.",
+                    BuiltinView::Messages if total == 0 => "No messages.",
+                    BuiltinView::History if total == 0 => "No history.",
+                    BuiltinView::Bookmarks if total == 0 => "No bookmarks.",
+                    BuiltinView::Downloads if total == 0 => "No downloads.",
+                    _ => "Nothing matches the filter.",
+                })
+                .into_any_element(),
+        );
+    }
+
     div()
-        .id("builtin-view-backdrop")
+        .id("builtin-view")
         .absolute()
         .inset_0()
         .flex()
-        .items_center()
-        .justify_center()
-        .p(px(28.0))
-        .bg(color_with_alpha(theme.scrim, 0.55))
+        .flex_col()
+        .bg(color(theme.window_bg))
+        .text_size(px(font_ui))
+        .text_color(color(theme.text))
         .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |app, _, window, cx| {
-                dismiss_handler(app, ChromeAction::CloseBuiltinView, window, cx);
-            }),
+        .child(header)
+        .child(filter_row)
+        .child(
+            div()
+                .id("builtin-view-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .pb(px(12.0))
+                .children(list),
         )
-        .child(card)
+        .into_any_element()
+}
+
+fn render_row<S: 'static>(
+    row: Row,
+    index: usize,
+    theme: &ResolvedTheme,
+    font_meta: f32,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
+    let action = row.action.map(|(action, label)| {
+        let handler = on_action.clone();
+        div()
+            .id(("row-action", index))
+            .flex_none()
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(color(theme.field_border))
+            .cursor_pointer()
+            .hover(|style| style.bg(color(theme.hover)))
+            .child(label)
+            .on_click(cx.listener(move |app, _, window, cx| handler(app, action.clone(), window, cx)))
+    });
+    let click = row.click.map(|action| {
+        let handler = on_action.clone();
+        move |app: &mut S, window: &mut gpui::Window, cx: &mut Context<S>| handler(app, action.clone(), window, cx)
+    });
+    div()
+        .id(("row", index))
+        .flex()
+        .items_center()
+        .gap(px(16.0))
+        .px(px(12.0))
+        .py(px(4.0))
+        .hover(|style| style.bg(color(theme.hover)))
+        .when_some(click, |el, click| {
+            el.cursor_pointer()
+                .on_click(cx.listener(move |app, _, window, cx| click(app, window, cx)))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(row.title))
+                .when(!row.detail.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .truncate()
+                            .text_size(px(font_meta))
+                            .text_color(color(theme.muted))
+                            .child(row.detail),
+                    )
+                }),
+        )
+        .when(!row.value.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .max_w(relative(0.4))
+                    .truncate()
+                    .font_family("monospace")
+                    .text_size(px(font_meta))
+                    .text_color(color(tone_color(theme, row.tone)))
+                    .child(row.value),
+            )
+        })
+        .children(action)
         .into_any_element()
 }
 
@@ -325,549 +568,8 @@ fn entry_count(state: &BuiltinViewState) -> usize {
         BuiltinView::Settings => state.settings.len(),
         BuiltinView::Plugins => state.plugins.len(),
         BuiltinView::Messages => state.messages.len(),
+        BuiltinView::History | BuiltinView::Bookmarks | BuiltinView::Downloads => state.links.len(),
     }
-}
-
-fn render_empty_state(label: &str, theme: &ResolvedTheme) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .py(px(36.0))
-        .text_size(px(ui_font_size(theme) - 0.5))
-        .text_color(color(theme.muted))
-        .child(label.to_owned())
-        .into_any_element()
-}
-
-fn render_help_body(state: &BuiltinViewState, theme: &ResolvedTheme) -> AnyElement {
-    let font_meta = meta_font_size(theme);
-    let filtered: Vec<&HelpCommandEntry> = state
-        .help_entries
-        .iter()
-        .filter(|entry| {
-            matches_filter(
-                &state.filter,
-                &[
-                    &entry.category,
-                    &entry.command,
-                    &entry.desc,
-                    entry.shortcut.as_deref().unwrap_or(""),
-                ],
-            )
-        })
-        .collect();
-    if filtered.is_empty() {
-        return render_empty_state("No matching commands.", theme);
-    }
-
-    let mut rows: Vec<AnyElement> = Vec::new();
-    let mut last_category: Option<&str> = None;
-    for entry in filtered {
-        if !entry.category.is_empty() && last_category != Some(entry.category.as_str()) {
-            last_category = Some(entry.category.as_str());
-            rows.push(
-                div()
-                    .pt(px(if rows.is_empty() { 0.0 } else { 8.0 }))
-                    .pb(px(3.0))
-                    .px(px(6.0))
-                    .text_size(px(font_meta))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(theme.completion_category_fg))
-                    .child(entry.category.clone())
-                    .into_any_element(),
-            );
-        }
-        rows.push(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(color(theme.tab_even_bg))
-                .hover(|style| style.bg(color(theme.tab_hover_bg)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .min_w(px(160.0))
-                                .font_family("monospace")
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(theme.accent))
-                                .child(entry.command.clone()),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(color(theme.text))
-                                .child(entry.desc.clone()),
-                        ),
-                )
-                .children(entry.shortcut.as_ref().map(|key| {
-                    div()
-                        .flex_none()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(color(theme.prompt_key_bg))
-                        .font_family("monospace")
-                        .text_size(px(font_meta - 0.5))
-                        .text_color(color(theme.keyhint_suffix_fg))
-                        .child(key.clone())
-                }))
-                .into_any_element(),
-        );
-    }
-
-    div().flex().flex_col().gap(px(3.0)).children(rows).into_any_element()
-}
-
-fn render_keymap_body(state: &BuiltinViewState, theme: &ResolvedTheme) -> AnyElement {
-    let font_meta = meta_font_size(theme);
-    let mut sections: Vec<AnyElement> = Vec::new();
-    for mode in Mode::ALL {
-        let bindings: Vec<&KeyBindingEntry> = state
-            .keybindings
-            .iter()
-            .filter(|b| {
-                b.mode == mode
-                    && matches_filter(
-                        &state.filter,
-                        &[mode.as_str(), &b.keys, &b.command, b.desc.as_deref().unwrap_or("")],
-                    )
-            })
-            .collect();
-        if bindings.is_empty() {
-            continue;
-        }
-        let (pill_bg, pill_fg) = mode_colors(theme, mode, false);
-        sections.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .pb(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .pb(px(2.0))
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(pill_bg)
-                                .text_size(px(font_meta - 0.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(pill_fg)
-                                .child(mode.display_label()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(font_meta))
-                                .text_color(color(theme.muted))
-                                .child(format!("{} bindings", bindings.len())),
-                        ),
-                )
-                .children(bindings.into_iter().map(|binding| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(color(theme.tab_even_bg))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .min_w(px(72.0))
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(color(theme.prompt_key_bg))
-                                        .font_family("monospace")
-                                        .text_size(px(font_meta))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(theme.keyhint_suffix_fg))
-                                        .child(binding.keys.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("monospace")
-                                        .text_color(color(theme.text))
-                                        .child(binding.command.clone()),
-                                ),
-                        )
-                        .children(binding.desc.as_ref().map(|desc| {
-                            div()
-                                .max_w(px(260.0))
-                                .truncate()
-                                .text_size(px(font_meta))
-                                .text_color(color(theme.muted))
-                                .child(desc.clone())
-                        }))
-                }))
-                .into_any_element(),
-        );
-    }
-
-    if sections.is_empty() {
-        return render_empty_state("No keybindings match the filter.", theme);
-    }
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .children(sections)
-        .into_any_element()
-}
-
-fn render_settings_body(state: &BuiltinViewState, theme: &ResolvedTheme) -> AnyElement {
-    let font_meta = meta_font_size(theme);
-    let filtered: Vec<&SettingEntry> = state
-        .settings
-        .iter()
-        .filter(|s| {
-            matches_filter(
-                &state.filter,
-                &[&s.group, &s.name, &s.value, &s.default_value, &s.description],
-            )
-        })
-        .collect();
-    if filtered.is_empty() {
-        return render_empty_state("No matching settings.", theme);
-    }
-
-    let mut rows: Vec<AnyElement> = Vec::new();
-    let mut last_group: Option<&str> = None;
-    for entry in filtered {
-        if !entry.group.is_empty() && last_group != Some(entry.group.as_str()) {
-            last_group = Some(entry.group.as_str());
-            rows.push(
-                div()
-                    .pt(px(if rows.is_empty() { 0.0 } else { 8.0 }))
-                    .pb(px(3.0))
-                    .px(px(6.0))
-                    .text_size(px(font_meta))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(theme.completion_category_fg))
-                    .child(entry.group.clone())
-                    .into_any_element(),
-            );
-        }
-        rows.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(6.0))
-                .bg(color(if entry.is_modified {
-                    theme.completion_odd_bg
-                } else {
-                    theme.tab_even_bg
-                }))
-                .border_1()
-                .border_color(color(if entry.is_modified {
-                    color_with_alpha_u32(theme.accent, 0x44)
-                } else {
-                    theme.tab_bg
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .min_w_0()
-                                .when(entry.is_modified, |el| {
-                                    el.child(div().flex_none().size(px(6.0)).rounded_full().bg(color(theme.accent)))
-                                })
-                                .child(
-                                    div()
-                                        .font_family("monospace")
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(theme.text))
-                                        .child(entry.name.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(color_with_alpha(
-                                            if entry.is_modified { theme.accent } else { theme.muted },
-                                            0.16,
-                                        ))
-                                        .font_family("monospace")
-                                        .text_size(px(font_meta))
-                                        .text_color(color(if entry.is_modified { theme.accent } else { theme.text }))
-                                        .child(entry.value.clone()),
-                                )
-                                .when(entry.is_modified, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(font_meta - 0.5))
-                                            .text_color(color(theme.muted))
-                                            .child(format!("default: {}", entry.default_value)),
-                                    )
-                                }),
-                        ),
-                )
-                .when(!entry.description.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(font_meta))
-                            .text_color(color(theme.muted))
-                            .child(entry.description.clone()),
-                    )
-                })
-                .into_any_element(),
-        );
-    }
-
-    div().flex().flex_col().gap(px(3.0)).children(rows).into_any_element()
-}
-
-fn render_plugins_body<S: 'static>(
-    state: &BuiltinViewState,
-    theme: &ResolvedTheme,
-    cx: &Context<S>,
-    on_action: &ActionHandler<S>,
-) -> AnyElement {
-    let font_meta = meta_font_size(theme);
-    let filtered: Vec<&PluginEntry> = state
-        .plugins
-        .iter()
-        .filter(|p| matches_filter(&state.filter, &[&p.name, &p.version, &p.status, &p.description]))
-        .collect();
-    if filtered.is_empty() {
-        return render_empty_state("No plugins installed.", theme);
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .children(filtered.into_iter().enumerate().map(|(plugin_idx, plugin)| {
-            let toggle_handler = on_action.clone();
-            let plugin_name = plugin.name.clone();
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .p(px(12.0))
-                .rounded(px(8.0))
-                .bg(color(theme.tab_even_bg))
-                .border_1()
-                .border_color(color(theme.frame_border))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(theme.tab_selected_fg))
-                                        .child(plugin.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(font_meta))
-                                        .text_color(color(theme.muted))
-                                        .child(format!("v{}", plugin.version)),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(color_with_alpha(
-                                            if plugin.enabled {
-                                                theme.status_url_https
-                                            } else {
-                                                theme.muted
-                                            },
-                                            0.18,
-                                        ))
-                                        .text_size(px(font_meta - 0.5))
-                                        .text_color(color(if plugin.enabled {
-                                            theme.status_url_https
-                                        } else {
-                                            theme.muted
-                                        }))
-                                        .child(plugin.status.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("plugin-toggle", plugin_idx))
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(color(theme.field_bg))
-                                .border_1()
-                                .border_color(color(theme.field_border))
-                                .text_size(px(font_meta))
-                                .text_color(color(theme.text))
-                                .hover(|style| style.bg(color(theme.hover)))
-                                .child(if plugin.enabled { "Disable" } else { "Enable" })
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    toggle_handler(app, ChromeAction::TogglePlugin(plugin_name.clone()), window, cx);
-                                })),
-                        ),
-                )
-                .when(!plugin.description.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(font_meta))
-                            .text_color(color(theme.muted))
-                            .child(plugin.description.clone()),
-                    )
-                })
-                .when(
-                    !plugin.approved_permissions.is_empty() || !plugin.requested_permissions.is_empty(),
-                    |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(4.0))
-                                .children(plugin.approved_permissions.iter().map(|perm| {
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(color_with_alpha(theme.status_url_https, 0.14))
-                                        .text_size(px(font_meta - 0.5))
-                                        .text_color(color(theme.status_url_https))
-                                        .child(format!("✓ {perm}"))
-                                }))
-                                .children(plugin.requested_permissions.iter().map(|perm| {
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(color_with_alpha(theme.msg_warning_fg, 0.16))
-                                        .text_size(px(font_meta - 0.5))
-                                        .text_color(color(theme.msg_warning_fg))
-                                        .child(format!("? {perm}"))
-                                })),
-                        )
-                    },
-                )
-        }))
-        .into_any_element()
-}
-
-fn render_messages_body(state: &BuiltinViewState, theme: &ResolvedTheme) -> AnyElement {
-    let font_meta = meta_font_size(theme);
-    let filtered: Vec<&LogMessageEntry> = state
-        .messages
-        .iter()
-        .filter(|m| matches_filter(&state.filter, &[&m.source, &m.text, &m.timestamp]))
-        .collect();
-    if filtered.is_empty() {
-        return render_empty_state("No messages recorded.", theme);
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .children(filtered.into_iter().map(|entry| {
-            let (bg, fg) = message_colors(theme, entry.level);
-            let badge = match entry.level {
-                MessageLevel::Info => "INFO",
-                MessageLevel::Warning => "WARN",
-                MessageLevel::Error => "ERR",
-            };
-            div()
-                .flex()
-                .items_start()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(bg)
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family("monospace")
-                        .text_size(px(font_meta - 0.5))
-                        .text_color(color(theme.muted))
-                        .child(entry.timestamp.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(px(38.0))
-                        .font_family("monospace")
-                        .text_size(px(font_meta - 0.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(fg)
-                        .child(badge),
-                )
-                .when(!entry.source.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .px(px(5.0))
-                            .py(px(0.5))
-                            .rounded(px(4.0))
-                            .bg(color_with_alpha(theme.text, 0.08))
-                            .text_size(px(font_meta - 1.0))
-                            .text_color(color(theme.muted))
-                            .child(entry.source.clone()),
-                    )
-                })
-                .child(div().flex_1().min_w_0().text_color(fg).child(entry.text.clone()))
-        }))
-        .into_any_element()
-}
-
-fn color_with_alpha_u32(rgba_hex: u32, alpha: u8) -> u32 {
-    crate::ui::theme::with_alpha_u32(rgba_hex, alpha)
 }
 
 #[cfg(test)]

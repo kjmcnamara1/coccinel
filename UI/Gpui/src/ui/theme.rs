@@ -6,24 +6,24 @@
 
 //! The dark tokens of Documentation/UI/QuietDesign.md, and the metrics of the chrome.
 
-pub const STRIP: u32 = 0x141416;
-pub const TOOLBAR: u32 = 0x2e2e31;
-pub const FIELD: u32 = 0xffffff14;
-pub const TEXT: u32 = 0xf2f2f5;
-pub const MUTED: u32 = 0xacacb4;
-pub const ICON: u32 = 0xdcdce1;
-pub const DISABLED: u32 = 0x5b5b61;
-pub const HOVER: u32 = 0xffffff0f;
-pub const PAGE: u32 = 0x1c1c1e;
-pub const EDGE: u32 = 0xffffff1f;
-pub const SELECTED_ROW: u32 = 0x2463b8;
-pub const ACCENT: u32 = 0x3d8bff;
+pub const STRIP: u32 = 0x2f343e;
+pub const TOOLBAR: u32 = 0x2f343e;
+pub const FIELD: u32 = 0x282c33ff;
+pub const TEXT: u32 = 0xdce0e5;
+pub const MUTED: u32 = 0xa9afbc;
+pub const ICON: u32 = 0xc8ccd4;
+pub const DISABLED: u32 = 0x5d636f;
+pub const HOVER: u32 = 0x363c46ff;
+pub const PAGE: u32 = 0x282c33;
+pub const EDGE: u32 = 0x464b57ff;
+pub const SELECTED_ROW: u32 = 0x454a56;
+pub const ACCENT: u32 = 0x74ade8;
 /// The `pop` token, of menus and popovers.
-pub const POP: u32 = 0x333336;
+pub const POP: u32 = 0x2f343e;
 /// The text of the find bar when nothing matches.
 pub const NO_MATCHES: u32 = 0xff9a8f;
-/// The `pop` token at 80% opacity.
-pub const PALETTE: u32 = 0x333336cc;
+/// The `pop` token, opaque so that text over a page stays readable.
+pub const PALETTE: u32 = 0x2f343eff;
 
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
 pub const PANE_GAP: f32 = 6.0;
@@ -165,28 +165,6 @@ mod theme_tests;
 mod tests {
     use super::*;
     use crate::contract::{HighlightKind, MessageLevel, Mode, ResolvedTheme};
-
-    #[test]
-    fn legacy_constants_remain_intact() {
-        assert_eq!(STRIP, 0x141416);
-        assert_eq!(TOOLBAR, 0x2e2e31);
-        assert_eq!(FIELD, 0xffffff14);
-        assert_eq!(TEXT, 0xf2f2f5);
-        assert_eq!(MUTED, 0xacacb4);
-        assert_eq!(ICON, 0xdcdce1);
-        assert_eq!(DISABLED, 0x5b5b61);
-        assert_eq!(HOVER, 0xffffff0f);
-        assert_eq!(PAGE, 0x1c1c1e);
-        assert_eq!(EDGE, 0xffffff1f);
-        assert_eq!(SELECTED_ROW, 0x2463b8);
-        assert_eq!(ACCENT, 0x3d8bff);
-        assert_eq!(POP, 0x333336);
-        assert_eq!(NO_MATCHES, 0xff9a8f);
-        assert_eq!(PALETTE, 0x333336cc);
-        assert_eq!(TOOLBAR_HEIGHT, 40.0);
-        assert_eq!(PANE_GAP, 6.0);
-        assert_eq!(SCRIM, 0x00000038);
-    }
 
     #[test]
     fn rgba_and_alpha_helpers() {

@@ -257,15 +257,14 @@ impl Shell {
         }
     }
 
-    /// The tabs that a new window starts with, and the split for two of them.
+    /// The tabs that a new window starts with.
     pub(super) fn open_first_tabs(
         &mut self,
         urls: Vec<Opening>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let is_start_page = urls.is_empty();
-        let urls = if is_start_page {
+        let urls = if urls.is_empty() {
             vec![Opening::Url(BLANK_PAGE.to_owned())]
         } else {
             urls
@@ -273,14 +272,8 @@ impl Shell {
         for opening in urls {
             self.create_tab(opening, self.panes.len(), window, cx)?;
         }
-        if let [left, right] = self.panes.as_slice() {
-            self.tabs.split = [left.view, right.view];
-            self.is_split = true;
-        }
+        // The window starts in normal mode with the page focused, as Riptide's does.
         window.focus(&self.panes[0].focus, cx);
-        if is_start_page {
-            self.edit_location(window, cx);
-        }
         Ok(())
     }
 

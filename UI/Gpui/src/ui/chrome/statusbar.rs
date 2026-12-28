@@ -10,10 +10,15 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, FontWeight, div, px};
+use std::cell::Cell;
+use std::rc::Rc;
 
+use gpui::{AnyElement, Bounds, Context, Entity, FontWeight, Pixels, div, px};
+
+use super::{ActionHandler, ChromeAction};
 use crate::contract::{Mode, ResolvedTheme, StatusMessage, StatusbarPosition, StatusbarShow};
-use crate::ui::theme::{color, color_with_alpha, message_colors, meta_font_size, mode_colors, ui_font_size, url_color};
+use crate::ui::text_field::TextField;
+use crate::ui::theme::{color, message_colors, meta_font_size, mode_colors, url_color};
 
 /// Dynamic state consumed by the modal status bar.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -41,7 +46,8 @@ pub struct StatusbarData {
     pub load_progress: Option<u8>,
     pub is_loading: bool,
     pub clock_override: Option<String>,
-    pub tz_offset_secs: i32,
+    /// The clock's offset from UTC; the system time zone if none.
+    pub tz_offset_secs: Option<i32>,
     pub lua_widgets: BTreeMap<String, String>,
 }
 
@@ -263,7 +269,28 @@ fn current_clock_string(fmt: &str, data: &StatusbarData) -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs() as i64);
-    format_unix_timestamp(secs + i64::from(data.tz_offset_secs), fmt)
+    format_unix_timestamp(
+        secs + data
+            .tz_offset_secs
+            .map_or_else(|| local_utc_offset_secs(secs), i64::from),
+        fmt,
+    )
+}
+
+/// How far local time is ahead of UTC at `unix_secs`, from the system time zone.
+pub fn local_utc_offset_secs(unix_secs: i64) -> i64 {
+    let time = unix_secs as libc::time_t;
+    // SAFETY: localtime_r only writes the tm it is given.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff
+}
+
+/// `format_unix_timestamp` in the system time zone.
+pub fn format_local_timestamp(unix_secs: i64, fmt: &str) -> String {
+    format_unix_timestamp(unix_secs + local_utc_offset_secs(unix_secs), fmt)
 }
 
 /// Pure safe Rust timestamp formatter supporting `%H`, `%M`, `%S`, `%Y`, `%m`, `%d`, `%I`, `%p`.
@@ -322,14 +349,22 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// Renders the Riptide modal status bar.
-pub fn render_statusbar(
+/// Where the location field was painted, for the suggestions under it.
+pub type LocationBounds = Rc<Cell<Bounds<Pixels>>>;
+
+/// Renders the Riptide modal status bar. It holds the page address, which a click or `EditLocation` edits in place,
+/// so the chrome needs no separate address bar.
+#[allow(clippy::too_many_arguments)]
+pub fn render_statusbar<S: 'static>(
     mode: Mode,
     is_private: bool,
     position: StatusbarPosition,
     widgets: &[String],
     data: &StatusbarData,
+    location: Option<(&Entity<TextField>, Option<LocationBounds>)>,
     theme: &ResolvedTheme,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
 ) -> AnyElement {
     let (pill_bg, pill_fg) = if data.recording_macro.is_some() {
         mode_colors(theme, Mode::RecordMacro, is_private)
@@ -338,119 +373,110 @@ pub fn render_statusbar(
     };
     let pill_label = mode_pill_label(mode, is_private, data.recording_macro);
     let font_meta = meta_font_size(theme);
-    let font_ui = ui_font_size(theme);
 
     let mode_pill = div()
-        .flex()
         .flex_none()
-        .items_center()
-        .h(px(20.0))
-        .px(px(8.0))
-        .rounded(px(5.0))
+        .px(px(6.0))
+        .rounded(px(3.0))
         .bg(pill_bg)
-        .text_size(px(font_meta - 0.5))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(pill_fg)
         .child(pill_label);
 
-    let center_info = if let Some(msg) = &data.status_message {
-        let (msg_bg, msg_fg) = message_colors(theme, msg.level);
-        div().flex().flex_1().min_w_0().items_center().child(
-            div()
-                .max_w_full()
-                .truncate()
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(msg_bg)
-                .text_size(px(font_ui - 1.5))
-                .text_color(msg_fg)
-                .child(msg.text.clone()),
-        )
-    } else if let Some(hover) = data.hovered_url.as_ref().filter(|s| !s.is_empty()) {
+    let shows_url = widgets.iter().any(|widget| widget.trim() == "url");
+    let main: AnyElement = if let Some((field, bounds)) = location {
+        div()
+            .key_context("LocationField")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(bounds.map(|cell| {
+                gpui::canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| ())
+                    .absolute()
+                    .size_full()
+            }))
+            .child(field.clone())
+            .into_any_element()
+    } else if let Some(msg) = &data.status_message {
+        let (_, msg_fg) = message_colors(theme, msg.level);
         div()
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_size(px(font_ui - 1.5))
-            .text_color(color(theme.status_url_hover))
-            .child(hover.clone())
+            .text_color(msg_fg)
+            .child(msg.text.clone())
+            .into_any_element()
     } else {
-        let text = if !data.active_url.is_empty() {
-            data.active_url.as_str()
-        } else {
-            data.active_title.as_str()
+        let (text, fg) = match data.hovered_url.as_ref().filter(|url| !url.is_empty()) {
+            Some(hover) => (hover.clone(), color(theme.status_url_hover)),
+            None if shows_url => (
+                data.active_url.clone(),
+                url_color(theme, &data.active_url, data.has_error),
+            ),
+            None => (String::new(), color(theme.muted)),
         };
-        let fg = url_color(theme, &data.active_url, data.has_error);
+        let handler = on_action.clone();
         div()
+            .id("statusbar-url")
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_size(px(font_ui - 1.5))
+            .cursor_pointer()
             .text_color(fg)
-            .child(text.to_owned())
+            .child(text)
+            .on_click(cx.listener(move |state, _, window, cx| {
+                handler(state, ChromeAction::EditLocation, window, cx);
+            }))
+            .into_any_element()
     };
 
-    let resolved = resolve_statusbar_widgets(widgets, data);
-    let right_chips = resolved.into_iter().map(|widget| {
-        let fg = match widget.tone {
-            WidgetTone::Muted => theme.muted,
-            WidgetTone::Normal => theme.text,
-            WidgetTone::Accent => theme.accent,
-            WidgetTone::Success => theme.status_url_https,
-            WidgetTone::Warning => theme.msg_warning_fg,
-            WidgetTone::Error => theme.msg_error_fg,
-        };
-        div()
-            .flex_none()
-            .px(px(5.0))
-            .py(px(1.0))
-            .rounded(px(4.0))
-            .bg(color_with_alpha(
-                fg,
-                if widget.tone == WidgetTone::Muted { 0.0 } else { 0.1 },
-            ))
-            .text_size(px(font_meta))
-            .text_color(color(fg))
-            .child(widget.text)
-    });
+    let right_chips = resolve_statusbar_widgets(widgets, data)
+        .into_iter()
+        .filter(|widget| widget.id != "url")
+        .map(|widget| {
+            let fg = match widget.tone {
+                WidgetTone::Muted => theme.muted,
+                WidgetTone::Normal => theme.text,
+                WidgetTone::Accent => theme.accent,
+                WidgetTone::Success => theme.status_url_https,
+                WidgetTone::Warning => theme.msg_warning_fg,
+                WidgetTone::Error => theme.msg_error_fg,
+            };
+            div()
+                .flex_none()
+                .max_w(px(220.0))
+                .truncate()
+                .text_color(color(fg))
+                .child(widget.text)
+        });
 
     let border_col = color(theme.frame_border);
     div()
-        .id("chrome-statusbar")
+        .id(match position {
+            StatusbarPosition::Top => "statusbar-top",
+            StatusbarPosition::Bottom => "statusbar-bottom",
+        })
         .flex()
         .flex_none()
         .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .h(px(28.0))
-        .px(px(8.0))
+        .gap(px(10.0))
+        .h(px(26.0))
+        .px(px(6.0))
         .w_full()
-        .bg(color(theme.window_bg))
+        .overflow_hidden()
+        .bg(color(theme.tab_bar_bg))
+        .text_size(px(font_meta))
+        .text_color(color(theme.text))
         .when(position == StatusbarPosition::Top, |el| {
             el.border_b_1().border_color(border_col)
         })
         .when(position == StatusbarPosition::Bottom, |el| {
             el.border_t_1().border_color(border_col)
         })
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(8.0))
-                .child(mode_pill)
-                .child(center_info),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(4.0))
-                .children(right_chips),
-        )
+        .child(mode_pill)
+        .child(main)
+        .children(right_chips)
         .into_any_element()
 }
 

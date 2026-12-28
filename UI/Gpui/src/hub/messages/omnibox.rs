@@ -265,20 +265,27 @@ impl Area for Omnibox {
                     String::from_utf8_lossy(&settings.0).into_owned(),
                 ));
             }
+            // Routed to the view's window, which records the visit unless it is private.
             hub_client::VIEW_VISITED_PAGE => {
-                let _view: ViewId = decoder.decode()?;
-                inbox.emit(OmniboxEvent::VisitedPage {
-                    url: url(decoder)?,
-                    title: decoder.decode()?,
-                    transition: decoder.decode()?,
-                });
+                let view: ViewId = decoder.decode()?;
+                inbox.emit_for(
+                    Some(view),
+                    OmniboxEvent::VisitedPage {
+                        url: url(decoder)?,
+                        title: decoder.decode()?,
+                        transition: decoder.decode()?,
+                    },
+                );
             }
             hub_client::VIEW_VISITED_PAGE_TITLE_CHANGE => {
-                let _view: ViewId = decoder.decode()?;
-                inbox.emit(OmniboxEvent::VisitedPageTitleChange {
-                    url: url(decoder)?,
-                    title: decoder.decode()?,
-                });
+                let view: ViewId = decoder.decode()?;
+                inbox.emit_for(
+                    Some(view),
+                    OmniboxEvent::VisitedPageTitleChange {
+                        url: url(decoder)?,
+                        title: decoder.decode()?,
+                    },
+                );
             }
             hub_client::WEB_UI_OPENED => inbox.emit(OmniboxEvent::WebUiOpened {
                 web_ui: decoder.decode()?,
