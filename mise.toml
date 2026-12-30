@@ -13,12 +13,35 @@ ninja = "latest"
 # rustup reads rust-toolchain.toml instead, which pins the engine and gives UI/Gpui the latest stable.
 
 [env]
+# Put rustup's proxies ahead of mise's shims so rust-toolchain.toml selects the pinned engine
+# toolchain and stable for UI/Gpui without hitting mise shim fallback recursion.
+_.path = ["{{ env.HOME }}/.cargo/bin"]
 # The engine build that provides the Hub and the llvm-libc headers the GPUI bindings need.
 FRET_BUILD = "{{ env.FRET_BUILD | default(value=config_root ~ '/Build/release') }}"
 # Four jobs keep the link steps within 14 GB of memory.
 CARGO_BUILD_JOBS = "4"
 
 # Engine
+
+[tasks."deps:check"]
+description = "Check system build tools that mise cannot install (see Documentation/BuildInstructionsLadybird.md)"
+run = '''
+missing=""
+for cmd in c++ curl git make bison flex autoconf automake libtoolize nasm patchelf pkg-config glslangValidator qmake6 rustup rustc cargo; do
+  command -v "$cmd" >/dev/null 2>&1 || missing="$missing $cmd"
+done
+if ! ls /usr/share/aclocal/ax_*.m4 >/dev/null 2>&1 && ! ls /opt/homebrew/share/aclocal/ax_*.m4 >/dev/null 2>&1; then
+  missing="$missing autoconf-archive"
+fi
+if [ -n "$missing" ]; then
+  echo "Missing system build dependencies:$missing" >&2
+  echo "See Documentation/BuildInstructionsLadybird.md for your distribution's install command." >&2
+  echo "Arch:   sudo pacman -S --needed autoconf autoconf-archive automake base-devel cmake curl git glslang libgl libpipewire libpulse libtool nasm ninja python qt6-base qt6-positioning qt6-tools qt6-wayland ttf-liberation tar unzip wayland xcb-util-wm zip" >&2
+  echo "Ubuntu: sudo apt install autoconf autoconf-archive automake build-essential cmake curl fonts-liberation2 git glslang-tools libdrm-dev libgl1-mesa-dev libncurses-dev libpipewire-0.3-dev libpulse-dev libtool libwayland-dev libxcb-icccm4-dev libxss-dev nasm ninja-build pkg-config python3-venv qt6-base-dev qt6-positioning-dev qt6-tools-dev-tools qt6-wayland tar unzip zip" >&2
+  exit 1
+fi
+echo "All required system build dependencies found."
+'''
 
 [tasks.build]
 description = "Build the engine and the Qt UI"
