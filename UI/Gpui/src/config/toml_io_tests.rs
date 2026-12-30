@@ -57,7 +57,7 @@ fn basedir_uses_config_and_data_subdirectories() {
     );
 }
 
-const XDG_CHILD_VAR: &str = "COCCINEL_CFGTEST_XDG_CHILD";
+const XDG_CHILD_VAR: &str = "FRET_CFGTEST_XDG_CHILD";
 const XDG_CHILD_TEST: &str = "config::toml_io::toml_io_tests::xdg_child_prints_resolved_paths";
 
 /// Runs `ConfigPaths::resolve(None)` in a child test process with the given environment, so this
@@ -99,8 +99,8 @@ fn xdg_child_prints_resolved_paths() {
 #[test]
 fn xdg_variables_choose_config_and_data_roots() {
     let (config_dir, data_dir) = resolve_in_child("/home/test", Some("/xdg/cfg"), Some("/xdg/data"));
-    assert_eq!(config_dir, Path::new("/xdg/cfg/coccinel"));
-    assert_eq!(data_dir, Path::new("/xdg/data/coccinel"));
+    assert_eq!(config_dir, Path::new("/xdg/cfg/fret"));
+    assert_eq!(data_dir, Path::new("/xdg/data/fret"));
 }
 
 #[test]
@@ -122,12 +122,12 @@ fn unset_empty_or_relative_xdg_variables_fall_back_to_home() {
         let (config_dir, data_dir) = resolve_in_child("/home/test", value, value);
         assert_eq!(
             config_dir,
-            Path::new("/home/test/.config/coccinel"),
+            Path::new("/home/test/.config/fret"),
             "XDG value {value:?}"
         );
         assert_eq!(
             data_dir,
-            Path::new("/home/test/.local/share/coccinel"),
+            Path::new("/home/test/.local/share/fret"),
             "XDG value {value:?}"
         );
     }
@@ -136,8 +136,8 @@ fn unset_empty_or_relative_xdg_variables_fall_back_to_home() {
 #[test]
 fn each_xdg_variable_applies_independently() {
     let (config_dir, data_dir) = resolve_in_child("/home/test", Some("/xdg/cfg"), None);
-    assert_eq!(config_dir, Path::new("/xdg/cfg/coccinel"));
-    assert_eq!(data_dir, Path::new("/home/test/.local/share/coccinel"));
+    assert_eq!(config_dir, Path::new("/xdg/cfg/fret"));
+    assert_eq!(data_dir, Path::new("/home/test/.local/share/fret"));
 }
 
 #[test]

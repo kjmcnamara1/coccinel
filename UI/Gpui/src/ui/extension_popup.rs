@@ -363,7 +363,7 @@ pub(super) fn open_extension_popup(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_background: WindowBackgroundAppearance::Transparent,
         inactive_frame_interval: None,
-        app_id: Some("coccinel-extension-popup".to_owned()),
+        app_id: Some("fret-extension-popup".to_owned()),
         ..Default::default()
     };
     let window = cx.open_window(options, move |_, cx| {

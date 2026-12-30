@@ -41,8 +41,8 @@ fn s(text: &str) -> SettingValue {
 fn resolve(name: &str, prefers_dark: bool) -> ResolvedTheme {
     resolve_theme(
         name,
-        "coccinel",
-        "coccinel-light",
+        "fret",
+        "fret-light",
         prefers_dark,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -63,7 +63,7 @@ fn builtin_list_has_the_common_themes_plus_auto() {
         assert!(BUILTIN_THEME_NAMES.contains(&name), "{name}");
     }
     // The older names still work.
-    assert_eq!(builtin_theme("one-dark").unwrap().name, "coccinel");
+    assert_eq!(builtin_theme("one-dark").unwrap().name, "fret");
     assert_eq!(builtin_theme("catppuccin").unwrap().name, "catppuccin-mocha");
     assert_eq!(builtin_theme("Gruvbox").unwrap().name, "gruvbox-dark");
 }
@@ -109,8 +109,8 @@ fn builtin_lookup_is_case_and_space_insensitive_and_auto_is_not_a_builtin() {
 }
 
 #[test]
-fn coccinel_builtin_is_the_default_theme() {
-    assert_eq!(builtin_theme("coccinel").unwrap(), ResolvedTheme::default());
+fn fret_builtin_is_the_default_theme() {
+    assert_eq!(builtin_theme("fret").unwrap(), ResolvedTheme::default());
 }
 
 #[test]
@@ -135,17 +135,17 @@ fn auto_uses_the_dark_or_light_setting_by_preference() {
 }
 
 #[test]
-fn auto_pointing_at_auto_or_empty_falls_back_to_coccinel_pair() {
+fn auto_pointing_at_auto_or_empty_falls_back_to_fret_pair() {
     let custom = BTreeMap::new();
     let none = BTreeMap::new();
-    assert_eq!(resolve_theme("auto", "auto", "", true, &custom, &none).name, "coccinel");
+    assert_eq!(resolve_theme("auto", "auto", "", true, &custom, &none).name, "fret");
     assert_eq!(
         resolve_theme("auto", "auto", "", false, &custom, &none).name,
-        "coccinel-light"
+        "fret-light"
     );
     assert_eq!(
         resolve_theme("auto", "  ", "AUTO", false, &custom, &none).name,
-        "coccinel-light"
+        "fret-light"
     );
 }
 

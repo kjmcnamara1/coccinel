@@ -24,7 +24,7 @@ const DEFAULT_UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 const YOUTUBE_SHIELD_MANIFEST: &str = r#"{
   "manifest_version": 3,
-  "name": "Coccinel YouTube Ad Shield",
+  "name": "Fret YouTube Ad Shield",
   "version": "1.0.0",
   "host_permissions": [
     "https://*.youtube.com/*",
@@ -48,8 +48,8 @@ const YOUTUBE_SHIELD_MANIFEST: &str = r#"{
 // Mirrors the core YouTube ad-stripping scriptlets from uAssets (filters.min.txt / quick-fixes.min.txt)
 // in the page's MAIN world at document_start so YouTube's CSP cannot block them on the first visit.
 const YOUTUBE_SHIELD_SCRIPT: &str = r#"(() => {
-    if (window.__coccinelYtShield) return;
-    window.__coccinelYtShield = true;
+    if (window.__fretYtShield) return;
+    window.__fretYtShield = true;
 
     const AD_KEYS = ["adPlacements", "playerAds", "adSlots", "adBreakHeartbeatParams"];
     const ENDPOINT_RE = /\/(?:youtubei\/v1\/(?:player|get_watch|next)|watch\?|playlist\?list=)/;
@@ -219,7 +219,7 @@ pub(super) fn ublock_origin_file(data_dir: &Path) -> PathBuf {
 }
 
 pub(super) fn youtube_shield_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("extensions").join("coccinel-yt-shield")
+    data_dir.join("extensions").join("fret-yt-shield")
 }
 
 pub(super) fn filter_list_cache_dir(data_dir: &Path) -> PathBuf {
@@ -484,7 +484,7 @@ mod tests {
     use crate::contract::SettingValue;
 
     fn temp_config(label: &str) -> (PathBuf, Config) {
-        let dir = std::env::temp_dir().join(format!("coccinel-ext-test-{}-{label}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fret-ext-test-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = ConfigPaths::from_dirs(dir.join("config"), dir.join("data"));
         let config = Config::new(paths);

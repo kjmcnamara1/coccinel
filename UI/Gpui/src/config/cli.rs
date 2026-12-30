@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Command-line argument parsing for the Coccinel GPUI browser.
+//! Command-line argument parsing for the Fret GPUI browser.
 
 use std::path::PathBuf;
 
@@ -15,11 +15,11 @@ use crate::contract::OpenTarget;
 use super::toml_io::ConfigPaths;
 
 pub const USAGE: &str = "\
-Usage: coccinel_gpui [options] [:command ...] [url ...]
+Usage: fret_gpui [options] [:command ...] [url ...]
 
-Coccinel options:
+Fret options:
   --basedir DIR        Keep the config in DIR/config, the data in DIR/data and the profile in DIR/profile
-  --hub PATH           The ladybird-hub to run (default: $COCCINEL_HUB)
+  --hub PATH           The ladybird-hub to run (default: $FRET_HUB)
   --target WHERE       Where URLs open: tab, tab-bg, window, current or private
   --app URL            Open URL in a standalone app-mode window without browser chrome
   --cpu-frames         Show frames the engine painted on the CPU
@@ -131,11 +131,11 @@ fn parse_target(value: &str) -> anyhow::Result<OpenTarget> {
 }
 
 impl CliOptions {
-    /// Parses CLI arguments from the process environment (falling back to `COCCINEL_HUB`).
+    /// Parses CLI arguments from the process environment (falling back to `FRET_HUB`).
     pub fn from_env() -> anyhow::Result<Self> {
         let mut options = Self::parse_args(std::env::args().skip(1))?;
         if options.hub_path.is_none() {
-            options.hub_path = std::env::var_os("COCCINEL_HUB").map(PathBuf::from);
+            options.hub_path = std::env::var_os("FRET_HUB").map(PathBuf::from);
         }
         Ok(options)
     }

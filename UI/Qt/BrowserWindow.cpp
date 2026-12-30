@@ -414,7 +414,7 @@ static QIcon const& app_icon(WebView::IsPrivate is_private)
     auto& cached_icon = is_private == WebView::IsPrivate::Yes ? private_icon : icon;
     if (cached_icon.isNull()) {
         QPixmap pixmap;
-        pixmap.load(is_private == WebView::IsPrivate::Yes ? ":/Icons/coccinel-private.png" : ":/Icons/coccinel.png");
+        pixmap.load(is_private == WebView::IsPrivate::Yes ? ":/Icons/fret-private.png" : ":/Icons/fret.png");
         cached_icon = QIcon(pixmap);
     }
     return cached_icon;

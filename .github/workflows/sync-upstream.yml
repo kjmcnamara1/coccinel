@@ -15,7 +15,7 @@ concurrency: sync-upstream
 
 jobs:
   sync:
-    if: github.repository == 'kjmcnamara1/coccinel'
+    if: github.repository == 'kjmcnamara1/fret'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.SYNC_TOKEN }}

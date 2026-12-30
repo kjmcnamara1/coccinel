@@ -482,8 +482,8 @@ fn notable_riptide_defaults() {
 fn lua_types_declare_every_setting_with_its_lua_type() {
     let text = lua_types_definitions();
     assert!(text.starts_with("---@meta\n"));
-    assert!(text.contains("---@class CoccinelConfig"));
-    assert!(text.contains("---@class CoccinelRuntime"));
+    assert!(text.contains("---@class FretConfig"));
+    assert!(text.contains("---@class FretRuntime"));
     for meta in all_settings() {
         assert!(text.contains(&format!("c[\"{}\"] = nil\n", meta.name)), "{}", meta.name);
     }
@@ -1018,7 +1018,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "content.notifications.app_name",
         r#"String"#,
-        r#"String("Coccinel")"#,
+        r#"String("Fret")"#,
         "None",
         "None",
     ),
@@ -1692,14 +1692,14 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "ui.auto_theme.dark",
         r#"String"#,
-        r#"String("coccinel")"#,
+        r#"String("fret")"#,
         "None",
         "None",
     ),
     (
         "ui.auto_theme.light",
         r#"String"#,
-        r#"String("coccinel-light")"#,
+        r#"String("fret-light")"#,
         "None",
         "None",
     ),
@@ -1711,7 +1711,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
     ),
     ("ui.overlay.width", r#"Int"#, r#"Int(640)"#, "Some(1)", "None"),
-    ("ui.theme", r#"String"#, r#"String("coccinel")"#, "None", "None"),
+    ("ui.theme", r#"String"#, r#"String("fret")"#, "None", "None"),
     (
         "url.auto_search",
         r#"Enum(["naive", "dns", "never", "schemeless"])"#,
@@ -1746,7 +1746,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "window.title_format",
         r#"String"#,
-        r#"String("{perc}{current_title}{title_sep}Coccinel")"#,
+        r#"String("{perc}{current_title}{title_sep}Fret")"#,
         "None",
         "None",
     ),

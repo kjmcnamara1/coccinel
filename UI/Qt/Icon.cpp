@@ -1276,7 +1276,7 @@ QSize physical_size_for_device_pixel_ratio(QSize size, qreal device_pixel_ratio)
     };
 }
 
-// Coccinel's ladybug in one color, in the units of UI/Icons/coccinel.svg: the head, the pronotum and the wing cases, with
+// Fret's ladybug in one color, in the units of UI/Icons/fret.svg: the head, the pronotum and the wing cases, with
 // the seven spots, the seam between the wing cases and the edge of the pronotum cut out. The legs and antennae are left
 // out, as they would be thinner than a pixel at the button's size.
 static QPainterPath create_logomark()

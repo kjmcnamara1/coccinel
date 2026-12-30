@@ -260,7 +260,7 @@ fn auto_follow_names_parse_with_aliases_and_fall_back_to_always() {
 #[test]
 fn hints_config_from_schema_defaults_matches_riptide_defaults() {
     // `Config::new` does not touch the disk; the paths only need to be unique.
-    let dir = std::env::temp_dir().join(format!("coccinel-hints-tests-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("fret-hints-tests-{}", std::process::id()));
     let config = Config::new(ConfigPaths::from_dirs(dir.clone(), dir));
     let cfg = HintsConfig::from_config(&config, None);
     assert_eq!(cfg.mode, HintMode::Letter);

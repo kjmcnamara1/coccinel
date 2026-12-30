@@ -230,12 +230,12 @@ pub(super) fn init_app_runtime(cli: &CliOptions) -> anyhow::Result<Rc<RefCell<Ap
         eprintln!("Could not load quickmarks: {error}");
         Quickmarks::load(paths.quickmarks_file.clone()).unwrap_or_else(|_| {
             // Fallback only if path cannot be created.
-            Quickmarks::load(std::env::temp_dir().join("coccinel-quickmarks-fallback")).expect("fallback quickmarks")
+            Quickmarks::load(std::env::temp_dir().join("fret-quickmarks-fallback")).expect("fallback quickmarks")
         })
     });
     let plain_bookmarks = PlainBookmarks::load(&paths.bookmarks_urls_file).unwrap_or_else(|error| {
         eprintln!("Could not load plain bookmarks: {error}");
-        PlainBookmarks::load(std::env::temp_dir().join("coccinel-bookmarks-fallback")).expect("fallback bookmarks")
+        PlainBookmarks::load(std::env::temp_dir().join("fret-bookmarks-fallback")).expect("fallback bookmarks")
     });
     let sessions = SessionStore::new(&paths.sessions_dir);
     let watcher = ConfigWatcher::new(&paths);
@@ -5708,7 +5708,7 @@ mod tests {
     };
 
     fn temp_basedir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("coccinel-riptide-int-{label}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fret-riptide-int-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("config")).unwrap();
         fs::create_dir_all(dir.join("data")).unwrap();

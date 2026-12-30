@@ -633,7 +633,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 
 pub fn is_internal_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("riptide://") || lower.starts_with("coccinel://") || lower.starts_with("about:")
+    lower.starts_with("riptide://") || lower.starts_with("fret://") || lower.starts_with("about:")
 }
 
 pub fn extract_host(url: &str) -> Option<&str> {

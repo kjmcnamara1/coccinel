@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repository is
 
-Coccinel is a fork of the [Ladybird](https://github.com/LadybirdBrowser/ladybird) browser. The goal is to keep
+Fret is a fork of the [Ladybird](https://github.com/LadybirdBrowser/ladybird) browser. The goal is to keep
 Ladybird's engine and visual style, and rework the browser UI to be keyboard-driven and deeply customizable
 (Riptide-level) while staying as polished as Arc or Zen. Planned features:
 
@@ -15,8 +15,8 @@ Ladybird's engine and visual style, and rework the browser UI to be keyboard-dri
 - A dotfile config directory, with Lua for complex scripting
 - Connecting an AI subscription account to chat with and to drive the browser
 
-Remotes and branches: `upstream` is Ladybird and `origin` is the public fork (`kjmcnamara1/coccinel`). `master`
-mirrors `upstream/master` and never carries fork commits. All Coccinel work goes on `main`, which merges
+Remotes and branches: `upstream` is Ladybird and `origin` is the public fork (`kjmcnamara1/fret`). `master`
+mirrors `upstream/master` and never carries fork commits. All Fret work goes on `main`, which merges
 `upstream/master` regularly. Nothing is renamed yet. Upstream changes daily, so keep fork work concentrated in the
 UI layer and in new files rather than spread through the engine; that keeps the merges manageable.
 

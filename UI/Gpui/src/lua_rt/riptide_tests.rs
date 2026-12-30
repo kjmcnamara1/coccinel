@@ -33,7 +33,7 @@ struct Tmp {
 impl Tmp {
     fn new(label: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("coccinel_riptide_{label}_{}_{id}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("fret_riptide_{label}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(path.join("config")).unwrap();
         fs::create_dir_all(path.join("data")).unwrap();
@@ -1123,12 +1123,12 @@ fn spawn_missing_program_sets_error_and_nil_code() {
     eval(
         &mut rt,
         r#"
-        rt.spawn({ "coccinel-definitely-not-a-program" }, function(r)
+        rt.spawn({ "fret-definitely-not-a-program" }, function(r)
             assert(r.code == nil and r.error ~= nil)
             rt.notify("failed")
         end)
         rt.spawn({}, function(r) assert(r.error ~= nil) rt.notify("empty") end)
-        assert(rt.which("coccinel-definitely-not-a-program") == nil)
+        assert(rt.which("fret-definitely-not-a-program") == nil)
         "#,
     );
     let mut got = notes(&poll_async_until(&mut rt, 2));
@@ -1766,7 +1766,7 @@ fn page_permission_matches_host_pattern_and_never_internal_pages() {
         ("https://example.org/", "false"),
         ("about:blank", "false"),
         ("riptide://settings", "false"),
-        ("coccinel://newtab", "false"),
+        ("fret://newtab", "false"),
     ] {
         rt.update_snapshot(snapshot(url));
         let actions = rt.invoke_command("probe-page", "").unwrap();

@@ -24,9 +24,9 @@ pub(in crate::ui) fn webapp_app_id(url: &str) -> String {
         .collect();
     let slug = slug.trim_matches('-');
     if slug.is_empty() {
-        "coccinel-app".to_owned()
+        "fret-app".to_owned()
     } else {
-        format!("coccinel-app-{slug}")
+        format!("fret-app-{slug}")
     }
 }
 
@@ -56,7 +56,7 @@ pub(in crate::ui) fn open_window(
     let options = WindowOptions {
         window_background: WindowBackgroundAppearance::Transparent,
         inactive_frame_interval: None,
-        app_id: Some(app_id.unwrap_or_else(|| "coccinel-gpui".to_owned())),
+        app_id: Some(app_id.unwrap_or_else(|| "fret-gpui".to_owned())),
         ..Default::default()
     };
     let window = cx.open_window(options, move |_, cx| {
@@ -88,7 +88,7 @@ pub(in crate::ui) fn open_window_with_views(
     let options = WindowOptions {
         window_background: WindowBackgroundAppearance::Transparent,
         inactive_frame_interval: None,
-        app_id: Some("coccinel-gpui".to_owned()),
+        app_id: Some("fret-gpui".to_owned()),
         ..Default::default()
     };
     let window = cx.open_window(options, move |_, cx| {
@@ -167,11 +167,11 @@ mod tests {
 
     #[test]
     fn webapp_app_id_sanitizes_host() {
-        assert_eq!(webapp_app_id("https://chatgpt.com/"), "coccinel-app-chatgpt-com");
+        assert_eq!(webapp_app_id("https://chatgpt.com/"), "fret-app-chatgpt-com");
         assert_eq!(
             webapp_app_id("https://mail.proton.me:8443/u/0/inbox"),
-            "coccinel-app-mail-proton-me"
+            "fret-app-mail-proton-me"
         );
-        assert_eq!(webapp_app_id(""), "coccinel-app");
+        assert_eq!(webapp_app_id(""), "fret-app");
     }
 }

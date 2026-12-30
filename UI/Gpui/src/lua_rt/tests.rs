@@ -31,7 +31,7 @@ impl TempDirGuard {
     fn new(label: &str) -> Self {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("coccinel_lua_rt_{label}_{pid}_{id}"));
+        let path = std::env::temp_dir().join(format!("fret_lua_rt_{label}_{pid}_{id}"));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -479,9 +479,9 @@ fn json_round_trip_and_null_nil() {
         assert(decoded.b == nil)
         assert(decoded.c[1] == true)
         assert(decoded.c[2] == "x")
-        local encoded = rt.json.encode({ name = "coccinel", items = { "one", "two" } })
+        local encoded = rt.json.encode({ name = "fret", items = { "one", "two" } })
         local back = rt.json.decode(encoded)
-        assert(back.name == "coccinel")
+        assert(back.name == "fret")
         assert(back.items[1] == "one")
         assert(back.items[2] == "two")
         "#,

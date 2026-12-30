@@ -210,8 +210,8 @@ fn arguments_after_double_dash_pass_through_to_the_hub() {
 }
 
 #[test]
-fn without_basedir_config_paths_end_in_coccinel() {
+fn without_basedir_config_paths_end_in_fret() {
     let paths = parse(&[]).config_paths();
-    assert!(paths.config_dir.ends_with("coccinel"));
-    assert!(paths.data_dir.ends_with("coccinel"));
+    assert!(paths.config_dir.ends_with("fret"));
+    assert!(paths.data_dir.ends_with("fret"));
 }

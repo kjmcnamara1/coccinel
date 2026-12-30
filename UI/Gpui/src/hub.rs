@@ -182,7 +182,7 @@ impl Hub {
                 view: None,
             },
             areas: messages::areas(),
-            traced: std::env::var("COCCINEL_TRACE")
+            traced: std::env::var("FRET_TRACE")
                 .is_ok_and(|value| value == "1")
                 .then(HashSet::new),
         };

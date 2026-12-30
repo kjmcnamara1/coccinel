@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::contract::{MessageLevel, Mode, ResolvedTheme, SettingValue};
 
 /// The `prompt()` message that marks a request of a browser page; its default value holds the JSON request.
-pub const PAGE_PROMPT: &str = "coccinel:internal-page";
+pub const PAGE_PROMPT: &str = "fret:internal-page";
 
 /// The browser's own pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +96,7 @@ impl BuiltinView {
     }
 
     /// The page an address opens, and the filter that its `?q=` gives. The addresses of Ladybird's own pages that
-    /// Coccinel has no page for open the list of pages.
+    /// Fret has no page for open the list of pages.
     pub fn for_url(url: &str) -> Option<(Self, Option<String>)> {
         const LADYBIRD_PAGES: &[&str] = &["crashes", "extensions", "licenses", "newtab", "support", "welcome"];
         let url = url.trim();
@@ -533,7 +533,7 @@ fn sections_of(view: BuiltinView, data: &PageData) -> Vec<(String, Vec<Row>)> {
         }
         BuiltinView::Version => {
             for (name, value) in &data.facts {
-                push("Coccinel", Row::new(name, value, ""));
+                push("Fret", Row::new(name, value, ""));
             }
         }
         BuiltinView::About => {

@@ -64,7 +64,7 @@ fn data() -> CompletionData {
                 desc: "Default zoom level".to_owned(),
             },
         ],
-        themes: vec!["coccinel".to_owned(), "gruvbox".to_owned(), "nord".to_owned()],
+        themes: vec!["fret".to_owned(), "gruvbox".to_owned(), "nord".to_owned()],
         tabs: vec![
             TabEntry {
                 index: 1,
@@ -228,7 +228,7 @@ fn explicit_trigger_ignores_min_chars() {
     assert!(!generate_completions(":z", &data(), &cfg, URL, true).is_empty());
     assert_eq!(
         values(&generate_completions(":theme ", &data(), &cfg, URL, true)),
-        ["coccinel", "gruvbox", "nord"]
+        ["fret", "gruvbox", "nord"]
     );
 }
 

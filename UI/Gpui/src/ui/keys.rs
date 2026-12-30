@@ -9,7 +9,7 @@
 use gpui::{App, KeyBinding, actions};
 
 actions!(
-    coccinel,
+    fret,
     [
         TogglePalette,
         EditLocation,

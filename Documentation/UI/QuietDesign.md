@@ -338,8 +338,8 @@ Every floating surface has a 1 px hairline ring (`edge`). Shadows are added by l
 
 ### The logomark
 
-- The mark is Coccinel's ladybug, a seven-spot ladybug seen from above, drawn flat in red,
-  black and cream. Its master artwork is `UI/Icons/coccinel.svg`.
+- The mark is Fret's ladybug, a seven-spot ladybug seen from above, drawn flat in red,
+  black and cream. Its master artwork is `UI/Icons/fret.svg`.
 - On dark surfaces the ladybug gets a pale outline, so its black head and legs don't fade.
   No shadows inside the window.
 - On the Ladybird button the mark is a single-color silhouette in the theme's colors: the

@@ -168,8 +168,8 @@ fn permission_text(request: &PermissionRequest) -> (String, String) {
     let feature = permission_feature(request.name);
     if request.kind == 1 {
         return (
-            format!("Coccinel cannot {feature}"),
-            format!("Your system's privacy settings do not let Coccinel {feature}."),
+            format!("Fret cannot {feature}"),
+            format!("Your system's privacy settings do not let Fret {feature}."),
         );
     }
     let requester = if request.is_file {
@@ -183,7 +183,7 @@ fn permission_text(request: &PermissionRequest) -> (String, String) {
         })
     };
     let hint = if request.show_os_hint {
-        format!("Your system will then ask you to let Coccinel {feature}.")
+        format!("Your system will then ask you to let Fret {feature}.")
     } else {
         String::new()
     };
@@ -506,7 +506,7 @@ impl Shell {
             }
             Request::Notice(text) => {
                 labels = ("OK".into(), "");
-                (Kind::Notice, "Coccinel".to_owned(), text, None)
+                (Kind::Notice, "Fret".to_owned(), text, None)
             }
             Request::Select(_) | Request::Files { .. } | Request::DownloadPath(_) => {
                 unreachable!("not a dialog of the page")

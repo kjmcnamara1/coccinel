@@ -35,7 +35,7 @@ pub(super) fn frames_per_second(window: &Window, cx: &App) -> f64 {
                 .min()
         })
         .map(|interval| 1.0 / interval.as_secs_f64())
-        .or_else(|| std::env::var("COCCINEL_FPS").ok()?.parse().ok())
+        .or_else(|| std::env::var("FRET_FPS").ok()?.parse().ok())
         .unwrap_or(60.0)
 }
 

@@ -106,7 +106,7 @@ QPixmap create_chrome_icon_pixmap(ChromeIcon, QColor, qreal device_pixel_ratio);
 
 QSize physical_size_for_device_pixel_ratio(QSize size, qreal device_pixel_ratio);
 
-// Fills Coccinel's ladybug logomark, centered in the given rect.
+// Fills Fret's ladybug logomark, centered in the given rect.
 void paint_logomark(QPainter&, QRectF const&, QBrush const&);
 
 }

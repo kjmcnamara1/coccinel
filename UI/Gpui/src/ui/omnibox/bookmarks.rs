@@ -230,7 +230,7 @@ mod tests {
     use super::*;
 
     fn store(name: &str, contents: Option<&str>) -> Bookmarks {
-        let directory = std::env::temp_dir().join(format!("coccinel-bookmarks-{name}-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("fret-bookmarks-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("Bookmarks.json");
         let _ = std::fs::remove_file(&path);

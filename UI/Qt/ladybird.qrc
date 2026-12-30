@@ -1,8 +1,8 @@
 <!DOCTYPE RCC><RCC version="1.0">
     <qresource>
-        <file>../Icons/coccinel.png</file>
-        <file>../Icons/coccinel-dark.png</file>
-        <file>../Icons/coccinel-private.png</file>
+        <file>../Icons/fret.png</file>
+        <file>../Icons/fret-dark.png</file>
+        <file>../Icons/fret-private.png</file>
         <file>OrcaScripts/Ladybird/__init__.py</file>
         <file>OrcaScripts/Ladybird/script.py</file>
         <file>OrcaScripts/Ladybird/script_utilities.py</file>

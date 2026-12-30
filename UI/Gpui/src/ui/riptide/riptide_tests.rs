@@ -12,14 +12,14 @@ use std::path::PathBuf;
 use super::*;
 
 fn temp_basedir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("coccinel-riptide-shell-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("fret-riptide-shell-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("config")).unwrap();
     dir
 }
 
 fn default_config() -> Config {
-    let base = std::env::temp_dir().join("coccinel-riptide-shell-never-written");
+    let base = std::env::temp_dir().join("fret-riptide-shell-never-written");
     let mut config = Config::new(ConfigPaths::from_dirs(base.join("config"), base.join("data")));
     config
         .set_from_str(

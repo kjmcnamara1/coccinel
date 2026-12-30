@@ -439,8 +439,8 @@ fn dict_add_and_remove_edit_one_key() {
 #[test]
 fn per_site_darkmode_takes_precedence_over_domain() {
     let mut cfg = Config::new(ConfigPaths::from_dirs(
-        PathBuf::from("/tmp/coccinel-dm-cfg"),
-        PathBuf::from("/tmp/coccinel-dm-data"),
+        PathBuf::from("/tmp/fret-dm-cfg"),
+        PathBuf::from("/tmp/fret-dm-data"),
     ));
     cfg.set("colors.webpage.darkmode.enabled", SettingValue::Bool(false), None)
         .unwrap();
@@ -463,8 +463,8 @@ fn per_site_darkmode_takes_precedence_over_domain() {
 #[test]
 fn url_searchengines_uses_vimium_c_syntax() {
     let mut cfg = Config::new(ConfigPaths::from_dirs(
-        PathBuf::from("/tmp/coccinel-se-cfg"),
-        PathBuf::from("/tmp/coccinel-se-data"),
+        PathBuf::from("/tmp/fret-se-cfg"),
+        PathBuf::from("/tmp/fret-se-data"),
     ));
     cfg.dict_add(
         "url.searchengines",

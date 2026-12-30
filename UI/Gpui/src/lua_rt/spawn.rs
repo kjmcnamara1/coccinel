@@ -213,7 +213,7 @@ fn run_process(
 pub fn secret_tool_lookup_background(id: u64, scope: String, option: String, tx: Sender<AsyncCompletion>) {
     thread::spawn(move || {
         let output = Command::new("secret-tool")
-            .args(["lookup", "application", "coccinel", "plugin", &scope, "option", &option])
+            .args(["lookup", "application", "fret", "plugin", &scope, "option", &option])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -58,13 +58,13 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     if cli.show_version {
-        println!("coccinel {}", env!("CARGO_PKG_VERSION"));
+        println!("fret {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let hub_path = cli
         .hub_path
         .clone()
-        .context("pass --hub or set COCCINEL_HUB to the path of the Hub")?;
+        .context("pass --hub or set FRET_HUB to the path of the Hub")?;
     if cli.show_help {
         print!("{}", crate::config::USAGE);
         // The engine options are Ladybird's, so its own help lists them.
@@ -239,7 +239,7 @@ impl Shell {
             })
             .detach();
 
-        if std::env::var("COCCINEL_TRACE").is_ok_and(|value| value == "1") {
+        if std::env::var("FRET_TRACE").is_ok_and(|value| value == "1") {
             cx.spawn(async move |shell, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;

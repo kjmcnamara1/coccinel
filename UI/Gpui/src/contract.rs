@@ -355,7 +355,7 @@ impl ResolvedTheme {
 
 impl Default for ResolvedTheme {
     fn default() -> Self {
-        crate::config::themes::builtin_theme("coccinel").expect("the coccinel theme is built in")
+        crate::config::themes::builtin_theme("fret").expect("the fret theme is built in")
     }
 }
 

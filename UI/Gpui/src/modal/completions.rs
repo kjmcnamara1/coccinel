@@ -667,7 +667,7 @@ mod tests {
                 value: "true".to_owned(),
                 desc: "Wrap search".to_owned(),
             }],
-            themes: vec!["coccinel".to_owned(), "gruvbox".to_owned()],
+            themes: vec!["fret".to_owned(), "gruvbox".to_owned()],
             tabs: vec![TabEntry {
                 index: 1,
                 title: "Docs".to_owned(),
