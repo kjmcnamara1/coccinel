@@ -137,7 +137,7 @@ fn empty_pages_say_so() {
 #[test]
 fn theme_colors_become_css_properties() {
     let css = theme_css(&ResolvedTheme::default());
-    assert!(css.starts_with("--bg:#282c33;"));
+    assert!(css.starts_with("--bg:#1e1815;"));
     assert!(css.ends_with("color-scheme:dark"));
 }
 

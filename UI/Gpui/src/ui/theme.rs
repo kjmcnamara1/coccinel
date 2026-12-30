@@ -4,26 +4,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The dark tokens of Documentation/UI/QuietDesign.md, and the metrics of the chrome.
+//! Default dark palette tokens matching the `fret` theme, and the metrics of the chrome.
 
-pub const STRIP: u32 = 0x2f343e;
-pub const TOOLBAR: u32 = 0x2f343e;
-pub const FIELD: u32 = 0x282c33ff;
-pub const TEXT: u32 = 0xdce0e5;
-pub const MUTED: u32 = 0xa9afbc;
-pub const ICON: u32 = 0xc8ccd4;
-pub const DISABLED: u32 = 0x5d636f;
-pub const HOVER: u32 = 0x363c46ff;
-pub const PAGE: u32 = 0x282c33;
-pub const EDGE: u32 = 0x464b57ff;
-pub const SELECTED_ROW: u32 = 0x454a56;
-pub const ACCENT: u32 = 0x74ade8;
+pub const STRIP: u32 = 0x28201b;
+pub const TOOLBAR: u32 = 0x28201b;
+pub const FIELD: u32 = 0x1e1815ff;
+pub const TEXT: u32 = 0xf5eee2;
+pub const MUTED: u32 = 0xb8b0a4;
+pub const ICON: u32 = 0xdcd5c9;
+pub const DISABLED: u32 = 0x716459;
+pub const HOVER: u32 = 0x332720ff;
+pub const PAGE: u32 = 0x1e1815;
+pub const EDGE: u32 = 0x433227ff;
+pub const SELECTED_ROW: u32 = 0x433227;
+pub const ACCENT: u32 = 0xd96b38;
 /// The `pop` token, of menus and popovers.
-pub const POP: u32 = 0x2f343e;
+pub const POP: u32 = 0x28201b;
 /// The text of the find bar when nothing matches.
-pub const NO_MATCHES: u32 = 0xff9a8f;
+pub const NO_MATCHES: u32 = 0xd97166;
 /// The `pop` token, opaque so that text over a page stays readable.
-pub const PALETTE: u32 = 0x2f343eff;
+pub const PALETTE: u32 = 0x28201bff;
 
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
 pub const PANE_GAP: f32 = 6.0;

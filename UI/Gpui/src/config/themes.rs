@@ -16,12 +16,14 @@ use crate::contract::{FontSpec, ResolvedTheme, SettingValue, ThemePalette, Theme
 
 use super::schema::parse_color;
 
-/// The built-in themes: a name, whether it is dark, and its palette. `fret` and `fret-light` are Zed's
-/// One Dark and One Light.
+/// The built-in themes: a name, whether it is dark, and its palette. `fret` and `fret-light` use the
+/// soundhole icon's ebony, rosewood, spruce, ivory, brass, and copper palette.
 #[rustfmt::skip]
 const PRESETS: &[(&str, bool, ThemePalette)] = &[
-    ("fret", true, ThemePalette { base: 0x282c_33ff, surface: 0x2f34_3eff, surface2: 0x363c_46ff, surface3: 0x454a_56ff, fg: 0xdce0_e5ff, muted: 0xa9af_bcff, accent: 0x74ad_e8ff, yellow: 0xdec1_84ff, red: 0xd072_77ff, green: 0xa1c1_81ff, blue: 0x74ad_e8ff, orange: 0xbf95_6aff }),
-    ("fret-light", false, ThemePalette { base: 0xfafa_faff, surface: 0xebeb_ecff, surface2: 0xdfdf_e0ff, surface3: 0xc9c9_caff, fg: 0x2425_29ff, muted: 0x5858_5aff, accent: 0x5c78_e2ff, yellow: 0xa488_19ff, red: 0xd361_51ff, green: 0x669f_59ff, blue: 0x5c78_e2ff, orange: 0xad6e_25ff }),
+    ("fret", true, ThemePalette { base: 0x1e18_15ff, surface: 0x2820_1bff, surface2: 0x3327_20ff, surface3: 0x4332_27ff, fg: 0xf5ee_e2ff, muted: 0xb8b0_a4ff, accent: 0xd96b_38ff, yellow: 0xd9a0_5bff, red: 0xd971_66ff, green: 0x95ab_74ff, blue: 0x7ea1_a6ff, orange: 0xc981_4dff }),
+    ("fret-light", false, ThemePalette { base: 0xf5ee_e2ff, surface: 0xe8df_d0ff, surface2: 0xddd0_b9ff, surface3: 0xd0bf_a2ff, fg: 0x1e18_15ff, muted: 0x523c_2dff, accent: 0x9641_1cff, yellow: 0x7852_18ff, red: 0x9633_29ff, green: 0x4360_31ff, blue: 0x3159_60ff, orange: 0x8e4a_1cff }),
+    ("one-dark", true, ThemePalette { base: 0x282c_33ff, surface: 0x2f34_3eff, surface2: 0x363c_46ff, surface3: 0x454a_56ff, fg: 0xdce0_e5ff, muted: 0xa9af_bcff, accent: 0x74ad_e8ff, yellow: 0xdec1_84ff, red: 0xd072_77ff, green: 0xa1c1_81ff, blue: 0x74ad_e8ff, orange: 0xbf95_6aff }),
+    ("one-light", false, ThemePalette { base: 0xfafa_faff, surface: 0xebeb_ecff, surface2: 0xdfdf_e0ff, surface3: 0xc9c9_caff, fg: 0x2425_29ff, muted: 0x5858_5aff, accent: 0x5c78_e2ff, yellow: 0xa488_19ff, red: 0xd361_51ff, green: 0x669f_59ff, blue: 0x5c78_e2ff, orange: 0xad6e_25ff }),
     ("nord", true, ThemePalette { base: 0x2e34_40ff, surface: 0x3b42_52ff, surface2: 0x434c_5eff, surface3: 0x4c56_6aff, fg: 0xecef_f4ff, muted: 0xa5b1_c5ff, accent: 0x88c0_d0ff, yellow: 0xebcb_8bff, red: 0xbf61_6aff, green: 0xa3be_8cff, blue: 0x81a1_c1ff, orange: 0xd087_70ff }),
     ("dracula", true, ThemePalette { base: 0x282a_36ff, surface: 0x2f31_40ff, surface2: 0x383b_4dff, surface3: 0x4447_5aff, fg: 0xf8f8_f2ff, muted: 0x9aa5_c9ff, accent: 0xbd93_f9ff, yellow: 0xf1fa_8cff, red: 0xff55_55ff, green: 0x50fa_7bff, blue: 0x8be9_fdff, orange: 0xffb8_6cff }),
     ("catppuccin-latte", false, ThemePalette { base: 0xeff1_f5ff, surface: 0xe6e9_efff, surface2: 0xccd0_daff, surface3: 0xbcc0_ccff, fg: 0x4c4f_69ff, muted: 0x6c6f_85ff, accent: 0x1e66_f5ff, yellow: 0xdf8e_1dff, red: 0xd20f_39ff, green: 0x40a0_2bff, blue: 0x209f_b5ff, orange: 0xfe64_0bff }),
@@ -50,8 +52,6 @@ const PRESETS: &[(&str, bool, ThemePalette)] = &[
 
 /// Older names of built-in themes.
 const ALIASES: &[(&str, &str)] = &[
-    ("one-dark", "fret"),
-    ("one-light", "fret-light"),
     ("catppuccin", "catppuccin-mocha"),
     ("gruvbox", "gruvbox-dark"),
     ("solarized", "solarized-dark"),
@@ -61,6 +61,8 @@ const ALIASES: &[(&str, &str)] = &[
 pub const BUILTIN_THEME_NAMES: &[&str] = &[
     "fret",
     "fret-light",
+    "one-dark",
+    "one-light",
     "nord",
     "dracula",
     "catppuccin-latte",

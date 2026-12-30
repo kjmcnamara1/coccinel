@@ -62,10 +62,37 @@ fn builtin_list_has_the_common_themes_plus_auto() {
     ] {
         assert!(BUILTIN_THEME_NAMES.contains(&name), "{name}");
     }
+    // `one-dark` and `one-light` remain distinct built-in themes after `fret` adopted the soundhole palette.
+    assert!(BUILTIN_THEME_NAMES.contains(&"one-dark"));
+    assert!(BUILTIN_THEME_NAMES.contains(&"one-light"));
+    assert_eq!(builtin_theme("one-dark").unwrap().name, "one-dark");
+    assert_eq!(builtin_theme("one-light").unwrap().name, "one-light");
+    assert_ne!(
+        builtin_theme("one-dark").unwrap().palette,
+        builtin_theme("fret").unwrap().palette
+    );
+    assert_ne!(
+        builtin_theme("one-light").unwrap().palette,
+        builtin_theme("fret-light").unwrap().palette
+    );
     // The older names still work.
-    assert_eq!(builtin_theme("one-dark").unwrap().name, "fret");
     assert_eq!(builtin_theme("catppuccin").unwrap().name, "catppuccin-mocha");
     assert_eq!(builtin_theme("Gruvbox").unwrap().name, "gruvbox-dark");
+}
+
+#[test]
+fn fret_themes_use_the_soundhole_icon_palette() {
+    let dark = builtin_theme("fret").unwrap();
+    assert_eq!(dark.palette.base, 0x1e18_15ff);
+    assert_eq!(dark.palette.fg, 0xf5ee_e2ff);
+    assert_eq!(dark.palette.accent, 0xd96b_38ff);
+    assert_eq!(dark.palette.yellow, 0xd9a0_5bff);
+
+    let light = builtin_theme("fret-light").unwrap();
+    assert_eq!(light.palette.base, 0xf5ee_e2ff);
+    assert_eq!(light.palette.surface, 0xe8df_d0ff);
+    assert_eq!(light.palette.fg, 0x1e18_15ff);
+    assert_eq!(light.palette.accent, 0x9641_1cff);
 }
 
 #[test]
