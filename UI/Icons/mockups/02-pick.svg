@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret icon mockup 2: Plectrum">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#f4f0e8"/>
+  <!-- Stylized rounded triangle guitar pick, tilted slightly -->
+  <g transform="rotate(-12 128 128)">
+    <path d="M128 46 C176 46 202 74 196 116 C190 156 156 206 128 214 C100 206 66 156 60 116 C54 74 80 46 128 46 Z" fill="#c9562b"/>
+    <!-- Subtle inner bevel highlight -->
+    <path d="M128 58 C166 58 188 80 183 114 C178 148 149 189 128 198" fill="none" stroke="#e48057" stroke-width="3" stroke-linecap="round" opacity="0.55"/>
+    <!-- Negative-space fret bars across the pick -->
+    <rect x="84" y="96" width="88" height="10" rx="5" fill="#f4f0e8"/>
+    <rect x="92" y="126" width="72" height="10" rx="5" fill="#f4f0e8"/>
+    <!-- Center fret dot -->
+    <circle cx="128" cy="162" r="10" fill="#f4f0e8"/>
+  </g>
+</svg>

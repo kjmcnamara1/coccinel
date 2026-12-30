@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret icon mockup 3: F Monogram">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1b1c1f"/>
+  <!-- Quiet geometric F built from neck + two fret bars + inlay dot -->
+  <!-- Subtle background guide strings -->
+  <line x1="128" y1="48" x2="128" y2="208" stroke="#2d3036" stroke-width="3" stroke-linecap="round"/>
+  <line x1="164" y1="48" x2="164" y2="208" stroke="#2d3036" stroke-width="3" stroke-linecap="round"/>
+  <!-- Primary vertical neck/stem -->
+  <rect x="74" y="54" width="24" height="148" rx="12" fill="#f2efe9"/>
+  <!-- Upper fret bar -->
+  <rect x="74" y="54" width="112" height="24" rx="12" fill="#f2efe9"/>
+  <!-- Middle fret bar (brass accent) -->
+  <rect x="74" y="114" width="84" height="24" rx="12" fill="#d9a05b"/>
+  <!-- Inlay dot completing the fretboard nod -->
+  <circle cx="174" cy="126" r="12" fill="#d96b38"/>
+</svg>
