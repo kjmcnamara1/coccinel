@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret icon mockup 8: Soundhole Strings to Keys">
+  <defs>
+    <clipPath id="hole-clip">
+      <circle cx="128" cy="128" r="68"/>
+    </clipPath>
+  </defs>
+  <!-- Warm spruce acoustic top -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#e6cfa8"/>
+  <!-- Rosette rings -->
+  <circle cx="128" cy="128" r="88" fill="none" stroke="#8a5a36" stroke-width="4"/>
+  <circle cx="128" cy="128" r="78" fill="none" stroke="#3b281c" stroke-width="10"/>
+  <!-- Deep soundhole aperture -->
+  <circle cx="128" cy="128" r="68" fill="#1e1815"/>
+  <g clip-path="url(#hole-clip)">
+    <!-- Subtle upper fret wire behind strings -->
+    <line x1="56" y1="86" x2="200" y2="86" stroke="#3b281c" stroke-width="4"/>
+    <!-- Four vertical strings descending into the bridge -->
+    <line x1="92" y1="54" x2="92" y2="118" stroke="#f5eee2" stroke-width="7"/>
+    <line x1="116" y1="54" x2="116" y2="118" stroke="#e8dfd0" stroke-width="5.5"/>
+    <line x1="140" y1="54" x2="140" y2="118" stroke="#d9a05b" stroke-width="4.2"/>
+    <line x1="164" y1="54" x2="164" y2="118" stroke="#d96b38" stroke-width="3.2"/>
+    <!-- Center nut / bridge bar dividing strings and keys -->
+    <rect x="56" y="116" width="144" height="6" fill="#8a5a36"/>
+    <rect x="56" y="116" width="144" height="2" fill="#c99c6d" opacity="0.65"/>
+    <!-- Four matching beveled mechanical keys below -->
+    <!-- Key 1 (ivory) -->
+    <rect x="82" y="128" width="20" height="36" rx="5" fill="#bfb099"/>
+    <rect x="84.5" y="130" width="15" height="26" rx="3.2" fill="#f5eee2"/>
+    <!-- Key 2 (parchment) -->
+    <rect x="106" y="128" width="20" height="36" rx="5" fill="#b3a48d"/>
+    <rect x="108.5" y="130" width="15" height="26" rx="3.2" fill="#e8dfd0"/>
+    <!-- Key 3 (brass, with homing bar) -->
+    <rect x="130" y="128" width="20" height="36" rx="5" fill="#9c6e37"/>
+    <rect x="132.5" y="130" width="15" height="26" rx="3.2" fill="#d9a05b"/>
+    <rect x="135.5" y="149.5" width="9" height="2.6" rx="1.3" fill="#3b281c"/>
+    <!-- Key 4 (copper, slightly depressed) -->
+    <rect x="154" y="131.5" width="20" height="32.5" rx="5" fill="#96411c"/>
+    <rect x="156.5" y="133.5" width="15" height="23" rx="3.2" fill="#d96b38"/>
+  </g>
+</svg>

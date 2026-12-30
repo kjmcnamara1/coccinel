@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret icon mockup 16: Soundhole F-Chord 1-3-3-2 (Dimmed Colors)">
+  <defs>
+    <clipPath id="hole-clip">
+      <circle cx="128" cy="128" r="68"/>
+    </clipPath>
+  </defs>
+  <!-- Warm spruce acoustic top -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#e6cfa8"/>
+  <!-- Rosette rings -->
+  <circle cx="128" cy="128" r="88" fill="none" stroke="#8a5a36" stroke-width="4"/>
+  <circle cx="128" cy="128" r="78" fill="none" stroke="#3b281c" stroke-width="10"/>
+  <!-- Deep soundhole aperture -->
+  <circle cx="128" cy="128" r="68" fill="#1e1815"/>
+  <g clip-path="url(#hole-clip)">
+    <!-- Subtle fret grid -->
+    <line x1="56" y1="100" x2="200" y2="100" stroke="#3b281c" stroke-width="4"/>
+    <line x1="56" y1="128" x2="200" y2="128" stroke="#3b281c" stroke-width="4"/>
+    <line x1="56" y1="156" x2="200" y2="156" stroke="#3b281c" stroke-width="4"/>
+    <!-- Four vertical strings colored and weighted like 04-soundhole -->
+    <line x1="92" y1="40" x2="92" y2="216" stroke="#f5eee2" stroke-width="7"/>
+    <line x1="116" y1="40" x2="116" y2="216" stroke="#e8dfd0" stroke-width="5.5"/>
+    <line x1="140" y1="40" x2="140" y2="216" stroke="#d9a05b" stroke-width="4.2"/>
+    <line x1="164" y1="40" x2="164" y2="216" stroke="#d96b38" stroke-width="3.2"/>
+    <!-- F-chord voicing (1-3-3-2 on E-A-D-G) with dimmed/desaturated key colors -->
+    <!-- Fret 1 (1): full-width dimmed copper spacebar barre -->
+    <rect x="76" y="88" width="104" height="24" rx="7" fill="#1e1815"/>
+    <rect x="78" y="90" width="100" height="20" rx="5.5" fill="#6e3e29"/>
+    <rect x="81" y="92" width="94" height="13" rx="3.5" fill="#a66041"/>
+    <rect x="114" y="100" width="28" height="2.2" rx="1.1" fill="#cfc5b7" opacity="0.65"/>
+    <!-- Fret 2 (2), string 4 (G): 1u dimmed brass keycap -->
+    <rect x="151" y="115" width="26" height="26" rx="6.5" fill="#1e1815"/>
+    <rect x="153" y="117" width="22" height="22" rx="5" fill="#6e5435"/>
+    <rect x="155.5" y="119" width="17" height="15" rx="3.2" fill="#a38054"/>
+    <!-- Fret 3 (3-3), strings 2 & 3 (A & D): 2u dimmed ivory keycap -->
+    <rect x="101" y="143" width="54" height="26" rx="6.5" fill="#1e1815"/>
+    <rect x="103" y="145" width="50" height="22" rx="5.5" fill="#7f776c"/>
+    <rect x="106" y="147" width="44" height="15" rx="3.5" fill="#b8b0a4"/>
+  </g>
+</svg>

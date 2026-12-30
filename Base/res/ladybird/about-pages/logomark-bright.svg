@@ -1,1 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="27.4 38.4 457.1 457.1" role="img" aria-label="Fret"><defs><filter id="outline-w" x="-10%" y="-10%" width="120%" height="120%"><feMorphology in="SourceAlpha" operator="dilate" radius="7" result="grown"/><feFlood flood-color="#e9e6f0"/><feComposite in2="grown" operator="in" result="ring"/><feMerge><feMergeNode in="ring"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><g filter="url(#outline-w)"><g fill="none" stroke="#1a1a1a" stroke-linecap="round" stroke-linejoin="round"><g class="leg" data-hip="196 182" data-gait="-1"><path d="M196 182 L166 166" stroke-width="13"/><path d="M166 166 L154 134 L146 124" stroke-width="8"/></g><g class="leg" data-hip="160 225" data-gait="1"><path d="M160 225 L120 214" stroke-width="13"/><path d="M120 214 L100 186 L92 178" stroke-width="8"/></g><g class="leg" data-hip="170 380" data-gait="-1"><path d="M170 380 L128 404" stroke-width="13"/><path d="M128 404 L124 440 L116 452" stroke-width="8"/></g><g class="leg" data-hip="316 182" data-gait="1"><path d="M316 182 L346 166" stroke-width="13"/><path d="M346 166 L358 134 L366 124" stroke-width="8"/></g><g class="leg" data-hip="352 225" data-gait="-1"><path d="M352 225 L392 214" stroke-width="13"/><path d="M392 214 L412 186 L420 178" stroke-width="8"/></g><g class="leg" data-hip="342 380" data-gait="1"><path d="M342 380 L384 404" stroke-width="13"/><path d="M384 404 L388 440 L396 452" stroke-width="8"/></g></g><g class="antenna" data-base="244 108" data-side="-1"><path d="M244 108 C238 94 226 86 210 82" fill="none" stroke="#1a1a1a" stroke-width="4" stroke-linecap="round"/><ellipse cx="208" cy="82" rx="7" ry="4.5" transform="rotate(12 208 82)" fill="#1a1a1a"/></g><g class="antenna" data-base="268 108" data-side="1"><path d="M268 108 C274 94 286 86 302 82" fill="none" stroke="#1a1a1a" stroke-width="4" stroke-linecap="round"/><ellipse cx="304" cy="82" rx="7" ry="4.5" transform="rotate(-12 304 82)" fill="#1a1a1a"/></g><defs><clipPath id="elytra-w"><ellipse cx="256" cy="310" rx="133" ry="140"/></clipPath></defs><ellipse cx="256" cy="128" rx="34" ry="24" fill="#1a1a1a"/><circle cx="238" cy="122" r="5" fill="#f4efe0"/><circle cx="274" cy="122" r="5" fill="#f4efe0"/><g class="wing" data-side="-1"><path d="M256 170 A133 140 0 0 0 256 450 Z" fill="#e8322b"/><g fill="#1a1a1a" clip-path="url(#elytra-w)"><circle cx="152" cy="248" r="20"/><circle cx="190" cy="305" r="28"/><circle cx="166" cy="392" r="21"/></g></g><g class="wing" data-side="1"><path d="M256 170 A133 140 0 0 1 256 450 Z" fill="#d42a24"/><g fill="#1a1a1a" clip-path="url(#elytra-w)"><circle cx="360" cy="248" r="20"/><circle cx="322" cy="305" r="28"/><circle cx="346" cy="392" r="21"/></g></g><path d="M256 170 V450" stroke="#1a1a1a" stroke-width="5"/><circle cx="256" cy="196" r="28" fill="#1a1a1a" clip-path="url(#elytra-w)"/><path d="M172 204 C168 160 200 136 256 136 C312 136 344 160 340 204 Q256 176 172 204 Z" fill="#1a1a1a"/><ellipse cx="198" cy="172" rx="15" ry="21" transform="rotate(25 198 172)" fill="#f4efe0"/><ellipse cx="314" cy="172" rx="15" ry="21" transform="rotate(-25 314 172)" fill="#f4efe0"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret">
+  <defs>
+    <clipPath id="hole-clip">
+      <circle cx="128" cy="128" r="68"/>
+    </clipPath>
+  </defs>
+  <!-- Warm spruce acoustic top -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#e6cfa8"/>
+  <!-- Rosette rings -->
+  <circle cx="128" cy="128" r="88" fill="none" stroke="#8a5a36" stroke-width="4"/>
+  <circle cx="128" cy="128" r="78" fill="none" stroke="#3b281c" stroke-width="10"/>
+  <!-- Deep soundhole aperture -->
+  <circle cx="128" cy="128" r="68" fill="#1e1815"/>
+  <g clip-path="url(#hole-clip)">
+    <!-- Subtle fret grid -->
+    <line x1="56" y1="100" x2="200" y2="100" stroke="#3b281c" stroke-width="4"/>
+    <line x1="56" y1="128" x2="200" y2="128" stroke="#3b281c" stroke-width="4"/>
+    <line x1="56" y1="156" x2="200" y2="156" stroke="#3b281c" stroke-width="4"/>
+    <!-- Four vertical strings -->
+    <line class="string" data-phase="0" x1="92" y1="40" x2="92" y2="216" stroke="#f5eee2" stroke-width="7"/>
+    <line class="string" data-phase="1" x1="116" y1="40" x2="116" y2="216" stroke="#e8dfd0" stroke-width="5.5"/>
+    <line class="string" data-phase="2" x1="140" y1="40" x2="140" y2="216" stroke="#d9a05b" stroke-width="4.2"/>
+    <line class="string" data-phase="3" x1="164" y1="40" x2="164" y2="216" stroke="#d96b38" stroke-width="3.2"/>
+    <!-- F-chord voicing (1-3-3-2 on E-A-D-G) with dimmed key colors -->
+    <rect x="76" y="88" width="104" height="24" rx="7" fill="#1e1815"/>
+    <rect x="78" y="90" width="100" height="20" rx="5.5" fill="#6e3e29"/>
+    <rect x="81" y="92" width="94" height="13" rx="3.5" fill="#a66041"/>
+    <rect x="114" y="100" width="28" height="2.2" rx="1.1" fill="#cfc5b7" opacity="0.65"/>
+    <rect x="151" y="115" width="26" height="26" rx="6.5" fill="#1e1815"/>
+    <rect x="153" y="117" width="22" height="22" rx="5" fill="#6e5435"/>
+    <rect x="155.5" y="119" width="17" height="15" rx="3.2" fill="#a38054"/>
+    <rect x="101" y="143" width="54" height="26" rx="6.5" fill="#1e1815"/>
+    <rect x="103" y="145" width="50" height="22" rx="5.5" fill="#7f776c"/>
+    <rect x="106" y="147" width="44" height="15" rx="3.5" fill="#b8b0a4"/>
+  </g>
+</svg>

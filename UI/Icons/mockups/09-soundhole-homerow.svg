@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret icon mockup 9: Rosette Home Row">
+  <defs>
+    <clipPath id="hole-clip">
+      <circle cx="128" cy="128" r="68"/>
+    </clipPath>
+  </defs>
+  <!-- Warm spruce acoustic top -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#e6cfa8"/>
+  <!-- Rosette rings -->
+  <circle cx="128" cy="128" r="88" fill="none" stroke="#8a5a36" stroke-width="4"/>
+  <circle cx="128" cy="128" r="78" fill="none" stroke="#3b281c" stroke-width="10"/>
+  <!-- Deep soundhole aperture -->
+  <circle cx="128" cy="128" r="68" fill="#1e1815"/>
+  <!-- Strings and tactile home-row keys tilted along the classic soundhole angle -->
+  <g clip-path="url(#hole-clip)" transform="rotate(-24 128 128)">
+    <!-- Subtle fret wires behind strings -->
+    <line x1="56" y1="86" x2="200" y2="86" stroke="#3b281c" stroke-width="3.5"/>
+    <line x1="56" y1="170" x2="200" y2="170" stroke="#3b281c" stroke-width="3.5"/>
+    <!-- Signature graduated strings -->
+    <line x1="92" y1="40" x2="92" y2="216" stroke="#f5eee2" stroke-width="7"/>
+    <line x1="116" y1="40" x2="116" y2="216" stroke="#e8dfd0" stroke-width="5.5"/>
+    <line x1="140" y1="40" x2="140" y2="216" stroke="#d9a05b" stroke-width="4.2"/>
+    <line x1="164" y1="40" x2="164" y2="216" stroke="#d96b38" stroke-width="3.2"/>
+    <!-- Dark recess behind home row -->
+    <rect x="73" y="106" width="110" height="44" rx="10" fill="#1e1815"/>
+    <!-- Key 1 (ivory, centered on string 1) -->
+    <rect x="77" y="110" width="30" height="36" rx="7" fill="#c4b49b"/>
+    <rect x="80" y="112.5" width="24" height="26" rx="4.5" fill="#f5eee2"/>
+    <!-- Key 2 (brass center homing key, framing strings 2 & 3) -->
+    <rect x="111" y="110" width="34" height="36" rx="7" fill="#9c6e37"/>
+    <rect x="114" y="112.5" width="28" height="26" rx="4.5" fill="#d9a05b"/>
+    <rect x="121" y="130.5" width="14" height="3.2" rx="1.6" fill="#3b281c"/>
+    <!-- Key 3 (copper, slightly pressed, centered on string 4) -->
+    <rect x="149" y="112.5" width="30" height="33.5" rx="7" fill="#96411c"/>
+    <rect x="152" y="115" width="24" height="24" rx="4.5" fill="#d96b38"/>
+  </g>
+</svg>

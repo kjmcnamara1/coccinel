@@ -1276,29 +1276,36 @@ QSize physical_size_for_device_pixel_ratio(QSize size, qreal device_pixel_ratio)
     };
 }
 
-// Fret's ladybug in one color, in the units of UI/Icons/fret.svg: the head, the pronotum and the wing cases, with
-// the seven spots, the seam between the wing cases and the edge of the pronotum cut out. The legs and antennae are left
-// out, as they would be thinner than a pixel at the button's size.
+// Fret's soundhole logomark in one color: the rosette ring, the four graduated strings, and the F-chord 1-3-3-2
+// keycaps (spacebar barre, 1u key on string 4, and 2u key across strings 2 and 3) with negative-space gaps.
 static QPainterPath create_logomark()
 {
-    QPainterPath wing_cases;
-    wing_cases.addEllipse(QPointF(256, 310), 133, 140);
-    QPainterPath cuts;
-    struct Spot {
-        qreal x, y, radius;
-    };
-    for (auto spot : { Spot { 152, 248, 20 }, Spot { 190, 305, 28 }, Spot { 166, 392, 21 }, Spot { 360, 248, 20 },
-             Spot { 322, 305, 28 }, Spot { 346, 392, 21 }, Spot { 256, 196, 28 } })
-        cuts.addEllipse(QPointF(spot.x, spot.y), spot.radius, spot.radius);
-    cuts.addRect(250, 170, 12, 280);
-    QPainterPathStroker stroker;
-    stroker.setWidth(14);
-    cuts = cuts.united(stroker.createStroke(parse_svg_path("M172 204Q256 176 340 204"sv)));
+    QPainterPath outer;
+    outer.addEllipse(QPointF(128, 128), 112, 112);
+    QPainterPath inner;
+    inner.addEllipse(QPointF(128, 128), 88, 88);
+    QPainterPath mark = outer.subtracted(inner);
 
-    auto front = parse_svg_path("M172 204C168 160 200 136 256 136C312 136 344 160 340 204Q256 176 172 204Z"sv);
-    QPainterPath head;
-    head.addEllipse(QPointF(256, 128), 34, 24);
-    return wing_cases.subtracted(cuts).united(front).united(head);
+    constexpr qreal s = 88.0 / 68.0;
+    QPainterPath keys;
+    keys.addRoundedRect(QRectF(128.0 - 50.0 * s, 128.0 - 38.5 * s, 100.0 * s, 21.0 * s), 6.0 * s, 6.0 * s);
+    keys.addRoundedRect(QRectF(128.0 + 24.0 * s, 128.0 - 11.5 * s, 24.0 * s, 23.0 * s), 5.5 * s, 5.5 * s);
+    keys.addRoundedRect(QRectF(128.0 - 25.0 * s, 128.0 + 16.5 * s, 50.0 * s, 23.0 * s), 5.5 * s, 5.5 * s);
+
+    constexpr qreal gap = 7.5;
+    QPainterPath cutouts;
+    cutouts.addRoundedRect(QRectF(128.0 - 50.0 * s - gap, 128.0 - 38.5 * s - gap, 100.0 * s + 2 * gap, 21.0 * s + 2 * gap), 9.0 * s, 9.0 * s);
+    cutouts.addRoundedRect(QRectF(128.0 + 24.0 * s - gap, 128.0 - 11.5 * s - gap, 24.0 * s + 2 * gap, 23.0 * s + 2 * gap), 8.5 * s, 8.5 * s);
+    cutouts.addRoundedRect(QRectF(128.0 - 25.0 * s - gap, 128.0 + 16.5 * s - gap, 50.0 * s + 2 * gap, 23.0 * s + 2 * gap), 8.5 * s, 8.5 * s);
+
+    QPainterPath strings;
+    struct StringSpec {
+        qreal dx, width;
+    };
+    for (auto spec : { StringSpec { -36.0 * s, 11.5 }, StringSpec { -12.0 * s, 9.6 }, StringSpec { 12.0 * s, 8.0 }, StringSpec { 36.0 * s, 6.8 } })
+        strings.addRect(QRectF(128.0 + spec.dx - spec.width / 2.0, 28.0, spec.width, 200.0));
+
+    return mark.united(strings.intersected(inner).subtracted(cutouts)).united(keys);
 }
 
 void paint_logomark(QPainter& painter, QRectF const& rect, QBrush const& brush)

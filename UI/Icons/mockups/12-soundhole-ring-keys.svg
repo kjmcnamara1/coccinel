@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret icon mockup 12: Keyboard-Purfling Soundhole">
+  <defs>
+    <clipPath id="hole-clip">
+      <circle cx="128" cy="128" r="68"/>
+    </clipPath>
+  </defs>
+  <!-- Warm spruce acoustic top -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#e6cfa8"/>
+  <!-- Outer walnut rosette ring -->
+  <circle cx="128" cy="128" r="93" fill="none" stroke="#8a5a36" stroke-width="3.5"/>
+  <!-- Espresso backing for keyboard-key rosette purfling -->
+  <circle cx="128" cy="128" r="80" fill="none" stroke="#3b281c" stroke-width="19"/>
+  <!-- 14 ivory white keys (2 octaves around the rosette) -->
+  <path d="M93.33 47.12 A88.00 88.00 0 0 1 129.40 40.01 L129.15 56.01 A72.00 72.00 0 0 0 99.64 61.82 Z" fill="#f5eee2"/>
+  <path d="M131.86 40.08 A88.00 88.00 0 0 1 167.44 49.33 L160.27 63.64 A72.00 72.00 0 0 0 131.16 56.07 Z" fill="#ede4d3"/>
+  <path d="M169.62 50.47 A88.00 88.00 0 0 1 197.67 74.24 L185.00 84.01 A72.00 72.00 0 0 0 162.06 64.56 Z" fill="#f5eee2"/>
+  <path d="M199.14 76.20 A88.00 88.00 0 0 1 214.10 109.79 L198.44 113.10 A72.00 72.00 0 0 0 186.21 85.62 Z" fill="#ede4d3"/>
+  <path d="M214.57 112.20 A88.00 88.00 0 0 1 213.47 148.95 L197.93 145.14 A72.00 72.00 0 0 0 198.83 115.07 Z" fill="#f5eee2"/>
+  <path d="M212.85 151.33 A88.00 88.00 0 0 1 195.92 183.96 L183.57 173.78 A72.00 72.00 0 0 0 197.42 147.09 Z" fill="#ede4d3"/>
+  <path d="M194.33 185.83 A88.00 88.00 0 0 1 164.91 207.88 L158.20 193.36 A72.00 72.00 0 0 0 182.27 175.32 Z" fill="#f5eee2"/>
+  <path d="M162.67 208.88 A88.00 88.00 0 0 1 126.60 215.99 L126.85 199.99 A72.00 72.00 0 0 0 156.36 194.18 Z" fill="#ede4d3"/>
+  <path d="M124.14 215.92 A88.00 88.00 0 0 1 88.56 206.67 L95.73 192.36 A72.00 72.00 0 0 0 124.84 199.93 Z" fill="#f5eee2"/>
+  <path d="M86.38 205.53 A88.00 88.00 0 0 1 58.33 181.76 L71.00 171.99 A72.00 72.00 0 0 0 93.94 191.44 Z" fill="#ede4d3"/>
+  <path d="M56.86 179.80 A88.00 88.00 0 0 1 41.90 146.21 L57.56 142.90 A72.00 72.00 0 0 0 69.79 170.38 Z" fill="#f5eee2"/>
+  <path d="M41.43 143.80 A88.00 88.00 0 0 1 42.53 107.05 L58.07 110.86 A72.00 72.00 0 0 0 57.17 140.93 Z" fill="#ede4d3"/>
+  <path d="M43.15 104.67 A88.00 88.00 0 0 1 60.08 72.04 L72.43 82.22 A72.00 72.00 0 0 0 58.58 108.91 Z" fill="#f5eee2"/>
+  <path d="M61.67 70.17 A88.00 88.00 0 0 1 91.09 48.12 L97.80 62.64 A72.00 72.00 0 0 0 73.73 80.68 Z" fill="#ede4d3"/>
+  <!-- 10 espresso black keys in authentic 2 + 3 octave groupings -->
+  <path d="M122.29 39.38 A88.80 88.80 0 0 1 139.00 39.88 L137.72 50.10 A78.50 78.50 0 0 0 122.95 49.66 Z" fill="#3b281c"/>
+  <path d="M161.31 45.68 A88.80 88.80 0 0 1 176.14 53.38 L170.56 62.04 A78.50 78.50 0 0 0 157.44 55.23 Z" fill="#3b281c"/>
+  <path d="M213.12 102.72 A88.80 88.80 0 0 1 216.35 119.11 L206.11 120.14 A78.50 78.50 0 0 0 203.25 105.65 Z" fill="#3b281c"/>
+  <path d="M215.66 142.15 A88.80 88.80 0 0 1 211.46 158.33 L201.78 154.81 A78.50 78.50 0 0 0 205.50 140.51 Z" fill="#3b281c"/>
+  <path d="M200.84 178.79 A88.80 88.80 0 0 1 190.04 191.54 L182.84 184.17 A78.50 78.50 0 0 0 192.39 172.90 Z" fill="#3b281c"/>
+  <path d="M133.71 216.62 A88.80 88.80 0 0 1 117.00 216.12 L118.28 205.90 A78.50 78.50 0 0 0 133.05 206.34 Z" fill="#3b281c"/>
+  <path d="M94.69 210.32 A88.80 88.80 0 0 1 79.86 202.62 L85.44 193.96 A78.50 78.50 0 0 0 98.56 200.77 Z" fill="#3b281c"/>
+  <path d="M42.88 153.28 A88.80 88.80 0 0 1 39.65 136.89 L49.89 135.86 A78.50 78.50 0 0 0 52.75 150.35 Z" fill="#3b281c"/>
+  <path d="M40.34 113.85 A88.80 88.80 0 0 1 44.54 97.67 L54.22 101.19 A78.50 78.50 0 0 0 50.50 115.49 Z" fill="#3b281c"/>
+  <path d="M55.16 77.21 A88.80 88.80 0 0 1 65.96 64.46 L73.16 71.83 A78.50 78.50 0 0 0 63.61 83.10 Z" fill="#3b281c"/>
+  <!-- Thin inner brass/walnut purfling ring -->
+  <circle cx="128" cy="128" r="69.5" fill="none" stroke="#3b281c" stroke-width="5"/>
+  <!-- Deep soundhole aperture -->
+  <circle cx="128" cy="128" r="68" fill="#1e1815"/>
+  <!-- Crisp strings sweeping diagonally across the soundhole -->
+  <g clip-path="url(#hole-clip)" transform="rotate(-24 128 128)">
+    <line x1="92" y1="40" x2="92" y2="216" stroke="#f5eee2" stroke-width="7"/>
+    <line x1="116" y1="40" x2="116" y2="216" stroke="#e8dfd0" stroke-width="5.5"/>
+    <line x1="140" y1="40" x2="140" y2="216" stroke="#d9a05b" stroke-width="4.2"/>
+    <line x1="164" y1="40" x2="164" y2="216" stroke="#d96b38" stroke-width="3.2"/>
+    <!-- Subtle copper fret/key press node on the brass string -->
+    <rect x="130" y="118" width="20" height="20" rx="5" fill="#1e1815"/>
+    <rect x="132" y="120" width="16" height="16" rx="3.8" fill="#96411c"/>
+    <rect x="134" y="121.5" width="12" height="10.5" rx="2.5" fill="#d96b38"/>
+  </g>
+</svg>

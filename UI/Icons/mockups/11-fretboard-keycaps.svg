@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret icon mockup 11: Spruce Fretboard Keycaps">
+  <defs>
+    <clipPath id="tile-clip">
+      <rect x="16" y="16" width="224" height="224" rx="52"/>
+    </clipPath>
+  </defs>
+  <!-- Warm spruce acoustic top -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#e6cfa8"/>
+  <g clip-path="url(#tile-clip)">
+    <!-- Outer walnut binding and rosewood frame -->
+    <path d="M68 16 L188 16 L202 240 L54 240 Z" fill="#8a5a36"/>
+    <path d="M72 16 L184 16 L198 240 L58 240 Z" fill="#3b281c"/>
+    <!-- Deep ebony fretboard strip -->
+    <path d="M78 16 L178 16 L191 240 L65 240 Z" fill="#1e1815"/>
+    <!-- Bone nut bar -->
+    <rect x="74" y="34" width="108" height="10" rx="3" fill="#e8dfd0"/>
+    <rect x="74" y="41.5" width="108" height="2.5" rx="1.2" fill="#b5a28b"/>
+    <!-- Brass/walnut fret wires -->
+    <rect x="70" y="92" width="116" height="5" fill="#8a5a36"/>
+    <rect x="67" y="142" width="122" height="5" fill="#8a5a36"/>
+    <rect x="64" y="192" width="128" height="5" fill="#8a5a36"/>
+    <!-- Subtle 5th-fret inlay dot -->
+    <circle cx="128" cy="216" r="6" fill="#e6cfa8" opacity="0.9"/>
+    <!-- Four graduated strings tapering with the neck -->
+    <line x1="93" y1="16" x2="83" y2="240" stroke="#f5eee2" stroke-width="6"/>
+    <line x1="116" y1="16" x2="112" y2="240" stroke="#e8dfd0" stroke-width="4.8"/>
+    <line x1="140" y1="16" x2="144" y2="240" stroke="#d9a05b" stroke-width="3.8"/>
+    <line x1="163" y1="16" x2="173" y2="240" stroke="#d96b38" stroke-width="2.8"/>
+    <!-- Chord voicing as tactile mechanical keycaps -->
+    <!-- Top-left 1u ivory keycap -->
+    <rect x="74" y="53" width="32" height="32" rx="7" fill="#1e1815"/>
+    <rect x="76" y="55" width="28" height="28" rx="6" fill="#c4b49b"/>
+    <rect x="79" y="57.5" width="22" height="19.5" rx="4" fill="#f5eee2"/>
+    <!-- Center 2u copper barre / spacebar keycap -->
+    <rect x="97" y="102" width="62" height="32" rx="8" fill="#1e1815"/>
+    <rect x="99" y="104" width="58" height="28" rx="6.5" fill="#96411c"/>
+    <rect x="102" y="106.5" width="52" height="19.5" rx="4.5" fill="#d96b38"/>
+    <rect x="116" y="119.5" width="24" height="3" rx="1.5" fill="#f5eee2" opacity="0.88"/>
+    <!-- Lower-right 1u brass keycap -->
+    <rect x="152" y="153" width="34" height="32" rx="7" fill="#1e1815"/>
+    <rect x="154" y="155" width="30" height="28" rx="6" fill="#9c6e37"/>
+    <rect x="157" y="157.5" width="24" height="19.5" rx="4" fill="#d9a05b"/>
+  </g>
+</svg>

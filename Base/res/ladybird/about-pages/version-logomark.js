@@ -1,51 +1,33 @@
-// The about page's ladybug comes to life once the page opens, and again when it is clicked: it scuttles on the spot,
-// twitches its antennae and lifts its wing cases a little, then settles back into the still logomark.
+// Gently vibrates the logomark's four strings once the page opens, and again when clicked, like a strummed F chord.
 (() => {
     const mark = document.getElementById("logomark");
+    if (!mark) return;
     const svg = mark.querySelector("svg");
-    const legs = [...svg.querySelectorAll(".leg")];
-    const antennae = [...svg.querySelectorAll(".antenna")];
-    const wings = [...svg.querySelectorAll(".wing")];
+    if (!svg) return;
+    const strings = [...svg.querySelectorAll(".string")];
+    if (strings.length === 0) return;
 
-    const DURATION_MS = 1600;
-    // Six steps of the tripod gait, in which the front and back legs of one side swing with the middle leg of the other.
-    const STEPS = 6;
-    const LEG_SWING_DEGREES = 14;
-    const ANTENNA_TWITCH_DEGREES = 10;
-    const WING_LIFT_DEGREES = 9;
-    // The wing cases hinge at the front of the seam between them.
-    const WING_HINGE = "256 170";
-
-    const pivot = element => element.dataset.hip ?? element.dataset.base;
-
-    // Rises from 0 and falls back to 0 over the animation, so every motion starts and ends at the still logomark.
-    const envelope = t => Math.sin(Math.PI * t) ** 2;
-
-    function render(t) {
-        const strength = envelope(t);
-        for (const leg of legs) {
-            const angle = Number(leg.dataset.gait) * LEG_SWING_DEGREES * strength * Math.sin(2 * Math.PI * STEPS * t);
-            leg.setAttribute("transform", `rotate(${angle} ${pivot(leg)})`);
-        }
-        for (const antenna of antennae) {
-            const angle = Number(antenna.dataset.side) * ANTENNA_TWITCH_DEGREES * strength * Math.sin(2 * Math.PI * 3 * t);
-            antenna.setAttribute("transform", `rotate(${angle} ${pivot(antenna)})`);
-        }
-        // The wing cases lift in the middle of the animation, while the legs are at their busiest.
-        const lift = Math.max(0, Math.sin(Math.PI * Math.min(1, Math.max(0, (t - 0.3) / 0.4))));
-        for (const wing of wings)
-            wing.setAttribute("transform", `rotate(${-Number(wing.dataset.side) * WING_LIFT_DEGREES * lift} ${WING_HINGE})`);
-    }
+    const DURATION_MS = 900;
+    const AMPLITUDE_PX = 2.6;
+    const OSCILLATIONS = 6;
 
     let running = false;
     let startTime = null;
     function frame(now) {
         startTime ??= now;
         const t = Math.min(1, (now - startTime) / DURATION_MS);
-        render(t);
+        for (const str of strings) {
+            const phase = Number(str.dataset.phase ?? 0);
+            const delay = phase * 0.06;
+            const local = Math.max(0, Math.min(1, (t - delay) / (1 - delay)));
+            const decay = (1 - local) ** 2;
+            const dx = AMPLITUDE_PX * decay * Math.sin(2 * Math.PI * OSCILLATIONS * local);
+            str.setAttribute("transform", `translate(${dx.toFixed(2)} 0)`);
+        }
         if (t < 1) {
             requestAnimationFrame(frame);
         } else {
+            for (const str of strings) str.removeAttribute("transform");
             running = false;
             startTime = null;
         }
@@ -53,7 +35,6 @@
 
     function play() {
         if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-        // A click while the ladybug is already moving lets the current run finish.
         if (running) return;
         running = true;
         requestAnimationFrame(frame);

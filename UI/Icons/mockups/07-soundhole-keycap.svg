@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Fret icon mockup 7: Soundhole Keycap">
+  <defs>
+    <clipPath id="hole-clip">
+      <circle cx="128" cy="128" r="68"/>
+    </clipPath>
+  </defs>
+  <!-- Warm spruce acoustic top -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#e6cfa8"/>
+  <!-- Rosette rings -->
+  <circle cx="128" cy="128" r="88" fill="none" stroke="#8a5a36" stroke-width="4"/>
+  <circle cx="128" cy="128" r="78" fill="none" stroke="#3b281c" stroke-width="10"/>
+  <!-- Deep soundhole aperture -->
+  <circle cx="128" cy="128" r="68" fill="#1e1815"/>
+  <!-- Crisp strings sweeping diagonally across the soundhole -->
+  <g clip-path="url(#hole-clip)" transform="rotate(-24 128 128)">
+    <line x1="92" y1="40" x2="92" y2="216" stroke="#f5eee2" stroke-width="7"/>
+    <line x1="116" y1="40" x2="116" y2="216" stroke="#e8dfd0" stroke-width="5.5"/>
+    <line x1="140" y1="40" x2="140" y2="216" stroke="#d9a05b" stroke-width="4.2"/>
+    <line x1="164" y1="40" x2="164" y2="216" stroke="#d96b38" stroke-width="3.2"/>
+  </g>
+  <!-- Aperture halo so strings tuck cleanly beneath the keycap -->
+  <rect x="93" y="93" width="70" height="70" rx="16" fill="#1e1815"/>
+  <!-- Centered beveled mechanical keycap -->
+  <rect x="98" y="98" width="60" height="60" rx="12" fill="#c7b59a"/>
+  <rect x="103" y="101" width="50" height="45" rx="8.5" fill="#f5eee2"/>
+  <line x1="111" y1="104.5" x2="145" y2="104.5" stroke="#ffffff" stroke-width="2" stroke-linecap="round" opacity="0.65"/>
+  <!-- Copper homing bar (F/J tactile ridge) -->
+  <rect x="116" y="132" width="24" height="5" rx="2.5" fill="#d96b38"/>
+</svg>
