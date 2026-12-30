@@ -23,7 +23,6 @@ impl Hub {
         self.post(
             Message::to_hub(hub_server::VIEW_LOAD)
                 .with(&view)
-                .with(&true)
                 .with(url)
                 .with(&None::<()>)
                 .with(&HISTORY_BEHAVIOR_AUTO),

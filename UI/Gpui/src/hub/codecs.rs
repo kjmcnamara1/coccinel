@@ -77,6 +77,9 @@ pub struct NewViewRequest {
     pub page_host_id: Option<u64>,
     pub websites_prefer_dark: bool,
     pub is_tab: bool,
+    pub wait_for_window_report: bool,
+    pub restore_extension_values_from: Option<u64>,
+    pub duplicate: Option<()>,
 }
 
 const DEFAULT_THEME: &str = include_str!("../../../../Base/res/themes/Default.ini");
@@ -298,6 +301,8 @@ pub(super) mod view_state {
     pub struct State {
         url: Url,
         pub displayed_url: Url,
+        deferred_first_load: Option<Url>,
+        extension_document_url: Option<Url>,
         pub title: Utf16String,
         handle: ByteString,
         pub is_loading: bool,
@@ -329,6 +334,12 @@ pub(super) mod view_state {
     pub struct Url {
         pub serialization: ByteString,
         blob_url_entry: Option<BlobUrlEntry>,
+    }
+
+    impl std::fmt::Debug for Url {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(&String::from_utf8_lossy(&self.serialization.0))
+        }
     }
 
     #[derive(Decode)]
@@ -557,6 +568,8 @@ mod tests {
             &[0],
             &string("blob:https://example.com/1"),
             &blob_origin,
+            &[0], // deferred_first_load
+            &[0], // extension_document_url
             &latin1(b"Title"),
             &string("handle"),
             &[1, 0],

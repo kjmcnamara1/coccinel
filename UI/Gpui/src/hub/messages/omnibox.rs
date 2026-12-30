@@ -21,6 +21,7 @@ pub const TRANSITION_OMNIBOX: u8 = 0;
 /// The start of Hub::InitialState, up to the last field that the UI needs from it.
 #[derive(Debug, Decode)]
 pub struct Profile {
+    _new_tab_page_override: Option<Url>,
     pub settings_json: ByteString,
     pub config_directory: ByteString,
     pub data_directory: ByteString,
@@ -128,12 +129,18 @@ impl Hub {
 
     /// Tells the Hub, which tells the extensions, that the history has a visit.
     pub fn history_page_visited(&self, url: &str, title: Option<&str>, visit_count: i64, last_visit_time_ms: i64) {
+        let typed_count: i64 = 0;
+        let favicon: Option<()> = None;
+        let title_changed = false;
         self.post(
             Message::to_hub(hub_server::HISTORY_PAGE_VISITED)
                 .with(url)
                 .with(&title.map(str::to_owned))
                 .with(&visit_count)
-                .with(&last_visit_time_ms.saturating_mul(1_000_000)),
+                .with(&typed_count)
+                .with(&last_visit_time_ms)
+                .with(&favicon)
+                .with(&title_changed),
         );
     }
 

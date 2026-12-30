@@ -60,9 +60,6 @@ pub enum PageBridgeEvent {
         view: ViewId,
         snapshot: ContentBlockingSnapshot,
     },
-    LoadStart {
-        view: ViewId,
-    },
     LoadFinish {
         view: ViewId,
         url: String,
@@ -221,9 +218,6 @@ fn decode_event(message_id: i32, decoder: &mut Decoder<'_>) -> Result<Option<Pag
             view: decoder.decode()?,
             snapshot: decoder.decode()?,
         },
-        hub_client::VIEW_LOAD_START => PageBridgeEvent::LoadStart {
-            view: decoder.decode()?,
-        },
         hub_client::VIEW_LOAD_FINISH => PageBridgeEvent::LoadFinish {
             view: decoder.decode()?,
             url: decode_url_string(decoder)?,
@@ -361,10 +355,6 @@ impl Hub {
         self.post(Message::to_hub(hub_server::VIEW_GET_SOURCE).with(&view));
     }
 
-    pub fn load_html(&self, view: ViewId, html: &str) {
-        self.post(Message::to_hub(hub_server::VIEW_LOAD_HTML).with(&view).with(html));
-    }
-
     pub fn take_and_save_screenshot(&self, view: ViewId, full_page: bool) {
         let screenshot_type = if full_page {
             SCREENSHOT_TYPE_FULL
@@ -465,6 +455,9 @@ impl Hub {
             page_host_id: None,
             websites_prefer_dark: false,
             is_tab: true,
+            wait_for_window_report: false,
+            restore_extension_values_from: None,
+            duplicate: None,
         };
         let response = self.call(hub_server::CREATE_VIEW, hub_server::CREATE_VIEW_RESPONSE, |message| {
             message.with(&request)
@@ -726,16 +719,6 @@ mod tests {
         }
 
         // Lifecycle events.
-        let mut ls_enc = Encoder::new();
-        ls_enc.encode(&5u64).unwrap();
-        let (ls_bytes, _) = ls_enc.finish();
-        assert!(matches!(
-            decode_event(hub_client::VIEW_LOAD_START, &mut Decoder::new(&ls_bytes, []))
-                .unwrap()
-                .unwrap(),
-            PageBridgeEvent::LoadStart { view: 5 }
-        ));
-
         for (msg_id, expected_url) in [
             (hub_client::VIEW_LOAD_FINISH, "https://a.example/done"),
             (hub_client::VIEW_URL_CHANGE, "https://a.example/url"),

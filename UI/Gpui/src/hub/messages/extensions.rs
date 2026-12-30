@@ -101,11 +101,17 @@ impl Hub {
     }
 
     pub fn extension_action_clicked(&self, owner_view: ViewId, extension_id: &str, sidebar: bool) {
+        // WebView::ExtensionButton: 0 = Action, 2 = Sidebar.
+        let kind: u8 = if sidebar { 2 } else { 0 };
+        let button: u32 = 0;
+        let modifiers: u32 = 0;
         self.post(
             Message::to_hub(hub_server::EXTENSION_ACTION_CLICKED)
                 .with(&owner_view)
                 .with(extension_id)
-                .with(&sidebar),
+                .with(&kind)
+                .with(&button)
+                .with(&modifiers),
         );
     }
 
@@ -127,9 +133,12 @@ fn decode_optional_color(decoder: &mut Decoder<'_>) -> Result<Option<u32>, Decod
 }
 
 fn decode_action_state(decoder: &mut Decoder<'_>) -> Result<ExtensionActionState, DecodeError> {
+    let title = decoder.decode()?;
+    let icon = decode_optional_favicon(decoder)?;
+    let _dark_icon = decode_optional_favicon(decoder)?;
     Ok(ExtensionActionState {
-        title: decoder.decode()?,
-        icon: decode_optional_favicon(decoder)?,
+        title,
+        icon,
         badge_text: decoder.decode()?,
         badge_background_color: decode_optional_color(decoder)?,
         badge_text_color: decode_optional_color(decoder)?,
@@ -149,16 +158,22 @@ fn decode_action(decoder: &mut Decoder<'_>) -> Result<ExtensionAction, DecodeErr
             state: decode_action_state(decoder)?,
         });
     }
+    let pinned = decoder.decode()?;
+    // WebView::ExtensionButton: 0 = Action, 1 = PageAction, 2 = Sidebar.
+    let button: u8 = decoder.decode()?;
+    let has_options_page = decoder.decode()?;
+    let _secondary: bool = decoder.decode()?;
+    let runs_in_private_windows = decoder.decode()?;
     Ok(ExtensionAction {
         extension_id,
         display_name,
         state,
         tabs,
-        pinned: decoder.decode()?,
-        is_page_action: decoder.decode()?,
-        has_options_page: decoder.decode()?,
-        is_sidebar: decoder.decode()?,
-        runs_in_private_windows: decoder.decode()?,
+        pinned,
+        is_page_action: button == 1,
+        has_options_page,
+        is_sidebar: button == 2,
+        runs_in_private_windows,
     })
 }
 
@@ -198,6 +213,7 @@ impl Area for Extensions {
                 let view = decoder.decode()?;
                 let owner_view = decoder.decode()?;
                 let extension_id = decoder.decode()?;
+                let _button: u8 = decoder.decode()?;
                 let size = decoder.decode()?;
                 (
                     Some(owner_view),
@@ -253,6 +269,7 @@ mod tests {
         // Default state
         enc.encode(&"Open Proton Pass".to_owned()).unwrap();
         enc.encode(&false).unwrap(); // no icon
+        enc.encode(&false).unwrap(); // no dark_icon
         enc.encode(&"2".to_owned()).unwrap();
         enc.encode(&true).unwrap();
         enc.encode(&0xff11_2233u32).unwrap(); // ARGB -> 0x112233ff
@@ -260,9 +277,9 @@ mod tests {
         enc.encode(&true).unwrap();
         enc.encode(&0u32).unwrap(); // 0 tabs (IPC Vector count is u32)
         enc.encode(&true).unwrap(); // pinned
-        enc.encode(&false).unwrap(); // is_page_action
+        enc.encode(&0u8).unwrap(); // ExtensionButton::Action
         enc.encode(&true).unwrap(); // has_options_page
-        enc.encode(&false).unwrap(); // is_sidebar
+        enc.encode(&false).unwrap(); // secondary
         enc.encode(&false).unwrap(); // runs_in_private_windows
         let bytes = enc.finish().0;
         let mut dec = Decoder::new(&bytes, []);

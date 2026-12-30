@@ -4733,11 +4733,13 @@ impl Shell {
                 self.riptide.page_bridge.content_blocking.insert(view, snapshot);
                 cx.notify();
             }
-            PageBridgeEvent::LoadStart { view } => {
+            PageBridgeEvent::NavigationLoadStart { view, url } => {
                 if let Some(index) = self.pane_of(view) {
                     self.panes[index].state.is_loading = true;
                 }
-                self.emit_lua_event(LuaEvent::LoadStarted, BTreeMap::new(), window, cx);
+                let mut fields = BTreeMap::new();
+                fields.insert("url".to_owned(), url);
+                self.emit_lua_event(LuaEvent::LoadStarted, fields, window, cx);
                 cx.notify();
             }
             PageBridgeEvent::LoadFinish { view, url } => {
@@ -4803,8 +4805,7 @@ impl Shell {
                     }
                 }
             }
-            PageBridgeEvent::NavigationLoadStart { view: _, url: _ }
-            | PageBridgeEvent::NavigationLoadFinish { view: _, url: _ }
+            PageBridgeEvent::NavigationLoadFinish { view: _, url: _ }
             | PageBridgeEvent::FinishHandlingKeyEvent { .. } => {}
         }
     }

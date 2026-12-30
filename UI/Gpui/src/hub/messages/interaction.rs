@@ -149,7 +149,8 @@ pub enum MediaAction {
 /// The types of WebView::ContextMenuRequest, field by field as HubClient.ipc lays them out.
 #[expect(dead_code, reason = "fields are decoded to get to the ones after them")]
 mod request {
-    use super::{ContextMenuKind, Decode, Url, Utf16String};
+    use super::{ByteString, ContextMenuKind, Decode, Url, Utf16String};
+    use crate::types::Size;
 
     #[derive(Decode)]
     pub struct Point {
@@ -163,6 +164,7 @@ mod request {
         pub kind: ContextMenuKind,
         pub widget_position: Point,
         pub is_editable: bool,
+        has_selection: bool,
         pub selected_text: Option<String>,
         dictionary_lookup: Option<DictionaryLookup>,
         dictionary_lookup_position: Point,
@@ -174,6 +176,8 @@ mod request {
         pub resource_url: Option<Url>,
         pub image_can_be_copied: bool,
         pub media: Option<MediaContextMenu>,
+        overriding_extension: Option<String>,
+        hide_default_items: bool,
         // shortcut: the items of extensions are not shown, show them once extensions run in the GPUI UI.
         extension_menus: Vec<ExtensionMenu>,
     }
@@ -223,6 +227,7 @@ mod request {
         extension_id: String,
         extension_name: String,
         items: Vec<ExtensionMenuItem>,
+        icons_only: bool,
     }
 
     #[derive(Decode)]
@@ -233,6 +238,9 @@ mod request {
         title: String,
         enabled: bool,
         checked: bool,
+        icon_size: Size,
+        icon_rgba: ByteString,
+        icon_is_premultiplied: bool,
     }
 }
 
@@ -563,6 +571,7 @@ mod tests {
         encoder.encode(&10i32).unwrap();
         encoder.encode(&20i32).unwrap(); // widget_position
         encoder.encode(&true).unwrap(); // is_editable
+        encoder.encode(&false).unwrap(); // has_selection
         encoder.encode(&Some("text".to_owned())).unwrap(); // selected_text
         encoder.encode(&None::<()>).unwrap(); // dictionary_lookup
         encoder.encode(&0i32).unwrap();
@@ -577,6 +586,8 @@ mod tests {
         encoder.encode(&None::<()>).unwrap(); // resource_url
         encoder.encode(&true).unwrap(); // image_can_be_copied
         encoder.encode(&None::<()>).unwrap(); // media
+        encoder.encode(&None::<()>).unwrap(); // overriding_extension
+        encoder.encode(&false).unwrap(); // hide_default_items
         encoder.encode_size(0).unwrap(); // extension_menus
         let (bytes, _) = encoder.finish();
         let request: ContextMenuRequest = decoded(&bytes);

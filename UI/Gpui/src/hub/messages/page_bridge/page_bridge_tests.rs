@@ -357,7 +357,6 @@ fn truncated_messages_fail_instead_of_panicking() {
         hub_client::VIEW_ACCESSIBILITY_FOCUS_CHANGED,
         hub_client::VIEW_FAVICON_CHANGE,
         hub_client::VIEW_CONTENT_BLOCKING_CHANGE,
-        hub_client::VIEW_LOAD_START,
         hub_client::VIEW_LOAD_FINISH,
         hub_client::VIEW_URL_CHANGE,
         hub_client::VIEW_TITLE_CHANGE,

@@ -33,6 +33,9 @@ impl Hub {
             page_host_id: None,
             websites_prefer_dark: false,
             is_tab: true,
+            wait_for_window_report: false,
+            restore_extension_values_from: None,
+            duplicate: None,
         };
         let response = self.call(hub_server::CREATE_VIEW, hub_server::CREATE_VIEW_RESPONSE, |message| {
             message.with(&request)
