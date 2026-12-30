@@ -120,3 +120,24 @@ run = "cargo uninstall fret_gpui --root ~/.local"
 description = "Remove the GPUI UI build output"
 dir = "{{ config_root }}/UI/Gpui"
 run = "cargo clean"
+
+# Upstream
+
+[tasks."upstream:sync"]
+description = "Fetch upstream Ladybird, fast-forward master, and merge master into main"
+run = '''
+set -euo pipefail
+if ! git remote get-url upstream >/dev/null 2>&1; then
+  git remote add upstream https://github.com/LadybirdBrowser/ladybird.git
+fi
+if [ "$(git rev-parse --abbrev-ref HEAD)" != "main" ]; then
+  echo "Switch to main before merging upstream changes." >&2
+  exit 1
+fi
+if [ -n "$(git status --porcelain)" ]; then
+  echo "Working tree is not clean. Commit or stash changes first." >&2
+  exit 1
+fi
+git fetch upstream master:master
+git merge --no-edit master
+'''
