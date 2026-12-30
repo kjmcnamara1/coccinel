@@ -1,0 +1,85 @@
+name: "AUR: Publish fret"
+
+# Publishes packaging/aur/fret/PKGBUILD to ssh://aur@aur.archlinux.org/fret.git when a release is published
+# (or when triggered manually). Requires AUR_USERNAME, AUR_EMAIL, and AUR_SSH_PRIVATE_KEY repository secrets.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-fret
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'kjmcnamara1/fret' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    env:
+      AUR_PACKAGE: fret
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      RELEASE_TAG: ${{ inputs.version != '' && format('v{0}', inputs.version) || github.event.release.tag_name }}
+    steps:
+      - name: Check required AUR secrets
+        run: |
+          if [ -z "$AUR_USERNAME" ] || [ -z "$AUR_EMAIL" ] || [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::error::Missing AUR_USERNAME, AUR_EMAIL, or AUR_SSH_PRIVATE_KEY secret. See packaging/aur/README.md."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7.0.1
+
+      - name: Compute release tarball checksum and update PKGBUILD
+        run: |
+          version="${RELEASE_TAG#v}"
+          tarball_url="https://github.com/kjmcnamara1/fret/archive/refs/tags/${RELEASE_TAG}.tar.gz"
+          echo "Fetching ${tarball_url}"
+          curl --fail --location --silent --show-error -o "/tmp/${AUR_PACKAGE}-${version}.tar.gz" "$tarball_url"
+          checksum="$(sha256sum "/tmp/${AUR_PACKAGE}-${version}.tar.gz" | awk '{print $1}')"
+          sed -i "s/^pkgver=.*/pkgver=${version}/" "packaging/aur/${AUR_PACKAGE}/PKGBUILD"
+          sed -i "s/^pkgrel=.*/pkgrel=1/" "packaging/aur/${AUR_PACKAGE}/PKGBUILD"
+          sed -i "s/^sha256sums=.*/sha256sums=('${checksum}')/" "packaging/aur/${AUR_PACKAGE}/PKGBUILD"
+          rm -f "/tmp/${AUR_PACKAGE}-${version}.tar.gz"
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Generate .SRCINFO
+        run: |
+          docker run --rm -v "$PWD/packaging/aur/${AUR_PACKAGE}:/src:ro" archlinux:base-devel bash -euo pipefail -c '
+            useradd -m builder
+            cp /src/PKGBUILD /home/builder/PKGBUILD
+            chown builder:builder /home/builder/PKGBUILD
+            runuser -u builder -- bash -c "cd /home/builder && makepkg --printsrcinfo"
+          ' > "packaging/aur/${AUR_PACKAGE}/.SRCINFO"
+
+      - name: Push to AUR
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND='ssh -i ~/.ssh/id_aur -o IdentitiesOnly=yes'
+
+          git clone "ssh://aur@aur.archlinux.org/${AUR_PACKAGE}.git" /tmp/aur-repo
+          cp "packaging/aur/${AUR_PACKAGE}/PKGBUILD" "packaging/aur/${AUR_PACKAGE}/.SRCINFO" /tmp/aur-repo/
+
+          cd /tmp/aur-repo
+          git config user.name "$AUR_USERNAME"
+          git config user.email "$AUR_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "No changes to publish for ${AUR_PACKAGE}."
+            exit 0
+          fi
+          git commit -m "Update to ${VERSION}"
+          git push origin master

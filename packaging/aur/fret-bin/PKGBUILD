@@ -1,0 +1,54 @@
+# Maintainer: Kevin McNamara <kevin.j.mcnamara+tech@proton.me>
+pkgname=fret-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Keyboard-driven, customizable web browser built on Ladybird (prebuilt AppImage)'
+arch=('x86_64')
+url='https://github.com/kjmcnamara1/fret'
+license=('BSD-2-Clause')
+depends=(
+    'fuse2'
+    'glibc'
+    'hicolor-icon-theme'
+    'zlib'
+)
+provides=('fret')
+conflicts=('fret' 'fret-git')
+options=('!strip')
+source_x86_64=("fret-${pkgver}-Linux-x86_64.AppImage::${url}/releases/download/v${pkgver}/fret-${pkgver}-Linux-x86_64.AppImage")
+sha256sums_x86_64=('SKIP')
+
+prepare() {
+    local appimage="fret-${pkgver}-Linux-${CARCH}.AppImage"
+    chmod +x "${srcdir}/${appimage}"
+    "${srcdir}/${appimage}" --appimage-extract >/dev/null
+}
+
+package() {
+    local appimage="fret-${pkgver}-Linux-${CARCH}.AppImage"
+    install -Dm755 "${srcdir}/${appimage}" "${pkgdir}/opt/fret/${appimage}"
+
+    install -dm755 "${pkgdir}/usr/bin"
+    cat > "${pkgdir}/usr/bin/fret" <<EOF
+#!/bin/sh
+exec /opt/fret/${appimage} "\$@"
+EOF
+    chmod 755 "${pkgdir}/usr/bin/fret"
+
+    if [ -f "${srcdir}/squashfs-root/org.ladybird.Ladybird.desktop" ]; then
+        install -Dm644 "${srcdir}/squashfs-root/org.ladybird.Ladybird.desktop" \
+            "${pkgdir}/usr/share/applications/fret.desktop"
+        sed -i 's|^Exec=.*|Exec=fret %u|; s|^Name=.*|Name=Fret|; s|^Icon=.*|Icon=fret|' \
+            "${pkgdir}/usr/share/applications/fret.desktop"
+    fi
+
+    if [ -f "${srcdir}/squashfs-root/org.ladybird.Ladybird.svg" ]; then
+        install -Dm644 "${srcdir}/squashfs-root/org.ladybird.Ladybird.svg" \
+            "${pkgdir}/usr/share/icons/hicolor/scalable/apps/fret.svg"
+    fi
+
+    if [ -f "${srcdir}/squashfs-root/usr/share/licenses/ladybird/LICENSE" ]; then
+        install -Dm644 "${srcdir}/squashfs-root/usr/share/licenses/ladybird/LICENSE" \
+            "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    fi
+}

@@ -1,0 +1,70 @@
+name: "AUR: Publish fret-git"
+
+# Publishes packaging/aur/fret-git/PKGBUILD to ssh://aur@aur.archlinux.org/fret-git.git whenever the PKGBUILD
+# changes on main or when triggered manually. (AUR -git packages compute pkgver dynamically in makepkg, so we do
+# not push empty pkgver-only bumps on every commit.) Requires AUR_USERNAME, AUR_EMAIL, and AUR_SSH_PRIVATE_KEY.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/aur/fret-git/**'
+      - '.github/workflows/aur-fret-git.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-fret-git
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'kjmcnamara1/fret'
+    runs-on: ubuntu-latest
+    env:
+      AUR_PACKAGE: fret-git
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    steps:
+      - name: Check required AUR secrets
+        run: |
+          if [ -z "$AUR_USERNAME" ] || [ -z "$AUR_EMAIL" ] || [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::error::Missing AUR_USERNAME, AUR_EMAIL, or AUR_SSH_PRIVATE_KEY secret. See packaging/aur/README.md."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7.0.1
+
+      - name: Generate .SRCINFO
+        run: |
+          docker run --rm -v "$PWD/packaging/aur/${AUR_PACKAGE}:/src:ro" archlinux:base-devel bash -euo pipefail -c '
+            useradd -m builder
+            cp /src/PKGBUILD /home/builder/PKGBUILD
+            chown builder:builder /home/builder/PKGBUILD
+            runuser -u builder -- bash -c "cd /home/builder && makepkg --printsrcinfo"
+          ' > "packaging/aur/${AUR_PACKAGE}/.SRCINFO"
+
+      - name: Push to AUR
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND='ssh -i ~/.ssh/id_aur -o IdentitiesOnly=yes'
+
+          git clone "ssh://aur@aur.archlinux.org/${AUR_PACKAGE}.git" /tmp/aur-repo
+          cp "packaging/aur/${AUR_PACKAGE}/PKGBUILD" "packaging/aur/${AUR_PACKAGE}/.SRCINFO" /tmp/aur-repo/
+
+          cd /tmp/aur-repo
+          git config user.name "$AUR_USERNAME"
+          git config user.email "$AUR_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "No changes to publish for ${AUR_PACKAGE}."
+            exit 0
+          fi
+          git commit -m "Update PKGBUILD from ${GITHUB_SHA::7}"
+          git push origin master

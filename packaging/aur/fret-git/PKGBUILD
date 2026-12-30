@@ -1,0 +1,66 @@
+# Maintainer: Kevin McNamara <kevin.j.mcnamara+tech@proton.me>
+pkgname=fret-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc='Keyboard-driven, customizable web browser built on Ladybird (git main branch)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/kjmcnamara1/fret'
+license=('BSD-2-Clause')
+depends=(
+    'glibc'
+    'libgl'
+    'libpipewire'
+    'libpulse'
+    'qt6-base'
+    'qt6-positioning'
+    'qt6-wayland'
+    'ttf-liberation'
+    'wayland'
+    'xcb-util-wm'
+)
+makedepends=(
+    'autoconf-archive'
+    'ccache'
+    'cmake'
+    'curl'
+    'git'
+    'nasm'
+    'ninja'
+    'pkgconf'
+    'python'
+    'qt6-tools'
+    'rustup'
+    'tar'
+    'unzip'
+    'zip'
+)
+provides=('fret')
+conflicts=('fret' 'fret-bin')
+source=("${pkgname}::git+${url}.git#branch=main")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "${pkgname}"
+    if git describe --long --tags --abbrev=7 --match 'v*' >/dev/null 2>&1; then
+        git describe --long --tags --abbrev=7 --match 'v*' \
+            | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+    else
+        printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    fi
+}
+
+build() {
+    cd "${pkgname}"
+    cmake --preset Release \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DBUILD_TESTING=OFF
+    cmake --build Build/release --parallel
+}
+
+package() {
+    cd "${pkgname}"
+    DESTDIR="${pkgdir}" cmake --install Build/release --component ladybird_Runtime
+    DESTDIR="${pkgdir}" cmake --install Build/release --component ladybird_Freedesktop
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

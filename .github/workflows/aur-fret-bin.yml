@@ -1,0 +1,113 @@
+name: "AUR: Publish fret-bin"
+
+# Publishes packaging/aur/fret-bin/PKGBUILD to ssh://aur@aur.archlinux.org/fret-bin.git when a release containing
+# Linux AppImage assets is published (or when triggered manually). Requires AUR_USERNAME, AUR_EMAIL, and
+# AUR_SSH_PRIVATE_KEY repository secrets.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-fret-bin
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'kjmcnamara1/fret' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    env:
+      AUR_PACKAGE: fret-bin
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      RELEASE_TAG: ${{ inputs.version != '' && format('v{0}', inputs.version) || github.event.release.tag_name }}
+    steps:
+      - name: Check required AUR secrets
+        run: |
+          if [ -z "$AUR_USERNAME" ] || [ -z "$AUR_EMAIL" ] || [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::error::Missing AUR_USERNAME, AUR_EMAIL, or AUR_SSH_PRIVATE_KEY secret. See packaging/aur/README.md."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7.0.1
+
+      - name: Fetch AppImage checksums and update PKGBUILD
+        run: |
+          version="${RELEASE_TAG#v}"
+          base_url="https://github.com/kjmcnamara1/fret/releases/download/${RELEASE_TAG}"
+          x86_asset="fret-${version}-Linux-x86_64.AppImage"
+          arm_asset="fret-${version}-Linux-aarch64.AppImage"
+
+          if ! curl --fail --location --silent --show-error -o "/tmp/${x86_asset}" "${base_url}/${x86_asset}"; then
+            echo "::warning::Release asset ${x86_asset} not found; skipping fret-bin publish."
+            echo "SKIP_PUBLISH=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          x86_sha="$(sha256sum "/tmp/${x86_asset}" | awk '{print $1}')"
+          rm -f "/tmp/${x86_asset}"
+
+          has_arm=false
+          arm_sha=""
+          if curl --fail --location --silent -o "/tmp/${arm_asset}" "${base_url}/${arm_asset}"; then
+            has_arm=true
+            arm_sha="$(sha256sum "/tmp/${arm_asset}" | awk '{print $1}')"
+            rm -f "/tmp/${arm_asset}"
+          fi
+
+          sed -i "s/^pkgver=.*/pkgver=${version}/" "packaging/aur/${AUR_PACKAGE}/PKGBUILD"
+          sed -i "s/^pkgrel=.*/pkgrel=1/" "packaging/aur/${AUR_PACKAGE}/PKGBUILD"
+          sed -i "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('${x86_sha}')/" "packaging/aur/${AUR_PACKAGE}/PKGBUILD"
+
+          if [ "$has_arm" = true ]; then
+            sed -i "s/^arch=.*/arch=('x86_64' 'aarch64')/" "packaging/aur/${AUR_PACKAGE}/PKGBUILD"
+            {
+              echo "source_aarch64=(\"fret-\${pkgver}-Linux-aarch64.AppImage::\${url}/releases/download/v\${pkgver}/fret-\${pkgver}-Linux-aarch64.AppImage\")"
+              echo "sha256sums_aarch64=('${arm_sha}')"
+            } >> "packaging/aur/${AUR_PACKAGE}/PKGBUILD"
+          fi
+
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "SKIP_PUBLISH=false" >> "$GITHUB_ENV"
+
+      - name: Generate .SRCINFO
+        if: env.SKIP_PUBLISH != 'true'
+        run: |
+          docker run --rm -v "$PWD/packaging/aur/${AUR_PACKAGE}:/src:ro" archlinux:base-devel bash -euo pipefail -c '
+            useradd -m builder
+            cp /src/PKGBUILD /home/builder/PKGBUILD
+            chown builder:builder /home/builder/PKGBUILD
+            runuser -u builder -- bash -c "cd /home/builder && makepkg --printsrcinfo"
+          ' > "packaging/aur/${AUR_PACKAGE}/.SRCINFO"
+
+      - name: Push to AUR
+        if: env.SKIP_PUBLISH != 'true'
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND='ssh -i ~/.ssh/id_aur -o IdentitiesOnly=yes'
+
+          git clone "ssh://aur@aur.archlinux.org/${AUR_PACKAGE}.git" /tmp/aur-repo
+          cp "packaging/aur/${AUR_PACKAGE}/PKGBUILD" "packaging/aur/${AUR_PACKAGE}/.SRCINFO" /tmp/aur-repo/
+
+          cd /tmp/aur-repo
+          git config user.name "$AUR_USERNAME"
+          git config user.email "$AUR_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "No changes to publish for ${AUR_PACKAGE}."
+            exit 0
+          fi
+          git commit -m "Update to ${VERSION}"
+          git push origin master
