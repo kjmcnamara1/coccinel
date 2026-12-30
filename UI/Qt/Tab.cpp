@@ -10,6 +10,7 @@
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
+#include <LibURL/ExtensionScheme.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWakeLock/DisplaySleepInhibitor.h>
@@ -23,6 +24,7 @@
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/LadybirdButton.h>
@@ -31,7 +33,6 @@
 #endif
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
-#include <UI/Qt/NotificationBar.h>
 #include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/PagePrompts.h>
 #include <UI/Qt/Popover.h>
@@ -93,7 +94,7 @@ public:
             button->setObjectName("LadybirdZoomButton");
             button->setIcon(create_chrome_icon(icon, Theme::panel().body));
             button->setIconSize({ 16, 16 });
-            button->setFixedSize(26, 24);
+            button->setFixedSize(28, 28);
             button->setAccessibleName(name);
             button->setToolTip(name);
             QObject::connect(button, &QPushButton::clicked, this, [this, callback] {
@@ -135,13 +136,13 @@ public:
     Function<void()> on_reset;
 };
 
-Tab::Tab(BrowserWindow* window, Optional<u64> hub_view_id)
+Tab::Tab(BrowserWindow* window, Optional<u64> hub_view_id, InitialTabState state)
     : QWidget(window)
     , WebView::SettingsObserver(Application::settings())
     , m_window(window)
 {
     create_tab_shell();
-    initialize(hub_view_id);
+    initialize(hub_view_id, AK::move(state));
 }
 
 Tab::Tab(BrowserWindow* window, DeferredTab deferred_tab)
@@ -165,7 +166,7 @@ void Tab::create_tab_shell()
     create_tab_context_menu();
 }
 
-void Tab::initialize(Optional<u64> hub_view_id)
+void Tab::initialize(Optional<u64> hub_view_id, InitialTabState state)
 {
     auto* tab_layout = static_cast<QBoxLayout*>(layout());
 
@@ -177,15 +178,35 @@ void Tab::initialize(Optional<u64> hub_view_id)
         .owner_view_id = {},
         .id_of_page_host_in_hub = m_window->tab_widget().page_host().id_in_hub(),
         .is_tab = true,
+        .wait_for_window_report = state.wait_for_window_report,
+        .duplicate = state.duplicate,
     };
+    if (state.extension_values)
+        view_initial_state.restore_extension_values_from = state.extension_values->source();
 
     m_view = new WebContentView(this, hub_view_id, AK::move(view_initial_state));
+    if (state.extension_values) {
+        if (m_view->view_id() != 0) {
+            state.extension_values->did_restore();
+        } else {
+            // A failed request leaves the values with the UI until the view opens or the tab closes.
+            m_extension_values_for_retry = AK::move(state.extension_values);
+            auto did_open_view = [this] {
+                m_extension_values_for_retry->did_restore();
+                m_extension_values_for_retry.clear();
+            };
+            QObject::connect(m_view, &WebContentView::view_opened_on_retry, this, did_open_view, Qt::SingleShotConnection);
+        }
+    }
     // The window reports its geometry to its tabs as it is moved and resized, so a tab opened later has to be told
     // where the window stands now.
     m_view->set_window_position({ m_window->x(), m_window->y() });
     m_view->set_window_size({ m_window->width(), m_window->height() });
     m_page_dialogs = new PageDialogs(*m_view);
-    m_page_dialogs->on_open = [this] { hide_hover_label(); };
+    m_page_dialogs->on_open = [this] {
+        hide_hover_label();
+        leave_fullscreen_to_ask_user();
+    };
     m_page_dialogs->on_before_unload_prompt = [this] { m_window->raise_for_close_prompt(); };
     m_page_dialogs->on_before_unload_refused = [this] {
         if (auto on_decision = AK::move(m_on_close_decision))
@@ -196,9 +217,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_page_prompts = make<PagePrompts>(*this, *m_view, [this](Popover& popover) {
         move_popover_below(popover, site_settings_anchor(), PopoverAlignment::Leading);
     });
+    m_page_prompts->on_open = [this] { leave_fullscreen_to_ask_user(); };
 
     // The window's toolbar holds the address field while it shows this tab.
-    m_location_edit = new LocationEdit(this, Application::settings(), make<SuggestionProvider>(m_window->is_private()));
+    m_location_edit = new LocationEdit(this, Application::settings(), make<SuggestionProvider>(*this, m_window->is_private()));
     m_location_edit->hide();
     m_location_edit->installEventFilter(this);
 
@@ -280,8 +302,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_window->bring_to_front();
     };
 
-    view().on_discard = [this] {
-        m_window->discard_tab(*this);
+    view().on_discard = [this](u64 generation) {
+        m_window->discard_tab(*this, generation);
     };
     view().set_pinned(m_is_pinned);
     view().set_current_tab_of_window(m_window->current_tab() == this);
@@ -296,6 +318,17 @@ void Tab::initialize(Optional<u64> hub_view_id)
         }
         if (m_window_is_closing)
             return;
+        if (m_window->tab_count() == 1 && m_window->is_deciding_on_downloads()) {
+            Application::the().last_page_closed_during_download_prompt([tab = QPointer { this }] {
+                if (!tab || tab->tab_index() < 0)
+                    return;
+                auto& window = *tab->m_window;
+                if (window.tab_count() == 1)
+                    window.open_new_tab();
+                window.definitely_close_tab(tab->tab_index());
+            });
+            return;
+        }
         if (auto on_decision = AK::move(m_on_close_decision))
             on_decision(*this, CloseDecision::Approved);
         else
@@ -327,6 +360,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
     QObject::connect(m_view, &WebContentView::image_overlay_needs_update, this, &Tab::update_hover_label);
 
     view().on_link_hover = [this](auto const& url) {
+        // A hover can arrive after hideEvent(). Showing the tooltip then can keep Qt running after the last window closed.
+        if (!isVisible())
+            return;
         m_hover_text = qstring_from_ak_string(url.to_byte_string());
         update_hover_label();
     };
@@ -340,7 +376,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
     WebView::ViewImplementation::NavigationListener search_listener;
     search_listener.on_load_start = [this](URL::URL const& url) {
-        dismiss_host_suggestion();
+        dismiss_location_bar_notification();
         if (!m_single_word_search.has_value() || m_single_word_search->search_url != url)
             return;
         auto search = m_single_word_search.release_value();
@@ -353,14 +389,11 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
     search_listener.on_load_finish = [this](URL::URL const&) {
         if (m_host_lookup.awaiting_commit())
-            dismiss_host_suggestion();
+            dismiss_location_bar_notification();
     };
     view().add_navigation_listener(AK::move(search_listener));
-    view().on_load_start = [this] {
-        m_window->on_tab_load_start(*this);
-    };
     view().on_load_from_user_input = [this] {
-        m_window->on_tab_navigated_by_user(*this);
+        did_start_user_navigation();
     };
     set_loading(view().is_loading());
 
@@ -372,13 +405,13 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_url_change = [this](auto const& url) {
-        if (m_host_lookup.committed())
-            dismiss_host_suggestion();
+        if (!m_host_lookup.awaiting_commit())
+            dismiss_location_bar_notification();
         m_location_edit->set_url(url);
     };
 
-    m_location_edit->on_navigation = [this](auto input, auto fallback_url, auto destination_kind) {
-        location_edit_return_pressed(AK::move(input), AK::move(fallback_url), destination_kind);
+    m_location_edit->on_navigation = [this](auto input, auto destination) {
+        location_edit_return_pressed(AK::move(input), AK::move(destination));
     };
     QObject::connect(m_location_edit, &LocationEdit::focus_return_requested, this, [this] {
         view().setFocus();
@@ -399,7 +432,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
             return;
         }
 
-        auto qimage = image_borrowing_bitmap(*bitmap);
+        auto qimage = image_from_bitmap(*bitmap);
         if (qimage.isNull())
             return;
         auto qpixmap = QPixmap::fromImage(qimage);
@@ -418,7 +451,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_state_change = [this](Hub::ViewState const& previous_state) {
-        if (previous_state.url != view().url())
+        if (previous_state.url != view().url() || previous_state.extension_document_url != view().extension_document_url())
             emit url_changed();
         if (previous_state.page_mute_state != view().page_mute_state())
             emit audio_state_changed(tab_index());
@@ -476,8 +509,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_fullscreen_window = [this]() {
-        // NB: Only the tab on display goes full screen. A request from another tab came after the user moved on.
-        if (m_window->current_tab() != this) {
+        // NB: Only the tab on display goes full screen. A request from another tab came after the user moved on. And
+        //     while the user is asked something, the address of the page stays in view.
+        if (m_window->current_tab() != this || !m_window->fullscreen_mode().may_enter() || m_page_dialogs->is_asking_user() || m_page_prompts->is_asking_user()) {
             view().deny_fullscreen_window();
             return;
         }
@@ -605,6 +639,12 @@ void Tab::create_tab_context_menu()
             unload_tab_action->setText("&Unload This and 1 Other Tab from the Same Site");
         else
             unload_tab_action->setText(QString("&Unload This and %1 Other Tabs from the Same Site").arg(other_tab_count));
+
+        if (is_loaded()) {
+            auto request_id = allocate_browser_menu_request_id();
+            auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ViewTabMenuItems>(view().view_id(), request_id);
+            add_extension_menus(*m_context_menu, view(), ExtensionMenuLocation::Tab, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
+        }
     });
 }
 
@@ -633,13 +673,14 @@ void Tab::ensure_loaded()
     if (is_loaded())
         return;
 
-    // Until initialize() has built the view, url() reads the deferred tab's URL, so the deferred tab stays until then.
+    // The view starts out blank. Keep the destination URL through loaded() so the window can lay out the tab for it.
     auto deferred_url = m_deferred_tab->url;
     auto history = AK::move(m_deferred_tab->history);
     auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
     auto first_load = AK::move(m_deferred_tab->first_load);
-    initialize({});
-    m_deferred_tab.clear();
+    initialize({}, { .extension_values = AK::move(m_deferred_tab->extension_values) });
+    if (m_deferred_tab->allow_scripts_to_close)
+        view().allow_scripts_to_close();
     m_favicon_shrunk_until_loaded = true;
     // NB: The view tells that its load started only later. Should no load start by then, the favicon grows back.
     QTimer::singleShot(LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS, this, [this] {
@@ -655,6 +696,7 @@ void Tab::ensure_loaded()
     if (m_session_tab_id.has_value())
         view().set_session_tab_id(*m_session_tab_id);
     emit loaded();
+    m_deferred_tab.clear();
 
     if (auto* navigation = first_load.get_pointer<Web::HTML::PreparedNavigationDescriptor>()) {
         view().load(AK::move(*navigation));
@@ -673,9 +715,32 @@ void Tab::ensure_loaded()
 
 URL::URL Tab::url() const
 {
-    if (!is_loaded())
+    if (m_deferred_tab.has_value())
         return m_deferred_tab->url;
-    return view().url();
+    return view().deferred_first_load().value_or(view().url());
+}
+
+bool Tab::is_new_tab_page() const
+{
+    auto const& configured = Application::settings().new_tab_page_url();
+    if (!URL::is_extension_scheme(configured.scheme()) && url() == configured)
+        return true;
+
+    if (is_loaded() && view().extension_document_url().has_value())
+        return is_new_tab_page_url(*view().extension_document_url());
+    return is_new_tab_page_url(url());
+}
+
+bool Tab::is_new_tab_page_url(URL::URL const& url) const
+{
+    auto const& configured = Application::settings().new_tab_page_url();
+    if (!URL::is_extension_scheme(configured.scheme()) && url == configured)
+        return true;
+
+    auto page = configured;
+    if (auto* hub = HubConnection::the_if_connected(); hub && hub->new_tab_page_override().has_value() && WebView::Settings::allows_new_tab_page_override(m_window->is_private(), configured))
+        page = *hub->new_tab_page_override();
+    return URL::is_extension_scheme(page.scheme()) && url.equals(page, URL::ExcludeFragment::Yes);
 }
 
 Optional<SessionTabId> Tab::session_tab_id() const
@@ -753,60 +818,80 @@ void Tab::navigate(URL::URL const& url)
     view().load_from_user_input(url);
 }
 
-void Tab::load_html(StringView html)
+void Tab::did_start_user_navigation()
 {
-    view().load_html(html);
+    view().cancel_external_url_from_address_bar();
+    dismiss_location_bar_notification();
+    m_single_word_search.clear();
+    m_window->on_tab_navigated_by_user(*this);
 }
 
-void Tab::dismiss_host_suggestion()
+void Tab::dismiss_location_bar_notification()
 {
     m_host_lookup.cancel();
-    if (m_host_suggestion) {
-        m_host_suggestion->hide();
-        m_host_suggestion->deleteLater();
-        m_host_suggestion = nullptr;
+    if (m_location_bar_notification) {
+        m_location_bar_notification->hide();
+        m_location_bar_notification->deleteLater();
+        m_location_bar_notification = nullptr;
     }
+}
+
+void Tab::show_location_bar_notification(QString const& message, Vector<NotificationBar::Button> buttons, Function<void()> on_link)
+{
+    m_location_bar_notification = new NotificationBar(*this, message, AK::move(buttons), [this] { dismiss_location_bar_notification(); }, AK::move(on_link));
+    static_cast<QBoxLayout*>(layout())->insertWidget(0, m_location_bar_notification);
+    m_location_bar_notification->show();
 }
 
 void Tab::show_host_suggestion(URL::URL const& url)
 {
     auto address = qstring_from_ak_string(url.serialize()).toHtmlEscaped();
     auto message = QStringLiteral("Did you mean to go to <a href=\"%1\">%1</a>?").arg(address);
-    auto follow_link = [this, url] {
-        dismiss_host_suggestion();
-        navigate(url);
-    };
-    m_host_suggestion = new NotificationBar(*this, message, {}, [this] { dismiss_host_suggestion(); }, AK::move(follow_link));
-    static_cast<QBoxLayout*>(layout())->insertWidget(0, m_host_suggestion);
-    m_host_suggestion->show();
+    show_location_bar_notification(message, {}, [this, url] { navigate(url); });
 }
 
-void Tab::location_edit_return_pressed(String input, Optional<URL::URL> fallback_url, WebView::OmniboxDestinationKind destination_kind)
+void Tab::show_location_bar_error(QString const& message)
+{
+    Vector<NotificationBar::Button> buttons;
+    buttons.append({ QStringLiteral("Choose a search engine…"), [this] { navigate(WebView::search_settings_url()); } });
+    show_location_bar_notification(message, AK::move(buttons));
+}
+
+void Tab::location_edit_return_pressed(String input, WebView::OmniboxDestination destination)
 {
     if (input.is_empty())
         return;
 
-    dismiss_host_suggestion();
-    m_single_word_search.clear();
-    view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
-    if (destination_kind == WebView::OmniboxDestinationKind::Search) {
-        m_window->on_tab_navigated_by_user(*this);
-        if (fallback_url.has_value()) {
+    did_start_user_navigation();
+
+    auto load = [this](URL::URL const& url) {
+        view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
+        view().load(url);
+    };
+    destination.visit(
+        [&](WebView::OmniboxNavigation const& navigation) {
+            load(navigation.url);
+        },
+        [&](WebView::OmniboxSearch const& search) {
             if (WebView::single_label_hostname(input).has_value())
-                m_single_word_search = SingleWordSearch { *fallback_url, input };
-            view().load(*fallback_url);
-        } else {
-            view().load_navigation_error_page(input);
-        }
-    } else {
-        view().load_from_user_input(input, AK::move(fallback_url));
-    }
-
-    auto is_external_url = destination_kind == WebView::OmniboxDestinationKind::URL
-        && WebView::classify_user_input(input).classification == WebView::UserInputClassification::ExternalURL;
-    if (is_external_url)
-        m_location_edit->set_url(view().displayed_url());
-
+                m_single_word_search = SingleWordSearch { search.url, input };
+            load(search.url);
+        },
+        [&](WebView::OmniboxExternalURL const& external) {
+            m_location_edit->set_url(view().displayed_url());
+            view().open_external_url_from_address_bar(external.url, [tab = QPointer { this }, load, input, fallback_search_url = external.fallback_search_url] {
+                if (!tab)
+                    return;
+                if (fallback_search_url.has_value())
+                    load(*fallback_search_url);
+                else
+                    tab->show_location_bar_error(QStringLiteral("No application is available to open “%1”.").arg(qstring_from_ak_string(input)));
+            });
+        },
+        [&](Empty) {
+            m_location_edit->set_url(view().displayed_url());
+            show_location_bar_error(QStringLiteral("Unable to create a search URL for “%1”.").arg(qstring_from_ak_string(input)));
+        });
     view().setFocus();
 }
 
@@ -838,7 +923,7 @@ QString Tab::title() const
 {
     auto title = m_fixed_title.value_or(m_title);
     // A blank page is what a new tab shows, so it is called a new tab.
-    if (!m_fixed_title.has_value() && is_loaded() && view().url() == URL::about_blank() && (title.isEmpty() || title == QStringLiteral("about:blank")))
+    if (!m_fixed_title.has_value() && (title.isEmpty() || title == QStringLiteral("about:blank")) && url() == URL::about_blank())
         title = "New Tab";
     if (!is_loaded() || !Application::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle))
         return title;
@@ -956,8 +1041,9 @@ void Tab::update_tab_icon()
 
 void Tab::open_file()
 {
-    if (auto url = Application::choose_file_to_open(this, view().is_private()); url.has_value())
-        navigate(url.release_value());
+    Application::choose_file_to_open(this, view().is_private(), [this](URL::URL url) {
+        navigate(url);
+    });
 }
 
 int Tab::tab_index()
@@ -977,6 +1063,11 @@ void Tab::set_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state)
         m_screen_display_sleep_inhibitor = WakeLock::DisplaySleepInhibitor::create(WebView::sleep_inhibition_reason("Playing video"sv, url(), view().is_private()));
         break;
     }
+}
+
+void Tab::leave_fullscreen_to_ask_user()
+{
+    m_window->fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::UI, this);
 }
 
 void Tab::resizeEvent(QResizeEvent* event)
@@ -1190,6 +1281,7 @@ void Tab::show_zoom_popover(QAction& zoom_level)
             view().reset_zoom();
             m_zoom_popover->close();
         };
+        m_location_edit->follow_zoom_popover(*popover);
         m_zoom_popover = popover;
     }
 
@@ -1444,10 +1536,15 @@ void Tab::request_window_close_preflight(Function<void(bool)> on_complete)
     m_page_dialogs->request_close_preflight(AK::move(on_complete));
 }
 
+bool Tab::is_window_close_preflight_current() const
+{
+    return !is_loaded() || m_page_dialogs->is_close_preflight_current();
+}
+
 void Tab::cancel_window_close_preflight()
 {
     // Dismissing a prompt on behalf of the window must not resume a tab close.
-    m_on_close_decision = {};
+    clear_close_decision_callback();
     if (is_loaded())
         m_page_dialogs->cancel_close_preflight();
 }

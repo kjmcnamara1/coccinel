@@ -18,6 +18,7 @@ use crate::ir::Float64Function;
 use crate::snapshot::KeyedFeedbackSnapshot;
 use crate::snapshot::keyed_feedback_bits;
 use ak::math;
+use libjs_abi::keyed_property_cache;
 use libjs_runtime_macros::jit_abi;
 use std::cell::Cell;
 
@@ -178,41 +179,9 @@ static NO_PROPERTY_CACHES: [u64; 16] = [0; 16];
 /// `cell_block_mask`).
 const PLAIN_OBJECT_CLASS: u64 = 0x7000;
 
-/// Word 0 of fake String objects and of the fake `%String.prototype%`, like
-/// the classes of real ones.
-const STRING_OBJECT_CLASS: u64 = 0x7200;
-const STRING_PROTOTYPE_CLASS: u64 = 0x7300;
-
 /// Word 0 of fake Date objects, whose time value is word 2 (see `date_class`
 /// and `date_value` in the test layout).
 const DATE_CLASS: u64 = 0x7400;
-
-/// What the fake cache probes find: objects whose word 0 is 1 have the
-/// property 42 in every cache, and accept every store into their word 1.
-#[jit_abi]
-extern "C" fn fake_try_get_by_id_cache(base: u64, _cache: *const u64) -> u64 {
-    let object = (base & ((1 << 48) - 1)) as *const u64;
-    // SAFETY: The tests only probe with objects.
-    if unsafe { *object } == 1 {
-        value::int32(42)
-    } else {
-        value::EMPTY
-    }
-}
-
-#[jit_abi]
-extern "C" fn fake_try_put_by_id_cache(_vm: *mut u64, _pc: u32, _instruction: *const u8, values: *const u64) -> i64 {
-    // SAFETY: The record has the base, then the value; the tests only probe
-    // with objects.
-    unsafe {
-        let object = (*values & ((1 << 48) - 1)) as *mut u64;
-        if *object == 1 {
-            *object.add(1) = *values.add(1);
-            return 0;
-        }
-    }
-    1
-}
 
 fn layout() -> FrameLayout {
     FrameLayout {
@@ -225,6 +194,17 @@ fn layout() -> FrameLayout {
 
 fn argument(index: u32) -> Operand {
     Operand::from_raw(layout().arguments_base() + index)
+}
+
+/// `r(5) = argument(0)[argument(1)]`
+fn get_element_of_argument(cache: u32) -> Instruction<'static> {
+    Instruction::GetByValue {
+        keyed_feedback: 0,
+        dst: r(5),
+        base: argument(0),
+        property: argument(1),
+        cache,
+    }
 }
 
 /// Gives `snapshot` the runtime of the tests, with slow paths that leave a marker.
@@ -389,13 +369,7 @@ fn run_instruction_with(feedback: u8, instruction: Instruction<'static>, argumen
 }
 
 fn compile_instruction(feedback: u8, instruction: Instruction<'static>) -> impl Fn(&[u64]) -> (u64, u64) {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            instruction.clone(),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(instruction.clone());
     let (snapshot, compiled) = compile_program(&program, |snapshot| {
         snapshot.executables[0].feedback.arith = snapshot.add(&[feedback]);
     });
@@ -447,6 +421,7 @@ fn values() -> Vec<u64> {
             2_147_483_648.0,
             -2_147_483_649.0,
             4_294_967_297.0,
+            9_007_199_254_740_991.0,
             1e300,
             9.3e18,
             -9_223_372_036_854_775_808.0,
@@ -542,7 +517,12 @@ fn binary(op: BinaryOp, lhs: u64, rhs: u64, feedback: u8) -> u64 {
         }
         BinaryOp::Mod => {
             if !int32_results || !both_int32 {
-                return MARKER;
+                // NB: Numbers take the fast path where they are positive integers below 2^53.
+                let fits = |value: &f64| *value > 0.0 && *value < 2f64.powi(53) && value.fract() == 0.0;
+                return match (number(lhs).filter(fits), number(rhs).filter(fits)) {
+                    (Some(l), Some(r)) => box_number(l % r),
+                    _ => MARKER,
+                };
             }
             if r == 0 {
                 return EXITED;
@@ -677,36 +657,34 @@ fn binary_operations_on_two_operands() {
 fn double_operations_on_values_that_die_at_them() {
     // ((a0 * a1 - a1) / a0, then a1 minus that): each product, difference and quotient dies at the next operation,
     // as its left operand or (last) its right one, whose output then takes its register.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Mul {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: argument(0),
-                rhs: argument(1),
-            },
-            Instruction::Sub {
-                arith_feedback: 1,
-                dst: r(6),
-                lhs: r(5),
-                rhs: argument(1),
-            },
-            Instruction::Div {
-                arith_feedback: 2,
-                dst: r(7),
-                lhs: r(6),
-                rhs: argument(0),
-            },
-            Instruction::Sub {
-                arith_feedback: 3,
-                dst: r(5),
-                lhs: argument(1),
-                rhs: r(7),
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::Mul {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: argument(0),
+            rhs: argument(1),
+        },
+        Instruction::Sub {
+            arith_feedback: 1,
+            dst: r(6),
+            lhs: r(5),
+            rhs: argument(1),
+        },
+        Instruction::Div {
+            arith_feedback: 2,
+            dst: r(7),
+            lhs: r(6),
+            rhs: argument(0),
+        },
+        Instruction::Sub {
+            arith_feedback: 3,
+            dst: r(5),
+            lhs: argument(1),
+            rhs: r(7),
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let (snapshot, compiled) = compile_program(&program, |snapshot| {
         snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::DOUBLE; 4]);
     });
@@ -877,17 +855,15 @@ fn updates() {
                     dst: r(5),
                 }
             };
-            let program = assemble(|_| {
-                vec![
-                    Instruction::Enter,
-                    Instruction::Mov {
-                        dst: r(5),
-                        src: argument(0),
-                    },
-                    instruction.clone(),
-                    Instruction::Return { value: r(5) },
-                ]
-            });
+            let program = assemble_without_labels(vec![
+                Instruction::Enter,
+                Instruction::Mov {
+                    dst: r(5),
+                    src: argument(0),
+                },
+                instruction.clone(),
+                Instruction::Return { value: r(5) },
+            ]);
             let result = run(&program);
             assert_eq!(result, expected, "{delta:+} of {value:#x} with feedback {feedback:#x}");
 
@@ -906,17 +882,15 @@ fn updates() {
                 }
             };
             let postfix = |returned: Operand| {
-                assemble(|_| {
-                    vec![
-                        Instruction::Enter,
-                        Instruction::Mov {
-                            dst: r(5),
-                            src: argument(0),
-                        },
-                        instruction.clone(),
-                        Instruction::Return { value: returned },
-                    ]
-                })
+                assemble_without_labels(vec![
+                    Instruction::Enter,
+                    Instruction::Mov {
+                        dst: r(5),
+                        src: argument(0),
+                    },
+                    instruction.clone(),
+                    Instruction::Return { value: returned },
+                ])
             };
             let result = run(&postfix(r(5)));
             assert_eq!(
@@ -940,33 +914,26 @@ fn updates() {
 fn slow_paths_preserve_registers() {
     // r6 and r7 live across the Add in registers, and keep them when the Add
     // takes its slow path.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Mov {
-                dst: r(6),
-                src: argument(1),
-            },
-            Instruction::AddRhsInt32 {
-                arith_feedback: 0,
-                dst: r(7),
-                lhs: argument(1),
-                rhs: 1,
-            },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: argument(0),
-                rhs: r(6),
-            },
-            Instruction::NewArray {
-                dst: l(0),
-                element_count: 3,
-                elements: crate::test_zone().alloc_slice_copy(&[r(5), r(6), r(7)]),
-            },
-            Instruction::Return { value: l(0) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::Mov {
+            dst: r(6),
+            src: argument(1),
+        },
+        Instruction::AddRhsInt32 {
+            arith_feedback: 0,
+            dst: r(7),
+            lhs: argument(1),
+            rhs: 1,
+        },
+        add(r(5), argument(0), r(6)),
+        Instruction::NewArray {
+            dst: l(0),
+            element_count: 3,
+            elements: crate::test_zone().alloc_slice_copy(&[r(5), r(6), r(7)]),
+        },
+        Instruction::Return { value: l(0) },
+    ]);
     let add_pc = program.offsets[3];
     // The fast path: 2 + 40 + 40 + 41.
     let (result, _) = run_program(&program, &[value::int32(2), value::int32(40)], |_| {});
@@ -1025,6 +992,10 @@ fn comparison(comparison: Comparison, lhs: u64, rhs: u64, rhs_is_immediate: bool
         Comparison::StrictlyInequals => equal(false).map(|equal| !equal),
         Comparison::LooselyEquals => equal(true),
         Comparison::LooselyInequals => equal(true).map(|equal| !equal),
+        _ if tag(lhs) == STRING_TAG && tag(rhs) == STRING_TAG => {
+            // The fake string order compares their addresses. Both tags are the same.
+            Some(comparison.compare_int32(lhs.cmp(&rhs) as i32, 0))
+        }
         _ => Some(relation(number(lhs)?, number(rhs)?)),
     }
 }
@@ -1305,6 +1276,7 @@ const FLAG_REQUIRES_SLOW_ADD_OWN_PROPERTY: u16 = 1 << 8;
 const FLAG_IS_ECMASCRIPT_FUNCTION: u16 = 1 << 6;
 const FLAG_IS_PLATFORM_OBJECT: u16 = 1 << 9;
 const FLAG_IS_GLOBAL_OBJECT: u16 = 1 << 10;
+const FLAG_HAS_PROPERTIES_BEYOND_SHAPE: u16 = 1 << 15;
 const PACKED: u8 = 1;
 const HOLEY: u8 = 2;
 
@@ -1321,13 +1293,14 @@ fn fake_object_layout() -> RuntimeLayout {
         object_flag_is_extensible: FLAG_IS_EXTENSIBLE,
         object_flag_has_magical_length: FLAG_HAS_MAGICAL_LENGTH,
         object_class: PLAIN_OBJECT_CLASS,
-        string_object_class: STRING_OBJECT_CLASS,
-        string_prototype_class: STRING_PROTOTYPE_CLASS,
         object_flag_may_interfere: FLAG_MAY_INTERFERE,
         array_flags: 0,
         array_flag_length_not_writable: 1,
         array_flag_is_proxy_target: 2,
         shape_prototype: 0,
+        shape_storage: 0,
+        shape_extra_tag: 1,
+        shape_extra_property_iterator_cache: 0,
         object_flag_is_typed_array: FLAG_IS_TYPED_ARRAY,
         object_flag_is_htmldda: HTMLDDA_FLAG,
         object_flag_is_platform_object: FLAG_IS_PLATFORM_OBJECT,
@@ -1335,12 +1308,14 @@ fn fake_object_layout() -> RuntimeLayout {
         host_object_wrappable: 80,
         host_class_parent: 0,
         object_flag_is_global_object: FLAG_IS_GLOBAL_OBJECT,
+        object_flag_has_properties_beyond_shape: FLAG_HAS_PROPERTIES_BEYOND_SHAPE,
         object_flag_requires_slow_add_own_property: FLAG_REQUIRES_SLOW_ADD_OWN_PROPERTY,
         named_properties_capacity: -8,
         shape_property_count: 80,
         typed_array_cached_data_offset: 32,
         typed_array_cached_data_offset_invalid: u64::MAX,
         typed_array_array_length: 40,
+        typed_array_indexable_length: 52,
         typed_array_byte_offset: 56,
         typed_array_viewed_array_buffer: 64,
         array_buffer_shared_store_data_offset: 72,
@@ -1363,7 +1338,7 @@ fn fake_object_layout() -> RuntimeLayout {
         primitive_string_deferred_kind_inline: 0b110,
         primitive_string_inline_storage: 32,
         utf16_short_string_flag: 1,
-        utf16_short_string_byte_count_shift: 2,
+        utf16_short_string_length_shift: 2,
         utf16_static_string_tag: 0x81,
         utf16_static_string_data: 0,
         utf16_string_data_flags: 16,
@@ -1398,6 +1373,9 @@ fn fake_object_layout() -> RuntimeLayout {
         array_iterator_kind: 0,
         array_iterator_kind_value: 0,
         proxy_object_class: 0,
+        proxy_target: 0,
+        proxy_handler: 0,
+        proxy_is_revoked: 0,
         date_class: DATE_CLASS,
         date_value: 16,
         data_view_class: 0,
@@ -1418,6 +1396,8 @@ fn fake_object_layout() -> RuntimeLayout {
         property_iterator_shape_is_dictionary: 9,
         property_iterator_shape_dictionary_generation: 12,
         property_iterator_shape: 16,
+        property_iterator_receiver_has_magical_length: 10,
+        property_iterator_prototype_chain_needs_enumeration_check: 11,
         property_iterator_indexed_property_count: 24,
         property_iterator_prototype_chain_validity: 32,
         property_iterator_property_values: 40,
@@ -1427,8 +1407,8 @@ fn fake_object_layout() -> RuntimeLayout {
         property_iterator_fast_path_packed_indexed: 2,
         property_lookup_cache_data_pointer_mask: !3,
         property_lookup_cache_entry_type: 0,
-        property_lookup_cache_entry_property_offset: 4,
-        property_lookup_cache_entry_dictionary_generation: 8,
+        property_lookup_cache_entry_property_offset: 8,
+        property_lookup_cache_entry_dictionary_generation: 4,
         property_lookup_cache_entry_writes_data_property: 13,
         property_lookup_cache_entry_shape: 24,
         property_lookup_cache_entry_prototype: 32,
@@ -1446,35 +1426,17 @@ fn fake_object_layout() -> RuntimeLayout {
         class_cell_size: 0,
         class_object_methods: 8,
         object_methods_get_prototype_of: 0,
+        object_methods_property_enumeration_check: 0,
         object_methods_is_extensible: 0,
-        object_methods_is_cacheable_for_property_absence: 0,
         // NB: Tests that look in the VM's keyed lookup cache set its entries.
         keyed_lookup_cache_entries: 0,
         keyed_store_cache_entries: 0,
-        keyed_lookup_cache_index_bits: 11,
-        keyed_lookup_cache_entry_size: 64,
-        keyed_lookup_cache_entry_type: 0,
-        keyed_lookup_cache_property_offset: 4,
-        keyed_lookup_cache_dictionary_generation: 8,
-        keyed_lookup_cache_shape: 16,
-        keyed_lookup_cache_name: 40,
-        keyed_lookup_cache_prototype: 24,
-        keyed_lookup_cache_prototype_chain_validity: 32,
-        keyed_lookup_cache_new_shape: 0,
+        keyed_lookup_cache_name: 48,
         property_lookup_cache_polymorphic_tag: 1,
         property_lookup_cache_polymorphic_entry_count: 4,
         property_lookup_cache_entry_size: 64,
         property_lookup_cache_entry_key: 48,
         property_lookup_cache_entry_new_shape: 16,
-        property_lookup_cache_megamorphic_tag: 2,
-        property_lookup_cache_megamorphic_primary_entries: 64,
-        property_lookup_cache_megamorphic_secondary_entries: 64 + 16 * 64,
-        property_lookup_cache_megamorphic_vm_cache_lessons: 64 + 32 * 64 + 4,
-        property_lookup_cache_megamorphic_max_vm_cache_lessons: 16,
-        property_lookup_cache_megamorphic_index_bits: 4,
-        property_lookup_cache_megamorphic_hash_multiplier: 0x9e37_79b9,
-        try_get_by_id_cache: fake_try_get_by_id_cache as *const () as u64,
-        try_put_by_id_cache: fake_try_put_by_id_cache as *const () as u64,
     }
 }
 
@@ -1522,7 +1484,7 @@ fn fake_typed_array(kind: u8, data: &[u8], length: u32) -> Vec<u64> {
     object[1] = u64::from(FLAG_IS_TYPED_ARRAY);
     object[4] = data.as_ptr() as u64 - PRIMITIVE_STORAGE_CAGE_BASE;
     object[5] = u64::from(length);
-    object[6] = u64::from(kind);
+    object[6] = u64::from(kind) | u64::from(length) << 32;
     object
 }
 
@@ -1531,33 +1493,22 @@ fn object_value(object: &[u64]) -> u64 {
 }
 
 fn get_by_value(base: u64, index: u64) -> u64 {
-    run_instruction(
-        Instruction::GetByValue {
-            keyed_feedback: 0,
-            dst: r(5),
-            base: argument(0),
-            property: argument(1),
-            cache: 0,
-        },
-        &[base, index],
-    )
+    run_instruction(get_element_of_argument(0), &[base, index])
 }
 
 fn put_by_value_program() -> Program {
-    assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::PutByValue {
-                keyed_feedback: 0,
-                base: argument(0),
-                property: argument(1),
-                src: argument(2),
-                kind: 0,
-                cache: 0,
-            },
-            Instruction::Return { value: c(0) },
-        ]
-    })
+    assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::PutByValue {
+            keyed_feedback: 0,
+            base: argument(0),
+            property: argument(1),
+            src: argument(2),
+            kind: 0,
+            cache: 0,
+        },
+        Instruction::Return { value: c(0) },
+    ])
 }
 
 /// Runs a PutByValue, and returns how often it took the slow path, or
@@ -1613,19 +1564,7 @@ fn get_by_value_on_arrays() {
 fn arrays_without_storage_pass_the_elements_check_but_have_no_capacity() {
     use crate::code::SiteKind;
 
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 0,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(get_element_of_argument(0));
     for kind in [keyed_feedback_bits::PACKED, keyed_feedback_bits::HOLEY] {
         let (snapshot, compiled) = compile_program(&program, |snapshot| {
             snapshot.executables[0].feedback.keyed = snapshot.add(&[KeyedFeedbackSnapshot {
@@ -1703,6 +1642,7 @@ fn get_by_value_on_typed_arrays() {
     );
     let mut detached = fake_typed_array(0, &data, 4);
     detached[4] = u64::MAX;
+    detached[6] = 0;
     assert_eq!(get_by_value(object_value(&detached), value::int32(0)), MARKER);
 }
 
@@ -1712,27 +1652,25 @@ fn typed_array_accesses_with_constant_indices() {
         for index in [0, 2, 3, -1, i32::MAX, i32::MIN] {
             let mut data = vec![0u8; 32];
             let array = fake_typed_array(kind, &data, 3);
-            let program = assemble(|_| {
-                vec![
-                    Instruction::Enter,
-                    Instruction::PutByValue {
-                        keyed_feedback: 0,
-                        base: argument(0),
-                        property: c(1),
-                        src: argument(1),
-                        kind: 0,
-                        cache: 0,
-                    },
-                    Instruction::GetByValue {
-                        keyed_feedback: 0,
-                        dst: r(5),
-                        base: argument(0),
-                        property: c(1),
-                        cache: 0,
-                    },
-                    Instruction::Return { value: r(5) },
-                ]
-            });
+            let program = assemble_without_labels(vec![
+                Instruction::Enter,
+                Instruction::PutByValue {
+                    keyed_feedback: 0,
+                    base: argument(0),
+                    property: c(1),
+                    src: argument(1),
+                    kind: 0,
+                    cache: 0,
+                },
+                Instruction::GetByValue {
+                    keyed_feedback: 0,
+                    dst: r(5),
+                    base: argument(0),
+                    property: c(1),
+                    cache: 0,
+                },
+                Instruction::Return { value: r(5) },
+            ]);
             // NB: Accesses speculated on the elements kind take constant
             //     indices as constants, and exit out of bounds.
             let (result, machine) = run_program_with_snapshot(
@@ -1958,20 +1896,18 @@ impl FakeKeySnapshot {
 
 /// The program running ObjectPropertyIteratorNext with the arguments, which ends with `written`.
 fn property_iterator_next_program(written: Operand) -> Program {
-    assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::ObjectPropertyIteratorNext {
-                dst_value: r(5),
-                dst_done: r(6),
-                receiver: argument(0),
-                keys: argument(1),
-                cursor: argument(2),
-            },
-            // NB: Unlike Return, End returns the empty value as is.
-            Instruction::End { value: written },
-        ]
-    })
+    assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::ObjectPropertyIteratorNext {
+            dst_value: r(5),
+            dst_done: r(6),
+            receiver: argument(0),
+            keys: argument(1),
+            cursor: argument(2),
+        },
+        // NB: Unlike Return, End returns the empty value as is.
+        Instruction::End { value: written },
+    ])
 }
 
 /// Runs ObjectPropertyIteratorNext with `receiver`, `keys` and `cursor`,
@@ -2029,19 +1965,6 @@ fn property_iterator_next_reads_key_snapshots() {
         property_iterator_next(object.value(), named.value(), value::int32(2)),
         (empty, value::TRUE, value::int32(2), 0)
     );
-    // A snapshot larger than the int32 range still has keys at i32::MAX.
-    // The slow path must widen the cursor there, not report the end of the snapshot.
-    let mut large = FakeKeySnapshot::new(1, &shape, &keys);
-    large.words[6] = i32::MAX as u64 + 1;
-    assert_eq!(
-        property_iterator_next(object.value(), large.value(), value::int32(0)),
-        (keys[0], value::FALSE, value::int32(1), 0)
-    );
-    assert!(property_iterator_next_exits(
-        object.value(),
-        large.value(),
-        value::int32(i32::MAX)
-    ));
 
     // Other shapes, cursors and receivers are slow, and exit until an exit was taken there.
     let other_shape = low_cell(&[0; 12]);
@@ -2063,10 +1986,6 @@ fn property_iterator_next_reads_key_snapshots() {
     ));
     assert_eq!(
         property_iterator_next(object.value(), other.value(), value::int32(0)).3,
-        1
-    );
-    assert_eq!(
-        property_iterator_next(object.value(), named.value(), value::int32(-1)).3,
         1
     );
     assert_eq!(property_iterator_next(object.value(), named.value(), double(1.0)).3, 1);
@@ -2145,7 +2064,7 @@ fn run_with_environments(
     variable: &FakeEnvironment,
     exits: &[(usize, ExitKind)],
 ) -> JitResult {
-    let program = assemble(|_| instructions.clone());
+    let program = assemble_without_labels(instructions);
     let exit_sites = exits
         .iter()
         .map(|(index, kind)| (program.offsets[*index], *kind))
@@ -2299,13 +2218,7 @@ impl FakeGlobals {
     }
 
     fn run(&self, instruction: Instruction<'static>, arguments: &[u64]) -> (JitResult, u64) {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, machine) = run_program(&program, arguments, |machine| {
             machine.frame[4] = self.executable.as_ptr() as u64;
             machine.vm[VM_CURRENT_REALM_WORD] = self.realm.as_ptr() as u64;
@@ -2392,13 +2305,7 @@ fn run_with_global_cache(
     cache: crate::snapshot::GlobalCacheSnapshot,
     serial: u64,
 ) -> JitResult {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            instruction.clone(),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(instruction.clone());
     // NB: The code accesses the global variables directly, without the
     //     realm or the executable's caches.
     let (result, _) = run_program_with_snapshot(
@@ -2438,6 +2345,8 @@ fn global_variables_the_snapshot_knows() {
     let value_of = |bits: u64| GlobalValueSnapshot {
         bits,
         cell: None,
+        is_plain_object: false,
+        stable_shape: None,
         intrinsic: None,
         inline_executable: None,
         typed_array: None,
@@ -2582,23 +2491,21 @@ fn instance_of_global_functions_walks_prototype_chains() {
     );
     let (function_value, function_shape) = (object_value(&function.object), function.shape.as_ptr() as u64);
 
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetGlobal {
-                value_feedback: 0,
-                dst: r(5),
-                identifier: crate::bytecode::IdentifierTableIndex(0),
-                cache: 1,
-            },
-            Instruction::InstanceOf {
-                dst: r(6),
-                lhs: argument(0),
-                rhs: r(5),
-            },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::GetGlobal {
+            value_feedback: 0,
+            dst: r(5),
+            identifier: crate::bytecode::IdentifierTableIndex(0),
+            cache: 1,
+        },
+        Instruction::InstanceOf {
+            dst: r(6),
+            lhs: argument(0),
+            rhs: r(5),
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let globals = FakeGlobals::new();
     let run = |value: u64, shape: u64| {
         let caches = [
@@ -2611,11 +2518,14 @@ fn instance_of_global_functions_walks_prototype_chains() {
                     bits: function_value,
                     inline_executable: None,
                     cell: None,
+                    is_plain_object: false,
+                    stable_shape: None,
                     intrinsic: None,
                     typed_array: None,
                     has_instance: Some(OrdinaryHasInstanceSnapshot {
                         shape: CellId::from_address(shape),
                         dictionary_generation: None,
+                        prototype_chain_validity: None,
                         prototype_offset: 1,
                     }),
                 }),
@@ -2656,17 +2566,11 @@ fn instance_of_global_functions_walks_prototype_chains() {
 
 #[test]
 fn modulo_of_random_int32_values() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            binary_instruction(
-                BinaryOp::Mod,
-                OperationInput::Operand(argument(0)),
-                OperationInput::Operand(argument(1)),
-            ),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(binary_instruction(
+        BinaryOp::Mod,
+        OperationInput::Operand(argument(0)),
+        OperationInput::Operand(argument(1)),
+    ));
     let mut snapshot = crate::builder::tests::snapshot_for(&program, layout());
     set_marker_runtime(&mut snapshot);
     snapshot.executables[0].feedback.arith = snapshot.add(&[INT32_RESULTS_FEEDBACK]);
@@ -2709,13 +2613,11 @@ fn modulo_of_random_int32_values() {
 fn checks_take_the_slow_path_only_when_they_fail() {
     let object = u64::from(value::OBJECT_TAG) << 48 | 0x1000;
     let slow_paths = |instruction: Instruction<'static>, argument: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: c(1) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            instruction.clone(),
+            Instruction::Return { value: c(1) },
+        ]);
         let pc = program.offsets[1];
         let exits = |snapshot: &mut Snapshot| {
             snapshot.executables[0].exit_sites = snapshot.add(&[(pc, ExitKind::Uninitialized)]);
@@ -2764,13 +2666,11 @@ fn checks_take_the_slow_path_only_when_they_fail() {
         );
     }
 
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::ThrowIfTDZ { src: argument(0) },
-            Instruction::Return { value: c(1) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::ThrowIfTDZ { src: argument(0) },
+        Instruction::Return { value: c(1) },
+    ]);
     let (result, machine) = run_program(&program, &[value::EMPTY], |_| {});
     assert_eq!(result.status, RESUME);
     assert_eq!(machine.vm[VM_SLOW_PUTS_WORD], 0);
@@ -2915,7 +2815,7 @@ fn every_fast_path_compiles_for_both_architectures() {
 /// and an executable whose cache 1 has an entry for that shape. The
 /// properties live in heap storage, whose word 0 is its capacity.
 /// The prototypes `GetById` looks up the properties of primitives in.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct PrimitivePrototypes {
     string: Option<u64>,
     number: Option<u64>,
@@ -2928,8 +2828,7 @@ struct FakeCachedObject {
     shape: &'static mut [u64],
     entry: Vec<u64>,
     caches: Vec<u64>,
-    /// Whether the snapshot says cache 1 is megamorphic, which compiles
-    /// lookups that start in its hash tables.
+    /// Whether the compiled code can go straight to the VM's shared caches.
     megamorphic_in_snapshot: std::cell::Cell<bool>,
     property_key_name: u64,
     /// The entries of the VM's keyed lookup cache the code looks in, or 0.
@@ -2947,7 +2846,7 @@ impl FakeCachedObject {
                 .chain(properties.iter().copied())
                 .collect(),
             shape: low_cell(&[0; 12]),
-            entry: vec![0; 6],
+            entry: vec![0; 8],
             caches: vec![0; 2],
             megamorphic_in_snapshot: std::cell::Cell::new(false),
             property_key_name: 0,
@@ -2958,16 +2857,18 @@ impl FakeCachedObject {
         fake.object[6] = compressed(fake.shape);
         fake.object[7] = fake.properties[1..].as_ptr() as u64;
         fake.shape[10] = 5 << 32;
-        fake.caches[1] = fake.entry.as_ptr() as u64 | 1;
-        fake.set_entry(2, 1, true);
+        fake.caches[1] = fake.entry.as_ptr() as u64;
+        fake.set_entry(3, 1, true);
         fake
     }
 
-    /// Makes the entry one of `entry_type` for property `offset`.
+    /// Makes the entry one of `entry_type` for property `offset`, and for
+    /// the current dictionary generation of the shape.
     fn set_entry(&mut self, entry_type: u32, offset: u32, writes_data_property: bool) {
         self.entry.fill(0);
-        self.entry[0] = u64::from(entry_type) | u64::from(offset) << 32;
-        self.entry[1] = 5 | u64::from(writes_data_property) << 40;
+        let generation = self.shape[10] >> 32;
+        self.entry[0] = u64::from(entry_type) | generation << 32;
+        self.entry[1] = u64::from(offset) | u64::from(writes_data_property) << 40;
         self.entry[3] = self.shape.as_ptr() as u64;
     }
 
@@ -2992,13 +2893,7 @@ impl FakeCachedObject {
         arguments: &[u64],
         prototypes: PrimitivePrototypes,
     ) -> (JitResult, u64) {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, machine) = run_program_with_snapshot(
             &program,
             arguments,
@@ -3011,6 +2906,7 @@ impl FakeCachedObject {
                         crate::snapshot::PropertyCacheSnapshot::default(),
                         crate::snapshot::PropertyCacheSnapshot {
                             kind: crate::snapshot::PropertyCacheKind::Megamorphic,
+                            megamorphic_for_primitives: prototypes != PrimitivePrototypes::default(),
                             ..Default::default()
                         },
                     ]);
@@ -3074,17 +2970,11 @@ impl FakeCachedObject {
 #[test]
 fn compiled_get_by_id_follows_changes_to_the_cache_word() {
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetById {
-                dst: r(5),
-                base: argument(0),
-                property: crate::bytecode::PropertyKeyTableIndex(0),
-                cache: 1,
-            },
-            Instruction::Return { value: r(5) },
-        ]
+    let program = assemble_returning_r5(Instruction::GetById {
+        dst: r(5),
+        base: argument(0),
+        property: crate::bytecode::PropertyKeyTableIndex(0),
+        cache: 1,
     });
     let (snapshot, compiled) = compile_program(&program, |snapshot| {
         snapshot.executables[0].property_caches_address = fake.caches.as_ptr() as u64;
@@ -3098,9 +2988,34 @@ fn compiled_get_by_id_follows_changes_to_the_cache_word() {
     fake.caches[1] = 0;
     assert_eq!(get(&fake), MARKER);
     let mut replacement = fake.entry.clone();
-    replacement[0] = 2; // Own property at offset 0.
+    replacement[1] = 0; // Own property at offset 0.
     fake.caches[1] = replacement.as_ptr() as u64;
     assert_eq!(get(&fake), value::int32(10));
+}
+
+#[test]
+fn gets_of_shapes_that_are_no_dictionaries_through_property_caches() {
+    let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
+    fake.shape[10] = 0;
+    let get_all = |fake: &FakeCachedObject| {
+        let result = fake.get(fake.value());
+        assert_eq!(fake.get_length(), result);
+        result
+    };
+    fake.set_entry(3, 1, false);
+    assert_eq!(get_all(&fake), value::int32(11));
+    fake.set_entry(6, 0, false);
+    assert_eq!(get_all(&fake), value::UNDEFINED);
+    let prototype = FakeCachedObject::new(&[value::TRUE]);
+    let validity = [1u64];
+    fake.set_entry(5, 0, false);
+    fake.entry[4] = prototype.object.as_ptr() as u64;
+    fake.entry[5] = validity.as_ptr() as u64;
+    assert_eq!(get_all(&fake), value::TRUE);
+    // Gets have no use for the entries of puts.
+    fake.set_entry(2, 1, true);
+    assert_eq!(get_all(&fake), MARKER);
+    std::hint::black_box(&validity);
 }
 
 #[test]
@@ -3110,25 +3025,20 @@ fn get_by_id_through_property_caches() {
     assert_eq!(fake.get(fake.value()), value::int32(11));
     assert_eq!(fake.get_length(), value::int32(11));
     // Accessors are called by the slow path.
-    fake.set_entry(2, 2, false);
+    fake.set_entry(3, 2, false);
     assert_eq!(fake.get(fake.value()), MARKER);
     assert_eq!(fake.get_length(), MARKER);
-    // Missing properties, other shapes and generations go to the probe, and
-    // to the slow path if it misses.
+    // Missing properties are undefined. Other shapes and generations take the slow path.
     fake.set_entry(6, 0, false);
-    assert_eq!(fake.get(fake.value()), MARKER);
-    fake.set_entry(2, 0, false);
+    assert_eq!(fake.get(fake.value()), value::UNDEFINED);
+    fake.set_entry(3, 0, false);
     fake.entry[3] = 8;
     assert_eq!(fake.get(fake.value()), MARKER);
     assert_eq!(fake.get_length(), MARKER);
-    fake.set_entry(2, 0, false);
+    fake.set_entry(3, 0, false);
     fake.shape[10] = 6 << 32;
     assert_eq!(fake.get(fake.value()), MARKER);
-    fake.object[0] = 1;
-    assert_eq!(fake.get(fake.value()), value::int32(42));
-    // NB: GetLength probes the cache like GetById.
-    assert_eq!(fake.get_length(), value::int32(42));
-    fake.object[0] = 0;
+    assert_eq!(fake.get_length(), MARKER);
     fake.shape[10] = 5 << 32;
     assert_eq!(fake.get(value::int32(1)), MARKER);
 
@@ -3205,17 +3115,11 @@ fn run_direct_getter(
 ) -> (JitResult, Machine) {
     use crate::builder::tests::property_access::{add_caches, cache, own};
     use crate::snapshot::{AccessorFunctionSnapshot, CellId, NativeCallTarget, PropertyCacheEntryType};
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetById {
-                dst: r(5),
-                base: argument(0),
-                property: crate::bytecode::PropertyKeyTableIndex(0),
-                cache: 1,
-            },
-            Instruction::Return { value: r(5) },
-        ]
+    let program = assemble_returning_r5(Instruction::GetById {
+        dst: r(5),
+        base: argument(0),
+        property: crate::bytecode::PropertyKeyTableIndex(0),
+        cache: 1,
     });
     run_program_with_snapshot(
         &program,
@@ -3239,6 +3143,7 @@ fn run_direct_getter(
                         direct_getter: Some(crate::test_zone().alloc(fields)),
                         host_member: None,
                     }),
+                    direct_call: crate::snapshot::List::empty(),
                 });
                 entries.push(entry);
             }
@@ -3281,17 +3186,12 @@ fn direct_getters_check_the_receiver_even_when_the_lookup_is_megamorphic() {
         receiver_wrapper: None,
     };
     let get = |fake: &FakeCachedObject, kind| read_direct_getter(fake, &[(function, fields)], kind, None);
-    // The cache has one recent entry, two tables of 16 entries each and a word of counters.
-    let mut megamorphic = vec![0_u64; 8 * (1 + 2 * 16) + 1];
-    let (primary, _) = megamorphic_indices(fake.shape.as_ptr() as u64, 0);
-    let offset = 8 * (1 + primary);
-    megamorphic[offset..offset + fake.entry.len()].copy_from_slice(&fake.entry);
     for (kind, fallback) in [
         (PropertyCacheKind::Monomorphic, EXITED),
         (PropertyCacheKind::Megamorphic, MARKER),
     ] {
         if kind == PropertyCacheKind::Megamorphic {
-            fake.caches[1] = megamorphic.as_ptr() as u64 | 2;
+            fake.caches[1] = fake.entry.as_ptr() as u64 | 2;
         }
         for id in 2..=6 {
             implementation[0] = id;
@@ -3314,53 +3214,38 @@ fn direct_getters_check_the_receiver_even_when_the_lookup_is_megamorphic() {
         fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
     }
 
-    // A hit in the VM cache must teach the empty site cache about the receiver,
-    // even when the accessor lives on a prototype.
-    #[jit_abi]
-    extern "C" fn remember(vm: *mut u64, base: u64, cache: u64, name: u64) {
-        test_state(vm).borrow_mut().vm_cache_lesson = Some((base, cache, name));
-    }
+    // Check the original receiver even when the VM cache has the getter on a prototype.
     const NAME: u64 = 0x5001;
-    megamorphic.fill(0);
+    fake.caches[1] = 0;
     let prototype = FakeCachedObject::new(&[accessor_value]);
     let validity = [1u64];
     let shape = fake.shape.as_ptr() as u64;
     let layout = fake_object_layout();
-    let mut storage = vec![0u64; (8 << 11) + 16];
-    let alignment = storage.as_ptr().align_offset(128);
-    let entries = &mut storage[alignment..];
-    let start = keyed_cache_index(shape, NAME) * 8;
-    entries[start..start + 6].copy_from_slice(&[
-        u64::from(layout.property_lookup_cache_entry_type_get_property_in_prototype_chain),
-        5, // The receiver's dictionary generation.
+    let mut entries = vec![[0u64; 8]; keyed_property_cache::ENTRY_COUNT];
+    let [index, _] = keyed_property_cache::indices(shape, NAME);
+    entries[index][..7].copy_from_slice(&[
+        // With the receiver's dictionary generation.
+        u64::from(layout.property_lookup_cache_entry_type_get_property_in_prototype_chain) | 5 << 32,
+        0,
+        0,
         shape,
         prototype.object.as_ptr() as u64,
         validity.as_ptr() as u64,
         NAME,
     ]);
-    let read = || {
-        let (result, machine) = run_direct_getter(
-            &fake,
-            &[(function, fields)],
-            PropertyCacheKind::Megamorphic,
-            None,
-            |snapshot| {
-                snapshot.runtime.layout.keyed_lookup_cache_entries = entries.as_ptr() as u64;
-                snapshot.runtime.remember_vm_cache_get = remember as *const () as u64;
-                snapshot.executables[0].property_key_names = snapshot.add(&[NAME]);
-            },
-        );
-        assert_eq!(result.status, RETURNED);
-        assert_eq!(result.value, value::int32(65535));
-        machine.state.borrow().vm_cache_lesson
-    };
-    assert_eq!(
-        read(),
-        Some((fake.value(), core::ptr::from_ref(&fake.caches[1]) as u64, NAME))
+    let (result, _) = run_direct_getter(
+        &fake,
+        &[(function, fields)],
+        PropertyCacheKind::Megamorphic,
+        None,
+        |snapshot| {
+            snapshot.runtime.layout.keyed_lookup_cache_entries = entries.as_ptr() as u64;
+            snapshot.executables[0].property_key_names = snapshot.add(&[NAME]);
+        },
     );
-    *megamorphic.last_mut().unwrap() = u64::from(layout.property_lookup_cache_megamorphic_max_vm_cache_lessons) << 32;
-    assert_eq!(read(), None);
-    std::hint::black_box((&accessor, &implementation, &megamorphic));
+    assert_eq!(result.status, RETURNED);
+    assert_eq!(result.value, value::int32(65535));
+    std::hint::black_box((&accessor, &implementation, &entries));
 }
 
 #[test]
@@ -3424,19 +3309,7 @@ fn direct_indexed_getters_check_the_class_bounds_and_cache() {
         cached_item: 40,
         cached_index: 44,
     };
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 0,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(get_element_of_argument(0));
 
     for fallback in [EXITED, MARKER] {
         let (snapshot, compiled) = compile_program(&program, |snapshot| {
@@ -3842,20 +3715,19 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         intrinsic: None,
         inline_executable: None,
         native: Some(target),
+        direct_call: crate::snapshot::List::empty(),
     });
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::PutById {
-                base: argument(0),
-                property: crate::bytecode::PropertyKeyTableIndex(0),
-                src: argument(1),
-                kind: 0,
-                cache: 1,
-            },
-            Instruction::Return { value: c(0) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::PutById {
+            base: argument(0),
+            property: crate::bytecode::PropertyKeyTableIndex(0),
+            src: argument(1),
+            kind: 0,
+            cache: 1,
+        },
+        Instruction::Return { value: c(0) },
+    ]);
     let (result, machine) = run_program_with_snapshot(
         &program,
         &[fake.value(), value::int32(42)],
@@ -3906,7 +3778,7 @@ fn put_by_id_adds_properties_through_property_caches() {
     fake.entry[3] = 8;
     assert_eq!(add(&mut fake, FLAG_IS_EXTENSIBLE), 1);
     fake.set_add_entry(&new_shape, 2);
-    fake.entry[1] = 6;
+    fake.entry[0] = 1 | 6 << 32;
     assert_eq!(add(&mut fake, FLAG_IS_EXTENSIBLE), 1);
     fake.set_add_entry(&new_shape, 2);
     let mut validity = vec![0u64];
@@ -3937,48 +3809,25 @@ fn put_by_id_adds_properties_through_property_caches() {
     assert_eq!(fake.object[10], value::TRUE);
 }
 
-/// The primary and secondary table indices of the entry for `shape` and
-/// `key` in a megamorphic cache, like `PropertyLookupCache::
-/// megamorphic_primary_index()` and `megamorphic_secondary_index()`.
-fn megamorphic_indices(shape: u64, key: u64) -> (usize, usize) {
-    let hash = ((shape ^ key) as u32).wrapping_mul(0x9e37_79b9);
-    ((hash >> 28) as usize, ((hash >> 24) & 15) as usize)
-}
-
 #[test]
-fn get_by_id_through_megamorphic_property_caches() {
-    const ENTRY_WORDS: usize = 8;
+fn local_probes_follow_the_tier_of_the_cache() {
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
-    // Lookups compiled for caches that were megamorphic start in the tables.
-    for megamorphic_in_snapshot in [false, true] {
-        fake.megamorphic_in_snapshot.set(megamorphic_in_snapshot);
-        let shape = fake.shape.as_ptr() as u64;
-        let (primary_index, secondary_index) = megamorphic_indices(shape, 0);
-        // The most recently used entry, then the primary and the secondary table.
-        let mut data = vec![0u64; ENTRY_WORDS * (1 + 2 * 16)];
-        let entry_at = |data: &mut Vec<u64>, index: usize, offset: u32| {
-            let entry = &mut data[index * ENTRY_WORDS..(index + 1) * ENTRY_WORDS];
-            entry[0] = 2 | u64::from(offset) << 32;
-            entry[1] = 5;
-            entry[3] = shape;
-        };
-        let primary = 1 + primary_index;
-        let secondary = 1 + 16 + secondary_index;
-        data[3] = 8;
-        fake.caches[1] = data.as_ptr() as u64 | 2;
-        // Not in either table: the probe, then the slow path.
-        assert_eq!(fake.get(fake.value()), MARKER);
-        entry_at(&mut data, secondary, 0);
-        assert_eq!(fake.get(fake.value()), value::int32(10));
-        assert_eq!(fake.get_length(), value::int32(10));
-        entry_at(&mut data, primary, 1);
-        assert_eq!(fake.get(fake.value()), value::int32(11));
-        // Other dictionary generations miss.
-        data[primary * ENTRY_WORDS + 1] = 6;
-        data[secondary * ENTRY_WORDS + 1] = 6;
-        assert_eq!(fake.get(fake.value()), MARKER);
-        std::hint::black_box(&data);
-    }
+    // Only the fourth entry of the polymorphic cache matches.
+    let mut entries = [[0u64; 8]; 4];
+    entries[3].copy_from_slice(&fake.entry);
+    fake.caches[1] = entries.as_ptr() as u64 | 1;
+    assert_eq!(fake.get(fake.value()), value::int32(11));
+    assert_eq!(fake.get_length(), value::int32(11));
+
+    // After a named site goes megamorphic an existing local probe can still use the
+    // most recent entry but must never read past it.
+    fake.caches[1] = entries.as_ptr() as u64 | 2;
+    assert_eq!(fake.get(fake.value()), MARKER);
+    entries.swap(0, 3);
+    assert_eq!(fake.get(fake.value()), value::int32(11));
+    entries[0][0] = 3 | 6 << 32;
+    assert_eq!(fake.get(fake.value()), MARKER);
+    std::hint::black_box(&entries);
 }
 
 /// A fake string whose storage word, at `primitive_string_storage`, is
@@ -4029,19 +3878,7 @@ fn get_by_value_of_string_characters() {
         0x10_0000 + 64 * character as u64
     })));
     let get = |base: u64, index: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::GetByValue {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: argument(0),
-                    property: argument(1),
-                    cache: 0,
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(get_element_of_argument(0));
         let (result, _) = run_program_with_snapshot(
             &program,
             &[base, index],
@@ -4086,19 +3923,7 @@ fn get_by_value_of_string_characters() {
     let table = fake_string_data(&units, false) - 3 * 8;
     let static_string = with_length(fake_string_with_storage(3 << 8 | 0x81, false), units.len() as u32);
     let get_static = |index: u64, table: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::GetByValue {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: argument(0),
-                    property: argument(1),
-                    cache: 0,
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(get_element_of_argument(0));
         let (result, _) = run_program_with_snapshot(
             &program,
             &[static_string, index],
@@ -4171,13 +3996,7 @@ fn string_character_builtin_calls() {
     })));
     let call = |code_unit: bool, callee: u64, this_value: u64, index: u64| {
         let instruction = builtin_call(argument(1), vec![argument(2)]);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee, this_value, index],
@@ -4207,6 +4026,15 @@ fn string_character_builtin_calls() {
 
     assert_eq!(call(true, char_code_at, string, value::int32(0)), value::int32(0x61));
     assert_eq!(call(true, char_code_at, string, value::int32(1)), value::int32(0xe9));
+    let latin1 = fake_string_of_length(2, short_string_word(b"a\xe9"));
+    assert_eq!(call(true, char_code_at, latin1, value::int32(1)), value::int32(0xe9));
+    // The UTF-16 payload starts after a pad byte. Read both halves of a
+    // pair separately, with an ASCII unit in the last slot.
+    let wide = fake_string_of_length(3, 0x0062_de00_d83d_004d);
+    assert_eq!(call(true, char_code_at, wide, value::int32(0)), value::int32(0xd83d));
+    assert_eq!(call(true, char_code_at, wide, value::int32(1)), value::int32(0xde00));
+    assert_eq!(call(false, char_at, wide, value::int32(2)), character(b'b'));
+    assert_eq!(call(true, char_code_at, wide, value::int32(3)), MARKER);
     assert_eq!(call(false, char_at, string, value::int32(0)), character(b'a'));
     // Code units beyond ASCII have no string of the VM's.
     assert_eq!(call(false, char_at, string, value::int32(1)), MARKER);
@@ -4289,13 +4117,7 @@ fn math_builtin_calls() {
     // NB: Where the code exited before, it calls the slow path instead.
     let call_with = |builtin: Builtin, callee: u64, argument_value: u64, exited: bool| {
         let instruction = builtin_call(argument(2), vec![argument(1)]);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let pc = program.offsets[1];
         let (result, _) = run_program_with_snapshot(
             &program,
@@ -4582,13 +4404,7 @@ fn date_now_calls() {
     let date_now = fake_function(None);
     let call = |callee: u64| {
         let instruction = builtin_call(argument(1), vec![]);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee, value::UNDEFINED],
@@ -4622,13 +4438,7 @@ fn call_date_intrinsic(
     exited: bool,
 ) -> u64 {
     let instruction = builtin_call(argument(1), vec![]);
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            instruction.clone(),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_returning_r5(instruction.clone());
     let pc = program.offsets[1];
     let (result, _) = run_program_with_snapshot(
         &program,
@@ -4737,13 +4547,7 @@ fn math_random_calls() {
     let callee = u64::from(value::OBJECT_TAG) << 48 | function.as_ptr() as u64;
     let draw = || {
         let instruction = builtin_call(argument(0), vec![]);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee],
@@ -4794,13 +4598,7 @@ fn math_hypot_calls() {
     let call_with = |order: &[u32], first: u64, second: u64| {
         let arguments = order.iter().map(|&index| argument(index)).collect();
         let instruction = builtin_call(argument(0), arguments);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let (result, _) = run_program_with_snapshot(
             &program,
             &[callee, first, second],
@@ -4855,13 +4653,7 @@ fn math_function_calls() {
             vec![argument(1)]
         };
         let instruction = builtin_call(argument(0), arguments);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                instruction.clone(),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(instruction.clone());
         let pc = program.offsets[1];
         let (result, _) = run_program_with_snapshot(
             &program,
@@ -4978,6 +4770,9 @@ fn fake_string_of_length(length: u32, storage: u64) -> u64 {
 fn short_string_word(bytes: &[u8]) -> u64 {
     let mut word = [0u8; 8];
     word[0] = (bytes.len() as u8) << 2 | 1;
+    if !bytes.is_ascii() {
+        word[0] |= ak::SHORT_LATIN1_FLAG as u8;
+    }
     word[1..=bytes.len()].copy_from_slice(bytes);
     u64::from_le_bytes(word)
 }
@@ -5041,6 +4836,54 @@ fn strict_equality_of_strings_by_length_and_storage() {
 }
 
 #[test]
+fn strict_equality_to_a_constant_short_string() {
+    let short = |bytes: &[u8]| fake_string_of_length(bytes.len() as u32, short_string_word(bytes));
+    let long = |length: u32| fake_string_of_length(length, fake_string_data(&vec![1; length as usize], false));
+    let boolean = |boolean| if boolean { value::TRUE } else { value::FALSE };
+    let constant = short(b"abc");
+    let compile = |comparison| {
+        let instruction = compare_instruction(comparison, r(5), argument(0), OperationInput::Operand(c(0)));
+        let program = assemble_returning_r5(instruction.clone());
+        let (snapshot, compiled) = compile_program(&program, |snapshot| {
+            snapshot.executables[0].feedback.arith = snapshot.add(&[GENERAL_FEEDBACK]);
+            let mut constants = snapshot[snapshot.executables[0].constants].to_vec();
+            let mut words = vec![0; constants.len()];
+            constants[0] = constant;
+            words[0] = short_string_word(b"abc");
+            snapshot.executables[0].constants = snapshot.add(&constants);
+            snapshot.executables[0].short_string_constants = snapshot.add(&words);
+        });
+        move |argument: u64| instruction_result(run_compiled_program(&snapshot, &compiled, &[argument], |_| {}))
+    };
+    let (equals, not_equals) = (
+        compile(Comparison::StrictlyEquals),
+        compile(Comparison::StrictlyInequals),
+    );
+    let deferred = |length: u32| with_length(fake_string_with_storage(short_string_word(b"abc"), true), length);
+    for (argument, equal) in [
+        (constant, true),
+        (short(b"abc"), true),
+        (short(b"abd"), false),
+        (short(b"ab"), false),
+        (short(b"abcd"), false),
+        (long(20), false),
+        // Strings of other lengths are different before they are resolved.
+        (deferred(20), false),
+        (value::int32(3), false),
+        (value::UNDEFINED, false),
+        (double(1.5), false),
+    ] {
+        assert_eq!(equals(argument), (boolean(equal), 0));
+        assert_eq!(not_equals(argument), (boolean(!equal), 0));
+    }
+    // Strings of the same length that are not short, or not resolved, need the slow path.
+    for argument in [long(3), deferred(3)] {
+        assert_eq!(equals(argument).1, 1);
+        assert_eq!(not_equals(argument).1, 1);
+    }
+}
+
+#[test]
 fn short_string_concatenations_through_the_fly_string_cache() {
     const MULTIPLIER: u64 = 0x9e37_79b1_85eb_ca87;
     let index = |word: u64| (word.wrapping_mul(MULTIPLIER) >> 54) as usize;
@@ -5049,6 +4892,9 @@ fn short_string_concatenations_through_the_fly_string_cache() {
     let ab = short_string_word(b"ab");
     let cached = fake_string_of_length(2, ab);
     cache[index(ab)] = cached & ((1 << 48) - 1);
+    let latin1 = short_string_word(b"\xe9\xf6");
+    let cached_latin1 = fake_string_of_length(2, latin1);
+    cache[index(latin1)] = cached_latin1 & ((1 << 48) - 1);
     let a7 = short_string_word(b"a7");
     let cached_a7 = fake_string_of_length(2, a7);
     cache[index(a7)] = cached_a7 & ((1 << 48) - 1);
@@ -5068,18 +4914,7 @@ fn short_string_concatenations_through_the_fly_string_cache() {
     ];
     let large_numbers_address = large_numbers.as_ptr() as u64;
     let concatenate = |lhs: u64, rhs: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: argument(0),
-                    rhs: argument(1),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(add(r(5), argument(0), argument(1)));
         let (result, _) = run_program_with_snapshot(
             &program,
             &[lhs, rhs],
@@ -5116,6 +4951,8 @@ fn short_string_concatenations_through_the_fly_string_cache() {
     };
     let short = |bytes: &[u8]| fake_string_of_length(bytes.len() as u32, short_string_word(bytes));
     assert_eq!(concatenate(short(b"a"), short(b"b")), cached);
+    assert_eq!(concatenate(short(b"\xe9"), short(b"\xf6")), cached_latin1);
+    assert_eq!(concatenate(fake_string_of_length(1, 0x0100_0045), short(b"b")), MARKER);
     let deferred = |bytes: &[u8]| {
         with_length(
             fake_string_with_storage(short_string_word(bytes), true),
@@ -5154,15 +4991,9 @@ fn typeof_of_every_kind_of_value() {
         function: 8,
     };
     let type_of = |value: u64| {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Typeof {
-                    dst: r(5),
-                    src: argument(0),
-                },
-                Instruction::Return { value: r(5) },
-            ]
+        let program = assemble_returning_r5(Instruction::Typeof {
+            dst: r(5),
+            src: argument(0),
         });
         let (result, _) = run_program_with_snapshot(
             &program,
@@ -5186,92 +5017,125 @@ fn typeof_of_every_kind_of_value() {
     assert_eq!(type_of(object_value(&PLAIN_OBJECTS[0])), strings.object);
     assert_eq!(type_of(object_value(&HTMLDDA_OBJECT)), strings.undefined);
     assert_eq!(type_of(fake_function(None)), strings.function);
-}
 
-fn keyed_cache_index(shape: u64, name: u64) -> usize {
-    let mixed = (shape ^ name ^ (name >> 32)) as u32;
-    (mixed.wrapping_mul(0x9e37_79b9) >> 21) as usize
+    // A callable with [[IsHTMLDDA]] is "undefined" even when branching
+    // directly on the type test.
+    let callable = [0, u64::from(HTMLDDA_FLAG | FUNCTION_FLAG), 0, 0];
+    let program = assemble(|label| {
+        vec![
+            Instruction::Enter,
+            Instruction::Typeof {
+                dst: r(5),
+                src: argument(0),
+            },
+            compare_jump_instruction(
+                Comparison::StrictlyEquals,
+                r(5),
+                OperationInput::Operand(c(1)),
+                false,
+                label(3),
+                label(4),
+            ),
+            Instruction::Return { value: c(1) },
+            Instruction::Return { value: c(0) },
+        ]
+    });
+    for kind in [strings.undefined, strings.object, strings.function] {
+        let (result, _) = run_program_with_snapshot(
+            &program,
+            &[object_value(&callable)],
+            |snapshot| {
+                snapshot.runtime.layout.typeof_strings = strings;
+                let constants = snapshot.executables[0].constants;
+                snapshot[constants][1] = kind;
+            },
+            |_| {},
+        );
+        assert_eq!(result.status, RETURNED);
+        assert_eq!(
+            result.value,
+            if kind == strings.undefined {
+                kind
+            } else {
+                value::int32(0)
+            }
+        );
+    }
 }
 
 #[test]
 fn named_and_keyed_loads_through_the_vm_keyed_lookup_cache() {
-    const ENTRY_WORDS: usize = 8;
     const NAME: u64 = 0x1234_5678_0000_5001;
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
     // The access's own cache has nothing.
     fake.caches[1] = 0;
-    let mut storage = vec![0u64; (ENTRY_WORDS << 11) + 16];
-    let start = storage.as_ptr().align_offset(128);
-    let cache = &mut storage[start..];
+    let mut cache = vec![[0u64; 8]; keyed_property_cache::ENTRY_COUNT];
     fake.keyed_lookup_cache.set(cache.as_ptr() as u64);
     let shape = fake.shape.as_ptr() as u64;
-    let index = keyed_cache_index(shape, NAME);
+    let [primary, secondary] = keyed_property_cache::indices(shape, NAME);
     let (key, other_key) = (FakeKeyString::new(NAME), FakeKeyString::new(0x6001));
     let get = |fake: &FakeCachedObject, key: u64| {
-        let (result, _) = fake.run(
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 1,
-            },
-            &[fake.value(), key],
-        );
+        let (result, _) = fake.run(get_element_of_argument(1), &[fake.value(), key]);
         assert_eq!(result.status, RETURNED);
         result.value
     };
     assert_eq!(get(&fake, key.value()), MARKER);
     // An own property of the shape, with the shape's dictionary generation.
-    let entry = &mut cache[index * ENTRY_WORDS..(index + 1) * ENTRY_WORDS];
-    entry[0] = 3 | 1 << 32;
-    entry[1] = 5;
-    entry[2] = shape;
-    entry[5] = NAME;
+    let entry = &mut cache[primary];
+    entry[0] = 3 | 5 << 32;
+    entry[1] = 1;
+    entry[3] = shape;
+    entry[6] = NAME;
     assert_eq!(get(&fake, key.value()), value::int32(11));
     assert_eq!(get(&fake, fake_string_with_storage(NAME, true)), MARKER);
-    // A named load that misses both megamorphic tables must find the same VM entry.
-    let tables = vec![0u64; ENTRY_WORDS * (1 + 2 * 16)];
-    fake.caches[1] = tables.as_ptr() as u64 | 2;
+    // A site that went megamorphic before or after compilation can use the VM cache
+    // when the most recent entry has a different key.
+    fake.caches[1] = fake.entry.as_ptr() as u64 | 2;
+    assert_eq!(get(&fake, key.value()), value::int32(11));
     fake.megamorphic_in_snapshot.set(true);
+    assert_eq!(get(&fake, key.value()), value::int32(11));
+    // Megamorphic named loads use that same entry, even with no local data.
+    fake.caches[1] = 0;
     fake.property_key_name = NAME;
     assert_eq!(fake.get(fake.value()), value::int32(11));
-    // A colliding lookup displaced the entry to the other slot.
-    let other = (index ^ 1) * ENTRY_WORDS;
-    let primary = index * ENTRY_WORDS;
-    for word in 0..ENTRY_WORDS {
-        cache.swap(primary + word, other + word);
-    }
+    // The JIT should also find the entry in the second slot.
+    cache.swap(primary, secondary);
     assert_eq!(fake.get(fake.value()), value::int32(11));
     assert_eq!(get(&fake, key.value()), value::int32(11));
-    let index = index ^ 1;
-    fake.megamorphic_in_snapshot.set(false);
-    fake.caches[1] = 0;
-    // Other names, keys that are not strings, other generations and other
+    // Other names, keys that are not names, other generations and other
     // kinds of entries miss.
     assert_eq!(get(&fake, other_key.value()), MARKER);
     assert_eq!(get(&fake, value::TRUE), MARKER);
-    cache[index * ENTRY_WORDS + 1] = 6;
+    cache[secondary][0] = 3 | 6 << 32;
+    assert_eq!(fake.get(fake.value()), MARKER);
     assert_eq!(get(&fake, key.value()), MARKER);
-    cache[index * ENTRY_WORDS + 1] = 5;
-    cache[index * ENTRY_WORDS] = 5 | 1 << 32;
+    cache[secondary][0] = 5 | 5 << 32;
     assert_eq!(get(&fake, key.value()), MARKER);
+
+    // Symbols use the same tagged addresses as PropertyKey, distinct from string identities.
+    let symbol = value::tagged(value::SYMBOL_TAG) | 0x5000;
+    let identity = 0x5000 | libjs_abi::PROPERTY_KEY_SYMBOL_FLAG as u64;
+    let [slot, _] = keyed_property_cache::indices(shape, identity);
+    cache[slot][0] = 3 | 5 << 32;
+    cache[slot][1] = 0;
+    cache[slot][3] = shape;
+    cache[slot][6] = identity;
+    assert_eq!(get(&fake, symbol), value::int32(10));
+    assert_eq!(get(&fake, symbol + 8), MARKER);
     std::hint::black_box(&cache);
 }
 
 #[test]
-fn put_by_value_through_the_vm_keyed_store_cache() {
-    const ENTRY_WORDS: usize = 8;
+fn named_and_keyed_stores_through_the_vm_keyed_store_cache() {
     const NAME: u64 = 0x1234_5678_0000_5001;
+    const WRITES_DATA_PROPERTY: u64 = 1 << 40;
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
     // The access's own cache has nothing.
     fake.caches[1] = 0;
-    let mut storage = vec![0u64; (ENTRY_WORDS << 11) + 16];
-    let start = storage.as_ptr().align_offset(128);
-    let cache = &mut storage[start..];
+    let mut cache = vec![[0u64; 8]; keyed_property_cache::ENTRY_COUNT];
     fake.keyed_store_cache.set(cache.as_ptr() as u64);
     let shape = fake.shape.as_ptr() as u64;
-    let index = keyed_cache_index(shape, NAME);
+    let [primary, secondary] = keyed_property_cache::indices(shape, NAME);
     let (key, other_key) = (FakeKeyString::new(NAME), FakeKeyString::new(0x6001));
     // Returns how often the slow path ran.
     let put = |fake: &FakeCachedObject, key: u64, value: u64| {
@@ -5294,101 +5158,89 @@ fn put_by_value_through_the_vm_keyed_store_cache() {
     // A writable own data property of the shape, with the shape's
     // dictionary generation.
     // Put the matching entry in the second slot with the same name on a different shape in the first.
-    cache[index * ENTRY_WORDS + 5] = NAME;
-    let index = index ^ 1;
-    let entry = &mut cache[index * ENTRY_WORDS..(index + 1) * ENTRY_WORDS];
-    entry[0] = 2 | 1 << 32;
-    entry[1] = 5;
-    entry[2] = shape;
-    entry[5] = NAME;
+    cache[primary][6] = NAME;
+    let entry = &mut cache[secondary];
+    entry[0] = 2 | 5 << 32;
+    entry[1] = 1 | WRITES_DATA_PROPERTY;
+    entry[3] = shape;
+    entry[6] = NAME;
     assert_eq!(put(&fake, key.value(), value::int32(21)), 0);
     assert_eq!(put(&fake, fake_string_with_storage(NAME, true), value::int32(22)), 1);
     assert_eq!(fake.properties[2], value::int32(21));
-    // Other names, keys that are not strings, other generations, other
+    fake.megamorphic_in_snapshot.set(true);
+    fake.property_key_name = NAME;
+    assert_eq!(fake.put(fake.value(), value::int32(30)), 0);
+    assert_eq!(fake.properties[2], value::int32(30));
+    // Other names, keys that are not names, other generations, other
     // kinds of entries and accessors miss.
     assert_eq!(put(&fake, other_key.value(), value::int32(22)), 1);
     assert_eq!(put(&fake, value::TRUE, value::int32(22)), 1);
-    cache[index * ENTRY_WORDS + 1] = 6;
+    cache[secondary][0] = 2 | 6 << 32;
+    assert_eq!(fake.put(fake.value(), value::int32(22)), 1);
     assert_eq!(put(&fake, key.value(), value::int32(22)), 1);
-    cache[index * ENTRY_WORDS + 1] = 5;
-    cache[index * ENTRY_WORDS] = 3 | 1 << 32;
+    cache[secondary][0] = 2 | 5 << 32;
+    cache[secondary][1] = 1;
     assert_eq!(put(&fake, key.value(), value::int32(22)), 1);
-    cache[index * ENTRY_WORDS] = 2 | 1 << 32;
+    cache[secondary][1] = 1 | WRITES_DATA_PROPERTY;
     let accessor = u64::from(0xFFFC_u16) << 48 | 0x1000;
     fake.properties[2] = accessor;
     assert_eq!(put(&fake, key.value(), value::int32(22)), 1);
     assert_eq!(fake.properties[2], accessor);
+
+    let symbol = value::tagged(value::SYMBOL_TAG) | 0x5000;
+    let identity = 0x5000 | libjs_abi::PROPERTY_KEY_SYMBOL_FLAG as u64;
+    let [slot, _] = keyed_property_cache::indices(shape, identity);
+    cache[slot][0] = 2 | 5 << 32;
+    cache[slot][1] = WRITES_DATA_PROPERTY;
+    cache[slot][3] = shape;
+    cache[slot][6] = identity;
+    assert_eq!(put(&fake, symbol, value::int32(23)), 0);
+    assert_eq!(fake.properties[1], value::int32(23));
+    assert_eq!(put(&fake, symbol + 8, value::int32(24)), 1);
     std::hint::black_box(&cache);
 }
 
 #[test]
-fn get_by_value_through_megamorphic_property_caches() {
-    const ENTRY_WORDS: usize = 8;
-    let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11)]);
-    // Lookups compiled for caches that were megamorphic start in the tables.
-    for megamorphic_in_snapshot in [false, true] {
-        fake.megamorphic_in_snapshot.set(megamorphic_in_snapshot);
-        let shape = fake.shape.as_ptr() as u64;
-        let key = u64::from(STRING_TAG) << 48 | 0x5000;
-        let other_key = u64::from(STRING_TAG) << 48 | 0x6000;
-        let (primary_index, secondary_index) = megamorphic_indices(shape, key);
-        let mut data = vec![0u64; ENTRY_WORDS * (1 + 2 * 16)];
-        let primary = 1 + primary_index;
-        let secondary = 1 + 16 + secondary_index;
-        let entry = &mut data[secondary * ENTRY_WORDS..(secondary + 1) * ENTRY_WORDS];
-        entry[0] = 2 | 1 << 32;
-        entry[1] = 5;
-        entry[3] = shape;
-        entry[6] = key;
-        data[3] = 8;
-        fake.caches[1] = data.as_ptr() as u64 | 2;
-        let get = |fake: &FakeCachedObject, key: u64| {
-            let (result, _) = fake.run(
-                Instruction::GetByValue {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: argument(0),
-                    property: argument(1),
-                    cache: 1,
-                },
-                &[fake.value(), key],
-            );
-            assert_eq!(result.status, RETURNED);
-            result.value
-        };
-        assert_eq!(get(&fake, key), value::int32(11));
-        // Other keys, and entries in the slot of the primary table that are for
-        // other keys, miss.
-        assert_eq!(get(&fake, other_key), MARKER);
-        data[primary * ENTRY_WORDS + 3] = shape;
-        data[primary * ENTRY_WORDS + 6] = other_key;
-        assert_eq!(get(&fake, key), value::int32(11));
-        std::hint::black_box(&data);
-    }
+fn get_by_value_of_numbers_and_booleans_through_property_caches() {
+    // One fake prototype for both, whose cache entry is for `key`.
+    let mut prototype = FakeCachedObject::new(&[value::int32(6), value::int32(7)]);
+    let key = u64::from(STRING_TAG) << 48 | 0x5000;
+    prototype.entry[6] = key;
+    prototype.caches[1] = prototype.entry.as_ptr() as u64;
+    let address = prototype.object.as_ptr() as u64;
+    let get = |base: u64, prototypes: PrimitivePrototypes| {
+        let (result, _) = prototype.run_with_prototypes(get_element_of_argument(1), &[base, key], prototypes);
+        assert_eq!(result.status, RETURNED);
+        result.value
+    };
+    let both = PrimitivePrototypes {
+        number: Some(address),
+        boolean: Some(address),
+        string: Some(address),
+    };
+    assert_eq!(get(value::int32(-3), both), value::int32(7));
+    assert_eq!(get(1.5f64.to_bits(), both), value::int32(7));
+    assert_eq!(get(value::TRUE, both), value::int32(7));
+    assert_eq!(get(prototype.value(), both), value::int32(7));
+    // Strings have own properties, which the caches do not know.
+    assert_eq!(get(fake_string(true), both), MARKER);
+    assert_eq!(get(value::UNDEFINED, both), MARKER);
+    assert_eq!(get(value::NULL, both), MARKER);
+    assert_eq!(get(value::int32(1), PrimitivePrototypes::default()), MARKER);
+    assert_eq!(get(value::FALSE, PrimitivePrototypes::default()), MARKER);
 }
 
 #[test]
 fn get_by_id_of_missing_properties_through_property_caches() {
     let mut fake = FakeCachedObject::new(&[value::int32(10)]);
     fake.set_entry(6, 0, false);
-    fake.object[0] = PLAIN_OBJECT_CLASS;
     assert_eq!(fake.get(fake.value()), value::UNDEFINED);
-    // Objects of other classes may have properties their shapes do not
-    // describe: the probe, then the slow path. ECMAScript functions, arrays
-    // and String objects only do for names whose absence is never cached.
-    fake.object[0] = 0;
+    // Objects with properties their shapes do not describe take the probe,
+    // then the slow path.
+    fake.object[1] = u64::from(FLAG_HAS_PROPERTIES_BEYOND_SHAPE);
     assert_eq!(fake.get(fake.value()), MARKER);
-    for flag in [FLAG_IS_ECMASCRIPT_FUNCTION, FLAG_HAS_MAGICAL_LENGTH] {
-        fake.object[1] = u64::from(flag);
-        assert_eq!(fake.get(fake.value()), value::UNDEFINED);
-    }
     fake.object[1] = 0;
-    for class in [STRING_OBJECT_CLASS, STRING_PROTOTYPE_CLASS] {
-        fake.object[0] = class;
-        assert_eq!(fake.get(fake.value()), value::UNDEFINED);
-    }
     // Shapes with a prototype need a valid prototype chain.
-    fake.object[0] = PLAIN_OBJECT_CLASS;
     fake.shape[0] = 0x8000;
     assert_eq!(fake.get(fake.value()), MARKER);
     let mut validity = vec![1u64];
@@ -5469,19 +5321,18 @@ fn get_by_id_of_numbers_and_booleans_through_property_caches() {
 
 #[test]
 fn get_by_id_of_strings_through_megamorphic_property_caches() {
-    const ENTRY_WORDS: usize = 8;
     let mut string_prototype = FakeCachedObject::new(&[value::int32(6), value::int32(7)]);
     let address = string_prototype.object.as_ptr() as u64;
     let shape = string_prototype.shape.as_ptr() as u64;
-    // An entry in the primary table, which the lookup finds after the most
-    // recently used entry missed.
-    let mut data = vec![0u64; ENTRY_WORDS * (1 + 2 * 16)];
-    let primary = 1 + megamorphic_indices(shape, 0).0;
-    data[3] = 8;
-    data[primary * ENTRY_WORDS] = 2 | 1 << 32;
-    data[primary * ENTRY_WORDS + 1] = 5;
-    data[primary * ENTRY_WORDS + 3] = shape;
-    string_prototype.caches[1] = data.as_ptr() as u64 | 2;
+    const NAME: u64 = 0x5001;
+    let mut data = vec![[0u64; 8]; keyed_property_cache::ENTRY_COUNT];
+    let [index, _] = keyed_property_cache::indices(shape, NAME);
+    data[index].copy_from_slice(&string_prototype.entry);
+    data[index][6] = NAME;
+    string_prototype.megamorphic_in_snapshot.set(true);
+    string_prototype.property_key_name = NAME;
+    string_prototype.keyed_lookup_cache.set(data.as_ptr() as u64);
+    string_prototype.caches[1] = 0;
     let (result, _) = string_prototype.run_with_prototypes(
         Instruction::GetById {
             dst: r(5),
@@ -5509,28 +5360,18 @@ fn keyed_accesses_of_missing_and_added_properties_through_property_caches() {
     let shape = fake.shape.as_ptr() as u64;
     let key = u64::from(STRING_TAG) << 48 | 0x5000;
     let other_key = u64::from(STRING_TAG) << 48 | 0x6000;
-    // A megamorphic cache whose most recently used entry is the one tested.
-    let mut data = vec![0u64; ENTRY_WORDS * (1 + 2 * 16)];
-    fake.caches[1] = data.as_ptr() as u64 | 2;
+    let mut data = vec![0u64; ENTRY_WORDS];
+    fake.caches[1] = data.as_ptr() as u64;
     let set_entry = |data: &mut Vec<u64>, entry_type: u64, offset: u64, new_shape: u64, shape: u64| {
         data[..ENTRY_WORDS].fill(0);
-        data[0] = entry_type | offset << 32;
-        data[1] = 5 | 1 << 40;
+        data[0] = entry_type | 5 << 32;
+        data[1] = offset | 1 << 40;
         data[2] = new_shape;
         data[3] = shape;
         data[6] = key;
     };
     let get = |fake: &FakeCachedObject, key: u64| {
-        let (result, _) = fake.run(
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: argument(0),
-                property: argument(1),
-                cache: 1,
-            },
-            &[fake.value(), key],
-        );
+        let (result, _) = fake.run(get_element_of_argument(1), &[fake.value(), key]);
         assert_eq!(result.status, RETURNED);
         result.value
     };
@@ -5554,9 +5395,9 @@ fn keyed_accesses_of_missing_and_added_properties_through_property_caches() {
     set_entry(&mut data, 6, 0, 0, shape);
     assert_eq!(get(&fake, key), value::UNDEFINED);
     assert_eq!(get(&fake, other_key), MARKER);
-    fake.object[0] = 0;
+    fake.object[1] = u64::from(FLAG_HAS_PROPERTIES_BEYOND_SHAPE);
     assert_eq!(get(&fake, key), MARKER);
-    fake.object[0] = PLAIN_OBJECT_CLASS;
+    fake.object[1] = 0;
 
     // Changes of existing properties.
     set_entry(&mut data, 2, 1, 0, shape);
@@ -5587,6 +5428,7 @@ fn keyed_accesses_of_missing_and_added_properties_through_property_caches() {
 fn put_by_id_through_property_caches() {
     let accessor = u64::from(0xFFFC_u16) << 48 | 0x1000;
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11), accessor]);
+    fake.set_entry(2, 1, true);
     assert_eq!(fake.put(fake.value(), value::NULL), 0);
     assert_eq!(fake.properties[2], value::NULL);
     // Entries that do not write data properties, accessors, prototypes,
@@ -5603,10 +5445,6 @@ fn put_by_id_through_property_caches() {
     assert_eq!(fake.put(fake.value(), value::TRUE), 1);
     assert_eq!(fake.properties[1], value::int32(10));
     assert_eq!(fake.put(value::UNDEFINED, value::TRUE), 1);
-    // A probe that handles the store.
-    fake.object[0] = 1;
-    assert_eq!(fake.put(fake.value(), value::FALSE), 0);
-    assert_eq!(fake.object[1], value::FALSE);
 }
 
 #[test]
@@ -5655,10 +5493,10 @@ const ROPE_FROM_RUNTIME: u64 = 0x7654_3210;
 
 #[test]
 fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
-    // A fake heap (allocated, threshold and total bytes), and a block whose
+    // A fake heap (allocated bytes and threshold), and a block whose
     // one cell is free if `free`.
     let concatenate = |lhs: u64, rhs: u64, threshold: u64, free: bool| {
-        let mut heap = vec![100u64, threshold, 1000];
+        let mut heap = vec![100u64, threshold];
         let block = FakeBlock::new(8, 0);
         let address = block.cell().as_ptr() as u64;
         let mut free_list = if free {
@@ -5666,18 +5504,7 @@ fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
         } else {
             vec![0, 0, 64]
         };
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: argument(0),
-                    rhs: argument(1),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_returning_r5(add(r(5), argument(0), argument(1)));
         let (result, machine) = run_program_with_snapshot(
             &program,
             &[lhs, rhs],
@@ -5698,7 +5525,6 @@ fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
                 allocation.heap = heap.as_mut_ptr() as u64;
                 allocation.heap_allocated_bytes_offset = 0;
                 allocation.heap_threshold_offset = 8;
-                allocation.heap_total_allocated_bytes_offset = 16;
                 allocation.local_cursor_offset = 0;
                 allocation.local_end_offset = 8;
                 allocation.local_stride_offset = 16;
@@ -5750,20 +5576,12 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
     // A concatenation, which is the key of a keyed access if `key`, with a
     // local free cell for a rope string.
     let concatenate = |cache: &[u64], lhs: u64, rhs: u64, key: bool| {
-        let mut heap = vec![100u64, 10_000, 1000];
+        let mut heap = vec![100u64, 10_000];
         let block = FakeBlock::new(8, 0);
         let address = block.cell().as_ptr() as u64;
         let mut free_list = vec![address, address + 64, 64];
         let program = assemble(|_| {
-            let mut instructions = vec![
-                Instruction::Enter,
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: argument(0),
-                    rhs: argument(1),
-                },
-            ];
+            let mut instructions = vec![Instruction::Enter, add(r(5), argument(0), argument(1))];
             if key {
                 instructions.push(Instruction::GetByValue {
                     keyed_feedback: 0,
@@ -5802,7 +5620,6 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
                 allocation.heap = heap.as_mut_ptr() as u64;
                 allocation.heap_allocated_bytes_offset = 0;
                 allocation.heap_threshold_offset = 8;
-                allocation.heap_total_allocated_bytes_offset = 16;
                 allocation.local_cursor_offset = 0;
                 allocation.local_end_offset = 8;
                 allocation.local_stride_offset = 16;

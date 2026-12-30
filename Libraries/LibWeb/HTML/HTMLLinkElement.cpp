@@ -19,15 +19,7 @@
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
-// Defined in Bindings/Rust/src/html/html_link_element.rs.
-extern "C" void web_rust_html_link_element_run_linked_resource_steps(Web::DOM::Node*, Web::DOM::RustFFI::LinkedResourceSteps const*);
-
 namespace Web::DOM::RustFFI {
-
-void web_html_link_element_run_linked_resource_steps(Node* link, LinkedResourceSteps const* steps)
-{
-    web_rust_html_link_element_run_linked_resource_steps(link, steps);
-}
 
 void web_html_link_element_stop_fetch(void* fetch_controller)
 {
@@ -37,11 +29,6 @@ void web_html_link_element_stop_fetch(void* fetch_controller)
 bool web_html_link_element_document_has_been_rendered(Node* document)
 {
     return as<Document>(*document).has_been_rendered();
-}
-
-void web_html_link_element_hold_first_rendering(Node* link)
-{
-    link->document().add_render_blocking_element(as<Element>(*link));
 }
 
 void web_html_link_element_decode_icon(Node* node, ReadonlyBytes bytes, URL::FFI::RustUrl const* rust_icon_url, URL::FFI::RustUrl const* rust_response_url, ReadonlyBytes mime_type, u64 fetch_generation)

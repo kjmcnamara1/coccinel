@@ -5,10 +5,10 @@
  */
 
 use crate::css::container_conditions::ContainerConditionsData;
-use crate::css::ffi_support::{FfiUtf16View, OwnedRc};
+use crate::css::ffi_support::OwnedRc;
 use crate::css::media_list::MediaList;
 use crate::css::parser::query_parser::{FfiMediaEnvironment, MediaEnvironment};
-use crate::css::rule::read::{NativeRuleView, RuleRef};
+use crate::css::rule::read::RuleRef;
 use crate::css::rule::{FfiRuleTraversalOrder, NativeRule, NativeRuleList, NativeRuleType};
 use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::shared_sheets::SharedCompiledSheet;
@@ -620,7 +620,7 @@ impl NativeStyleSheet {
 
     pub(crate) fn new(rules: Rc<NativeRuleList>, media: MediaList) -> Rc<Self> {
         let identity = NEXT_SHEET_IDENTITY
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
             .expect("stylesheet identity overflow");
         Rc::new(Self {
             identity,
@@ -661,26 +661,6 @@ impl NativeStyleSheet {
         self.document_media_states.set(states);
         result
     }
-}
-
-/// Visit immutable rule inputs without creating document-local rule or payload owners.
-///
-/// # Safety
-/// The callback must not mutate the sheet graph or retain the borrowed view or layer text.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_sheet_visit_effective_rule_data(
-    sheet: &NativeStyleSheet,
-    order: FfiRuleTraversalOrder,
-    context: *const c_void,
-    visit: unsafe extern "C" fn(*const c_void, &NativeRuleView<'_>, FfiUtf16View),
-) {
-    sheet.visit_effective_rule_data(order, &[], &mut |rule, prefix, containers| unsafe {
-        visit(
-            context,
-            &NativeRuleView { rule, containers },
-            FfiUtf16View::from_utf16(prefix),
-        );
-    });
 }
 
 #[unsafe(no_mangle)]
@@ -763,10 +743,9 @@ pub(crate) fn style_sheet_import(sheet: &NativeStyleSheet, rule_identity: u64) -
         .map_or(std::ptr::null(), |imported| Rc::into_raw(imported.clone()))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_sheet_matches_dark_color_scheme(
+pub(crate) fn style_sheet_matches_dark_color_scheme(
     sheet: &NativeStyleSheet,
-    environment: FfiMediaEnvironment<'_>,
+    environment: MediaEnvironment<'_>,
 ) -> bool {
     fn visit(sheet: &NativeStyleSheet, rule: RuleRef<'_>, environment: MediaEnvironment<'_>) -> ControlFlow<()> {
         if !rule.cached_condition_holds() {
@@ -797,7 +776,7 @@ pub extern "C" fn rust_style_sheet_matches_dark_color_scheme(
             .visit_media_holding_rules(&mut |rule| visit(&rules, rule, environment))
     }
 
-    visit_sheet(sheet, environment.borrow()).is_break()
+    visit_sheet(sheet, environment).is_break()
 }
 
 /// Queue inherited condition gates for the document engine, and, where `gates_non_author_sheet`, whether the conditions of
@@ -917,10 +896,13 @@ pub(super) fn cascade_layer_order<S: std::ops::Deref<Target = NativeStyleSheet>>
         sheet.visit_layer_names(&mut traversal_prefix, &mut |name| {
             prefix.clear();
             let mut parent = 0;
-            for part in name
-                .split(|&unit| unit == u16::from(b'.'))
-                .filter(|part| !part.is_empty())
-            {
+            // NB: An escaped period belongs to the identifier, so it does not introduce a nested layer.
+            let mut escaped = false;
+            for part in name.split(|&unit| {
+                let is_separator = !escaped && unit == u16::from(b'.');
+                escaped = !escaped && unit == u16::from(b'\\');
+                is_separator
+            }) {
                 if !prefix.is_empty() {
                     prefix.push(u16::from(b'.'));
                 }
@@ -952,14 +934,17 @@ pub(super) fn cascade_layer_order<S: std::ops::Deref<Target = NativeStyleSheet>>
     result
 }
 
-/// The identities of the font-face rules of `sheets` in document order, each with the rank of its normal cascade layer
-/// precedence, or none for a rule outside any layer.
-pub(crate) fn font_face_rules_with_layer_ranks(sheets: &[Rc<NativeStyleSheet>]) -> Vec<(u64, Option<usize>)> {
-    let mut rules = Vec::new();
+/// Visits the effective rules of type `rule_type` of `sheets` in document order, each with the rank of its normal cascade
+/// layer precedence, or none for a rule outside any layer.
+pub(crate) fn visit_rules_with_layer_ranks<S: std::ops::Deref<Target = NativeStyleSheet>>(
+    sheets: &[S],
+    rule_type: NativeRuleType,
+    visit: &mut impl FnMut(RuleRef<'_>, &[Arc<ContainerConditionsData>], Option<usize>),
+) {
     let mut ranks = None;
     for sheet in sheets {
-        sheet.visit_effective_rule_data(FfiRuleTraversalOrder::Preorder, &[], &mut |rule, prefix, _| {
-            if rule.rule_type() != NativeRuleType::FontFace {
+        sheet.visit_effective_rule_data(FfiRuleTraversalOrder::Preorder, &[], &mut |rule, prefix, containers| {
+            if rule.rule_type() != rule_type {
                 return;
             }
             let rank = if prefix.is_empty() {
@@ -977,22 +962,45 @@ pub(crate) fn font_face_rules_with_layer_ranks(sheets: &[Rc<NativeStyleSheet>]) 
                 };
                 Some(rank)
             };
-            rules.push((rule.identity(), rank));
+            visit(rule, containers, rank);
         });
     }
+}
+
+/// The identities of the font-face rules of `sheets` in document order, each with the rank of its normal cascade layer
+/// precedence, or none for a rule outside any layer.
+pub(crate) fn font_face_rules_with_layer_ranks(sheets: &[Rc<NativeStyleSheet>]) -> Vec<(u64, Option<usize>)> {
+    let mut rules = Vec::new();
+    visit_rules_with_layer_ranks(sheets, NativeRuleType::FontFace, &mut |rule, _, rank| {
+        rules.push((rule.identity(), rank));
+    });
     rules
 }
 
-/// Publishes the layer order of `sheets`, the ordered, active author sheets of `tree_scope`, and answers whether they
-/// name layers. `prepare` flushes what the host defers, without the engine borrowed.
+/// The name the engine knows the layer `name` of a user style sheet by. Each origin has layers of its own, so it is none
+/// an author style sheet can give a layer: no CSS identifier holds a null.
+pub(crate) fn user_layer_name(name: &[u16]) -> Vec<u16> {
+    std::iter::once(0).chain(name.iter().copied()).collect()
+}
+
+/// Publishes the layer order of `sheets`, the ordered, active author sheets of `tree_scope`, and of `user_sheets`, the
+/// user sheets that rank their layers there, and answers whether they name layers. `prepare` flushes what the host
+/// defers, without the engine borrowed.
 pub(crate) fn publish_layer_order(
     sheets: &[Rc<NativeStyleSheet>],
+    user_sheets: &[Rc<NativeStyleSheet>],
     host: &crate::render_state::DocumentHost,
     tree_scope: u32,
     previously_had_layers: bool,
     prepare: impl FnOnce(),
 ) -> bool {
-    let names = cascade_layer_order(sheets.iter().map(|sheet| sheet.rule_sheet()));
+    // NB: Only layers of one origin are ever compared, so where those of another rank among them does not matter.
+    let mut names: Vec<_> = cascade_layer_order(user_sheets.iter().map(|sheet| sheet.rule_sheet()))
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| user_layer_name(&name))
+        .collect();
+    names.extend(cascade_layer_order(sheets.iter().map(|sheet| sheet.rule_sheet())));
     let has_layers = names.len() > 1;
     // Unlayered attachment needs no topology transaction, but removing the last named layer
     // must clear the engine's old ranks.

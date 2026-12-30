@@ -12,7 +12,7 @@ use crate::css::property_metadata::property_is_shorthand;
 use crate::css::style_value::{
     CalculatedPayload, ImagePayload, RandomValueSharingPayload, ShorthandPayload, UrlPayload,
 };
-use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
+use crate::css::style_value::{RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -622,6 +622,9 @@ pub struct ExternalValueDependencies {
     /// The value holds a length relative to a metric of the first available font of the element
     /// or its parent (`ex`, `cap`, `ch` or `lh`), which a load of one of its faces moves.
     pub font_metric_relative_length: bool,
+    /// The value holds an `ic` or `ric`, relative to the advance of the CJK water ideograph, which can come from a face
+    /// behind the first available font.
+    pub ideographic_advance_relative_length: bool,
     /// The value resolves against the used color scheme: it holds `light-dark()` or a system color.
     pub color_scheme_dependent: bool,
     /// The value resolves against the device pixel ratio: it holds an `image-set()`, whose option
@@ -658,7 +661,8 @@ pub(crate) fn viewport_length_unit_axes(unit: u8) -> u8 {
 /// Which metrics of a first available font the lengths in `value` read: whether one is an `lh`,
 /// relative to a line height, and whether one is an `ex`, `cap`, `ch` or `ic`, relative to a glyph metric.
 pub fn font_metric_length_reads(value: &StyleValueData) -> (bool, bool) {
-    fn read_unit(unit: u8, reads: &mut (bool, bool)) {
+    let mut reads = (false, false);
+    for_each_length_unit(value, &mut |unit| {
         if let Some(LengthUnitKind::FontRelative { metric, root: false }) = length_unit_kinds().get(usize::from(unit)) {
             match metric {
                 FontMetricSelector::LineHeight => reads.0 = true,
@@ -666,24 +670,44 @@ pub fn font_metric_length_reads(value: &StyleValueData) -> (bool, bool) {
                 _ => reads.1 = true,
             }
         }
-    }
-    fn read_calculation(node: &crate::css::calc::CalcNode, reads: &mut (bool, bool)) {
-        if let crate::css::calc::CalcNode::Numeric(crate::css::calc::CalcNumericValue::Length { unit, .. }) = node {
-            read_unit(*unit, reads);
-        }
-        node.for_each_child(&mut |child| read_calculation(child, reads));
-    }
-    fn read(value: &StyleValueData, reads: &mut (bool, bool)) {
-        match value {
-            StyleValueData::Length { unit, .. } => read_unit(*unit, reads),
-            StyleValueData::Calculated(payload) => read_calculation(payload.rust_calculation.node(), reads),
-            _ => {}
-        }
-        value.for_each_child(&mut |child| read(child, reads));
-    }
-    let mut reads = (false, false);
-    read(value, &mut reads);
+    });
     reads
+}
+
+/// Whether the lengths in `value` resolve against the font of the element holding it, and whether against its line
+/// height as well. Those relative to the root element's font do so where `is_root_element`.
+pub fn own_font_length_reads(value: &StyleValueData, is_root_element: bool) -> (bool, bool) {
+    let mut reads = (false, false);
+    for_each_length_unit(value, &mut |unit| {
+        if let Some(LengthUnitKind::FontRelative { metric, root }) = length_unit_kinds().get(usize::from(unit))
+            && (!root || is_root_element)
+        {
+            reads.0 = true;
+            reads.1 |= matches!(metric, FontMetricSelector::LineHeight);
+        }
+    });
+    reads
+}
+
+fn for_each_length_unit(value: &StyleValueData, callback: &mut dyn FnMut(u8)) {
+    fn visit_calculation(node: &crate::css::calc::CalcNode, callback: &mut dyn FnMut(u8)) {
+        if let crate::css::calc::CalcNode::Numeric(crate::css::calc::CalcNumericValue::Length { unit, .. }) = node {
+            callback(*unit);
+        }
+        node.for_each_child(&mut |child| visit_calculation(child, callback));
+    }
+    match value {
+        StyleValueData::Length { unit, .. } => callback(*unit),
+        StyleValueData::Calculated(payload) => visit_calculation(payload.rust_calculation.node(), callback),
+        // NB: A value that attr() substituted into stays wrapped as unresolved, carrying what it was parsed as.
+        StyleValueData::Unresolved(payload) if payload.contains_attr_tainted_values => {
+            if let Some(parsed) = payload.parsed_value.optional_data() {
+                for_each_length_unit(parsed, callback);
+            }
+        }
+        _ => {}
+    }
+    value.for_each_child(&mut |child| for_each_length_unit(child, callback));
 }
 
 /// Whether `unit` is relative to a metric of the element's or its parent's first available font,
@@ -692,6 +716,18 @@ pub(crate) fn is_font_metric_relative_length_unit(unit: u8) -> bool {
     matches!(
         length_unit_kinds().get(usize::from(unit)),
         Some(LengthUnitKind::FontRelative { root: false, metric }) if !matches!(metric, FontMetricSelector::FontSize)
+    )
+}
+
+/// Whether `unit` is relative to the advance of the CJK water ideograph in the element's, its parent's or the root
+/// element's font.
+fn is_ideographic_advance_relative_length_unit(unit: u8) -> bool {
+    matches!(
+        length_unit_kinds().get(usize::from(unit)),
+        Some(LengthUnitKind::FontRelative {
+            metric: FontMetricSelector::IdeographicAdvance,
+            ..
+        })
     )
 }
 
@@ -769,6 +805,7 @@ pub fn collect_external_value_dependencies(value: &StyleValueData) -> ExternalVa
                 dependencies.container_relative_length_unit_mask |= container_relative_length_unit_bit(*unit);
                 dependencies.root_font_reads = dependencies.root_font_reads.max(root_font_reads_of_length_unit(*unit));
                 dependencies.font_metric_relative_length |= is_font_metric_relative_length_unit(*unit);
+                dependencies.ideographic_advance_relative_length |= is_ideographic_advance_relative_length_unit(*unit);
                 dependencies.viewport_axes |= viewport_length_unit_axes(*unit);
             }
             crate::css::calc::CalcNode::Random { sharing, .. } => {
@@ -795,6 +832,7 @@ pub fn collect_external_value_dependencies(value: &StyleValueData) -> ExternalVa
                 dependencies.container_relative_length_unit_mask |= container_relative_length_unit_bit(*unit);
                 dependencies.root_font_reads = dependencies.root_font_reads.max(root_font_reads_of_length_unit(*unit));
                 dependencies.font_metric_relative_length |= is_font_metric_relative_length_unit(*unit);
+                dependencies.ideographic_advance_relative_length |= is_ideographic_advance_relative_length_unit(*unit);
                 dependencies.viewport_axes |= viewport_length_unit_axes(*unit);
             }
             StyleValueData::Image(image_payload) => {
@@ -952,12 +990,6 @@ pub fn longhand_index(property_id: u16) -> usize {
     usize::from(property_id - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID)
 }
 
-/// A longhand's initial value, which C++ property_initial_value() shares.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_metadata_initial_value(property_id: u16) -> *const c_void {
-    initial_value_data(property_id).cast()
-}
-
 /// Whether a keyword resolves as a color during computed-value processing.
 pub fn keyword_is_color(keyword: u16) -> bool {
     keyword == keyword::CURRENTCOLOR || crate::css::color_resolution::system_color_for_keyword(keyword, false).is_some()
@@ -986,7 +1018,7 @@ pub fn map_logical_alias_to_physical(property_id: u16, writing_mode: u8, directi
     }
 }
 
-/// FFI accessor for the parity test on the C++ side.
+/// FFI accessor for map_logical_alias_to_physical().
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_map_logical_alias_to_physical(property_id: u16, writing_mode: u8, direction: u8) -> u16 {
     map_logical_alias_to_physical(property_id, writing_mode, direction)
@@ -1105,14 +1137,6 @@ pub fn property_has_dedicated_compute_rule(property_id: u16) -> bool {
     matches!(
         property_id,
         prop::_WEBKIT_TEXT_STROKE_WIDTH
-            | prop::ANIMATION_NAME
-            | prop::BACKGROUND_ATTACHMENT
-            | prop::BACKGROUND_CLIP
-            | prop::BACKGROUND_ORIGIN
-            | prop::BACKGROUND_POSITION_X
-            | prop::BACKGROUND_POSITION_Y
-            | prop::BACKGROUND_REPEAT
-            | prop::BACKGROUND_SIZE
             | prop::BORDER_BOTTOM_WIDTH
             | prop::BORDER_LEFT_WIDTH
             | prop::BORDER_RIGHT_WIDTH
@@ -1160,20 +1184,6 @@ pub fn table_row_bits(property_id: u16) -> u8 {
     }
 }
 
-/// The background longhands whose lists are coordinated with the number of background-image layers when they compute.
-pub const BACKGROUND_LAYER_LONGHANDS: [u16; 7] = {
-    use crate::css::property_metadata::property_id as prop;
-    [
-        prop::BACKGROUND_ATTACHMENT,
-        prop::BACKGROUND_CLIP,
-        prop::BACKGROUND_ORIGIN,
-        prop::BACKGROUND_POSITION_X,
-        prop::BACKGROUND_POSITION_Y,
-        prop::BACKGROUND_REPEAT,
-        prop::BACKGROUND_SIZE,
-    ]
-};
-
 /// Whether the engine computes a declared longhand's value directly: the longhand computes directly,
 /// and the value reads nothing beyond the element's own font and the document's metrics.
 pub fn value_computes_directly(
@@ -1183,13 +1193,6 @@ pub fn value_computes_directly(
 ) -> bool {
     use crate::css::property_metadata::property_id as prop;
     if !computes_directly(property_id) || computes_in_font_phases(property_id) {
-        return false;
-    }
-    // The background layer longhands coordinate with the number of background-image layers,
-    // which is the identity only where every one of them holds a single layer.
-    if matches!(data, StyleValueData::ValueList { values, .. } if values.as_slice().len() != 1)
-        && (property_id == prop::BACKGROUND_IMAGE || BACKGROUND_LAYER_LONGHANDS.contains(&property_id))
-    {
         return false;
     }
     let Some(dependencies) = prepared_dependencies.or_else(|| try_external_value_dependencies(data)) else {
@@ -1246,11 +1249,6 @@ pub(crate) fn computes_directly(property_id: u16) -> bool {
 pub fn longhand_computes_directly(property_id: u16) -> bool {
     use crate::css::property_metadata::property_id as prop;
     let property_id = map_logical_alias_to_physical(property_id, 0, 0);
-    // The background layer longhands coordinate with the number of background-image layers, which
-    // the direct computation checks for itself.
-    if property_id == prop::BACKGROUND_IMAGE || BACKGROUND_LAYER_LONGHANDS.contains(&property_id) {
-        return true;
-    }
     // Direct computation snaps line widths and normalizes transform-origin keywords
     // after resolving lengths.
     if is_line_width(property_id) || property_id == prop::TRANSFORM_ORIGIN {
@@ -1298,6 +1296,50 @@ pub fn is_line_width(property_id: u16) -> bool {
             | prop::COLUMN_RULE_WIDTH
             | prop::ROW_RULE_WIDTH
     )
+}
+
+pub fn compute_legacy_box_names(data: &StyleValueData) -> Option<StyleValueArc> {
+    let computed_box = |value: &StyleValueData| {
+        let StyleValueData::Keyword { keyword: name } = value else {
+            return None;
+        };
+        let computed = match *name {
+            keyword::BORDER => keyword::BORDER_BOX,
+            keyword::PADDING => keyword::PADDING_BOX,
+            keyword::CONTENT => keyword::CONTENT_BOX,
+            _ => return None,
+        };
+        Some(RetainedStyleValueData::shared_keyword(computed).clone_retained())
+    };
+    let StyleValueData::ValueList {
+        values,
+        separator,
+        collapsible,
+    } = data
+    else {
+        return computed_box(data).map(RetainedStyleValueData::into_arc);
+    };
+    let values = values.as_slice();
+    let mut changed = None;
+    for (index, item) in values.iter().enumerate() {
+        let Some(computed) = computed_box(item.data()) else {
+            continue;
+        };
+        let items = changed.get_or_insert_with(|| {
+            values
+                .iter()
+                .map(RetainedStyleValueData::clone_retained)
+                .collect::<Vec<_>>()
+        });
+        items[index] = computed;
+    }
+    changed.map(|items| {
+        StyleValueArc::new(StyleValueData::ValueList {
+            values: RetainedStyleValueDataList::from_retained_values(items),
+            separator: *separator,
+            collapsible: *collapsible,
+        })
+    })
 }
 
 pub fn value_is_css_wide_keyword(value: &StyleValueData) -> bool {
@@ -1406,4 +1448,6 @@ pub struct FontMetricReads {
     pub own: bool,
     pub parent: bool,
     pub root: bool,
+    /// Whether one of the metrics is the advance of the CJK water ideograph.
+    pub ideographic_advance: bool,
 }

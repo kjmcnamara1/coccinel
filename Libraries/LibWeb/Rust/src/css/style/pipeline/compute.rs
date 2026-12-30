@@ -526,8 +526,11 @@ impl RetainedState {
         // A winner that needs nothing but its value absolutized against the element's context, with
         // what it computes against known from how it was written, is applied as it is. An element
         // whose every winner is one takes no drive, whatever it declares.
+        // NB: An element under an unzoomed parent can still be under a zoomed document element, as in the content of
+        //     an outermost <svg> element, whose zoom starts over. Its root font metrics take a drive to unzoom.
         let can_take_plain_values = !pseudo_kind::is_highlight(target_pseudo_kind)
-            && parent_longhands.is_some_and(|longhands| longhands.effective_zoom() == 1.0);
+            && parent_longhands.is_some_and(|longhands| longhands.effective_zoom() == 1.0)
+            && !(fonts.root.effective_zoom() > 0.0 && fonts.root.effective_zoom() != 1.0);
         let is_select = !is_pseudo_element
             && self.element_construction_facts(node) & bridge::element_construction_fact::IS_HTML_SELECT_ELEMENT != 0;
         let may_revert_native_appearance = !cascade.native_appearance_sources().is_empty()
@@ -592,6 +595,7 @@ impl RetainedState {
             decided.reads.reads_root_font = dependencies.root_font_reads;
             decided.reads.reads_font_metric_lengths = dependencies.font_metric_relative_length;
             decided.reads.reads_own_font_metric_lengths = dependencies.font_metric_relative_length;
+            decided.reads.reads_ideographic_advance = dependencies.ideographic_advance_relative_length;
             decided.reads.environment_reads |= dependency_environment_reads(dependencies);
             if !is_plain {
                 // Keep the winners we already classified. None substituted or rolled back, so
@@ -640,6 +644,7 @@ impl RetainedState {
             reads_font_metric_lengths,
             reads_own_font_metric_lengths,
             reads_parent_font_metric_lengths,
+            reads_ideographic_advance,
             mut environment_reads,
             substitution_reads,
             custom_property_reads,
@@ -692,7 +697,7 @@ impl RetainedState {
                 .font_family
                 .data()
         });
-        if cfg!(target_os = "macos")
+        if bridge::GenericFontLanguage::CHOOSES_FONTS
             && let Some((parent, _)) = parent
             && self.projection.facts(node).map(|facts| facts.language())
                 != self.projection.facts(parent).map(|facts| facts.language())
@@ -740,11 +745,28 @@ impl RetainedState {
                     declared_font_value(prop::FONT_SIZE),
                     Some(StyleValueData::Keyword { .. })
                 ));
-        let runs_drive =
-            drives_everything || !hard.is_empty() || (builds_font && !resolves_font) || recascades_font_size;
+        let has_animated_font = records
+            .animated_font_of(computed::ComputedStyleTarget::of_pseudo_element(
+                node,
+                target_pseudo_element,
+            ))
+            .is_some();
+        let runs_drive = drives_everything
+            || !hard.is_empty()
+            || (builds_font && !resolves_font)
+            || recascades_font_size
+            || has_animated_font;
         // A drive maps a logical alias by the writing mode and direction it computes, and marks
         // the pair itself.
         if runs_drive {
+            // NB: Winners that were all plain noted that none of them substituted, and the values they compute to without
+            //     a drive, only as a whole.
+            if is_plain {
+                substituted.resize_with(winners.len(), || None);
+                for (_, _, _, known) in &mut easy {
+                    *known = Default::default();
+                }
+            }
             // NB: The drive builds the font group from the table as it ends its font phases, so
             //     the longhands the font group carries compute in it rather than after it.
             hard.extend(native_font.drain(..).map(|(property, _)| property));
@@ -764,18 +786,6 @@ impl RetainedState {
                 direct_inheritance.push((physical, inherits));
             }
             direct_inheritance.extend(native_font.iter().map(|&(property, _)| (property, false)));
-        }
-        // https://drafts.csswg.org/css-backgrounds-3/#layering
-        // The background layer longhands repeat to as many layers as background-image has, which
-        // the drive coordinates them to as it computes background-image.
-        if hard.contains(&prop::BACKGROUND_IMAGE) {
-            easy.retain(|(property, ..)| {
-                let is_layer = crate::css::style_compute::BACKGROUND_LAYER_LONGHANDS.contains(property);
-                if is_layer {
-                    hard.push(*property);
-                }
-                !is_layer
-            });
         }
 
         let mut selected = [0_u64; LONGHAND_WORD_COUNT];
@@ -1276,9 +1286,9 @@ impl RetainedState {
         // NB: A length relative to a metric of a first available font reads that font, so the faces still loading ahead
         //     of it start loading, as a rendered code point starts the load of the face it falls in. A font-size reads
         //     the parent's font, a root-relative length the document element's, and any other length the element's own.
-        let want_first_available_font_loads = |font: &crate::css::computed_value_types::FontValues| {
+        let want_font_metric_loads = |font: &crate::css::computed_value_types::FontValues| {
             if let Some(list) = font.frozen_font_list.list() {
-                list.want_first_available_font_loads();
+                list.want_font_metric_loads(reads_ideographic_advance);
             }
         };
         // SAFETY: The payloads and views hold live font groups.
@@ -1293,16 +1303,16 @@ impl RetainedState {
                 .deref()
         };
         if reads_own_font_metric_lengths && let Some(font) = own_font() {
-            want_first_available_font_loads(font);
+            want_font_metric_loads(font);
         }
         if reads_parent_font_metric_lengths && let Some(parent_view) = &parent_view {
-            want_first_available_font_loads(view_font(parent_view));
+            want_font_metric_loads(view_font(parent_view));
         }
         if reads_root_font == RootFontReads::Metrics {
             match &parent_view {
                 None => {
                     if let Some(font) = own_font() {
-                        want_first_available_font_loads(font);
+                        want_font_metric_loads(font);
                     }
                 }
                 Some(_) => {
@@ -1310,7 +1320,7 @@ impl RetainedState {
                         std::iter::successors(Some(node), |&ancestor| self.projection.inheritance_parent(ancestor))
                             .last();
                     if let Some(root_view) = document_element.and_then(|root| records.assigned_record_view(root)) {
-                        want_first_available_font_loads(view_font(&root_view));
+                        want_font_metric_loads(view_font(&root_view));
                     }
                 }
             }
@@ -1340,6 +1350,10 @@ impl RetainedState {
                 reads_attributes: false,
                 container_units,
                 display_none_is_animated: false,
+                display_none_from_content_blocker: inputs.content_blocker_sheet != 0 && winners.iter().any(|winner| {
+                    winner.property == prop::DISPLAY
+                        && matches!(winner.source, WinnerSource::Rule(rule) if self.rule_source_identity(rule) == Some(inputs.content_blocker_sheet))
+                }),
             },
             length: crate::css::style_compute::FfiLengthResolutionContext {
                 resolved_viewport_relative_length: std::ptr::null_mut(),
@@ -1424,6 +1438,40 @@ impl RetainedState {
 
     /// The declaration at `index` of the block `source` names, with its written value and checks.
     #[inline]
+    /// The value the declaration that won `property` for `node` was written with, if one did: where that reverts, the one
+    /// it rolls back to.
+    pub(super) fn written_value_of_winner<'a>(
+        &'a self,
+        node: StyleNodeID,
+        winners: &[Winner],
+        cascade: &dyn CascadeBelow,
+        property: u16,
+    ) -> Option<&'a RetainedStyleValueData> {
+        let mut winner = *winners.iter().find(|winner| winner.property == property)?;
+        let mut priority = None;
+        let mut reverted = smallvec::SmallVec::new();
+        loop {
+            let declarations = match winner.source {
+                WinnerSource::Rule(rule) => self.rules.declarations_of(rule),
+                WinnerSource::Element(kind) => self.element_declarations.declarations(node, kind)?,
+            };
+            let written = declarations.written(winner.index);
+            let operator = crate::css::declaration_block::declaration_operator(written.optional_data()?);
+            if !matches!(
+                operator,
+                CascadeOperator::Revert | CascadeOperator::RevertLayer | CascadeOperator::RevertRule
+            ) {
+                return Some(written);
+            }
+            reverted.push((
+                priority.unwrap_or_else(|| cascade.priority_of(winner.source, winner.important)),
+                operator,
+            ));
+            let (lower_priority, lower) = cascade.winner_below(property, None, &mut reverted)?;
+            (priority, winner) = (Some(lower_priority), lower);
+        }
+    }
+
     fn declarations_of<'a>(
         &'a self,
         element_declarations: &ElementDeclarationBlocks<'a>,
@@ -1810,6 +1858,7 @@ impl RetainedState {
                         sibling_position: computes_element_numbers,
                         root_font: RootFontReads::None,
                         font_metrics: false,
+                        ideographic_advance: false,
                         environment: StyleEnvironment::default(),
                         substitution,
                         custom_properties,
@@ -1836,7 +1885,8 @@ impl RetainedState {
             let sibling_position =
                 computes_element_numbers || substituted_dependencies.is_none_or(reads_sibling_position);
             let root_font = reads_root_font(value.optional_data(), substituted_dependencies.flatten());
-            let font_metrics = reads_font_metrics(value.optional_data(), substituted_dependencies.flatten());
+            let (font_metrics, ideographic_advance) =
+                reads_font_metrics(value.optional_data(), substituted_dependencies.flatten());
             let environment = environment_reads(value.optional_data(), substituted_dependencies.flatten());
             let parent_reset_value = !crate::css::property_metadata::property_is_inherited(property)
                 && value
@@ -1852,6 +1902,7 @@ impl RetainedState {
                     sibling_position,
                     root_font,
                     font_metrics,
+                    ideographic_advance,
                     environment,
                     substitution,
                     custom_properties,
@@ -1900,7 +1951,7 @@ impl RetainedState {
         let element_dependent = value_dependencies.is_none_or(depends_on_element);
         let sibling_position = value_dependencies.is_none_or(reads_sibling_position);
         let root_font = reads_root_font(value.optional_data(), dependencies);
-        let font_metrics = reads_font_metrics(value.optional_data(), dependencies);
+        let (font_metrics, ideographic_advance) = reads_font_metrics(value.optional_data(), dependencies);
         let environment = environment_reads(value.optional_data(), dependencies);
         ClassifiedWinner {
             value: ResolvedWinnerValue::Written(value),
@@ -1912,6 +1963,7 @@ impl RetainedState {
                 sibling_position,
                 root_font,
                 font_metrics,
+                ideographic_advance,
                 environment,
                 substitution: 0,
                 ..WinnerReads::default()
@@ -2433,6 +2485,8 @@ struct ElementWinnerReads {
     /// Whether the winner for font-size resolves a length against a metric of the parent's first
     /// available font.
     reads_parent_font_metric_lengths: bool,
+    /// Whether a winner resolves a length against the advance of the CJK water ideograph.
+    reads_ideographic_advance: bool,
     /// What the winners compute from of the document's environment.
     environment_reads: StyleEnvironment,
     /// What the winners' substitutions read beyond the element's custom properties.
@@ -2521,6 +2575,7 @@ impl<'a> DecidedWinners<'_, 'a> {
         self.reads.reads_sibling_position |= reads.sibling_position;
         self.reads.reads_root_font = self.reads.reads_root_font.max(reads.root_font);
         self.reads.reads_font_metric_lengths |= reads.font_metrics;
+        self.reads.reads_ideographic_advance |= reads.ideographic_advance;
         // NB: A font-size reads the parent's font, and an `lh` in a line-height the parent's line height, which a
         //     `normal` one takes from the parent's font. Any other length reads the element's own font.
         if reads.font_metrics {
@@ -2685,6 +2740,8 @@ pub(in crate::css::style) struct WinnerReads {
     root_font: RootFontReads,
     /// A metric of a first available font, through a font-relative length.
     font_metrics: bool,
+    /// The advance of the CJK water ideograph, through an `ic` or `ric`.
+    ideographic_advance: bool,
     /// What of the document's environment the winner's value resolves against.
     environment: StyleEnvironment,
     /// What the winner's substitution read beyond the element's custom properties, as
@@ -2720,22 +2777,26 @@ fn reads_root_font(
 }
 
 /// Whether `value` resolves a length against a metric of the first available font of the element or
-/// its parent, by its `dependencies` where they are known.
+/// its parent, and whether it resolves one against the advance of the CJK water ideograph, by its
+/// `dependencies` where they are known.
 fn reads_font_metrics(
     value: Option<&StyleValueData>,
     dependencies: Option<crate::css::style_compute::ExternalValueDependencies>,
-) -> bool {
-    value.is_some_and(|value| {
-        dependencies
-            .unwrap_or_else(|| crate::css::style_compute::collect_external_value_dependencies(value))
-            .font_metric_relative_length
+) -> (bool, bool) {
+    value.map_or((false, false), |value| {
+        let dependencies =
+            dependencies.unwrap_or_else(|| crate::css::style_compute::collect_external_value_dependencies(value));
+        (
+            dependencies.font_metric_relative_length,
+            dependencies.ideographic_advance_relative_length,
+        )
     })
 }
 
 /// What of the document's environment `value` resolves against, by its `dependencies` where they
 /// are known: the used color scheme, through `light-dark()` or a system color, the device pixel
-/// ratio, through `image-set()`, and the axes of the viewport its viewport-relative lengths
-/// resolve against.
+/// ratio, through `image-set()`, the axes of the viewport its viewport-relative lengths resolve
+/// against, and the base URLs, through a `url()`.
 fn environment_reads(
     value: Option<&StyleValueData>,
     dependencies: Option<crate::css::style_compute::ExternalValueDependencies>,
@@ -2765,6 +2826,9 @@ fn dependency_environment_reads(
     if dependencies.viewport_axes & crate::css::style_compute::VIEWPORT_HEIGHT_AXIS != 0 {
         reads |= StyleEnvironment::VIEWPORT_HEIGHT;
     }
+    if dependencies.needs_document_base_url || dependencies.may_need_style_sheet_resource_context {
+        reads |= StyleEnvironment::BASE_URLS;
+    }
     reads
 }
 
@@ -2783,11 +2847,8 @@ fn property_environment_reads(property: u16) -> StyleEnvironment {
 }
 
 fn depends_on_element(dependencies: Option<crate::css::style_compute::ExternalValueDependencies>) -> bool {
-    dependencies.is_none_or(|dependencies| {
-        dependencies.uses_tree_counting_function
-            || dependencies.uses_random_function
-            || dependencies.container_relative_length_unit_mask != 0
-    })
+    dependencies
+        .is_none_or(|dependencies| dependencies.uses_tree_counting_function || dependencies.uses_random_function)
 }
 
 /// What the engine's cascade of an element holds below its winners, for a winner whose substitution
@@ -2855,7 +2916,7 @@ struct RolledBack {
 }
 
 /// The logical or physical counterpart of `property` in the element's resolved writing mode and direction.
-fn logical_counterpart(property: u16, writing_mode: u8, direction: u8) -> Option<u16> {
+pub(super) fn logical_counterpart(property: u16, writing_mode: u8, direction: u8) -> Option<u16> {
     use crate::css::style_compute::{
         LOGICAL_ALIAS_BIT, PHYSICAL_TO_LOGICAL_BIT, map_logical_alias_to_physical, map_physical_to_logical_alias,
         table_row_bits,
@@ -2900,7 +2961,7 @@ const PSEUDO_ELEMENT_ADJUSTMENT_FACTS: u32 = {
 /// The outermost shorthand a longhand pending substitution takes its part of, and the value that
 /// shorthand was written with. A shorthand nested in another, such as `border-width` in `border`,
 /// is itself pending the outer one.
-fn written_shorthand_of_pending(
+pub(super) fn written_shorthand_of_pending(
     shorthand: u16,
     value: &crate::css::style_value::RetainedStyleValueData,
 ) -> (u16, &crate::css::style_value::RetainedStyleValueData) {
@@ -2914,7 +2975,7 @@ fn written_shorthand_of_pending(
 }
 
 /// The longhand's part of a substituted shorthand value, as the cascade expands it.
-fn expanded_longhand_value(
+pub(super) fn expanded_longhand_value(
     shorthand: u16,
     property: u16,
     value: &crate::css::style_value::RetainedStyleValueData,

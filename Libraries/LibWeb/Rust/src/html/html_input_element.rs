@@ -17,14 +17,13 @@ use core::mem::offset_of;
 
 use libgc_api::Trace;
 
+use crate::css::state_invalidation::record_current_state;
+use crate::css::style::bridge::FfiStateFact;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
-use crate::dom::hooks;
-use crate::dom::hooks::FocusStep;
-use crate::dom::hooks::InputStep;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::layout_invalidation::set_needs_repaint;
 use crate::dom::node_class::NodeClassId;
@@ -32,6 +31,7 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::html::data_list_suggestions::close_data_list_suggestions;
 use crate::html::date_time_fields;
+use crate::html::focus::{FocusTrigger, last_focus_trigger};
 use crate::html::input_interaction::commit_changes_that_lost_focus;
 use crate::html::input_shadow_tree::ensure_text_node;
 use crate::html::input_state;
@@ -39,6 +39,7 @@ use crate::html::input_state::INPUT_FACT_HAS_DATE_PICKER;
 use crate::html::input_state::INPUT_FACT_HAS_SELECTABLE_TEXT;
 use crate::html::input_state::facts;
 use crate::html::input_state::type_state;
+use crate::html::pickers::close_picker_of_removed_input;
 use crate::html::radio_button_group::RadioButtonGroupMembership;
 use crate::html::radio_button_group::update_radio_button_group_registration_if_needed;
 use crate::html::text_control::SELECTION_DIRECTION_NONE;
@@ -124,12 +125,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, input: NodeRef) 
     update_radio_button_group_registration_if_needed(main_thread, input);
 
     // NB: Whether the placeholder shows can have changed while the element was inserted.
-    hooks::input_step(
-        main_thread,
-        input,
-        InputStep::InvalidateStyleAfterPlaceholderShownChange,
-        false,
-    );
+    record_current_state(main_thread, input, FfiStateFact::PlaceholderShown);
 }
 
 /// The removing steps of input elements.
@@ -140,7 +136,8 @@ pub(crate) fn removing_steps(
     _old_ancestor: NodeRef,
     _old_root: NodeRef,
 ) {
-    close_data_list_suggestions(main_thread, input);
+    close_data_list_suggestions(input);
+    close_picker_of_removed_input(input);
     update_radio_button_group_registration_if_needed(main_thread, input);
 }
 
@@ -164,8 +161,8 @@ pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, input: NodeRe
 
 fn did_receive_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
     let document = input.document();
-    let given_by_pointer = hooks::focus_step(main_thread, document, FocusStep::FocusWasGivenByPointer).0;
-    let given_by_keyboard = hooks::focus_step(main_thread, document, FocusStep::FocusWasGivenByKeyboard).0;
+    let given_by_pointer = last_focus_trigger(document) == FocusTrigger::Click;
+    let given_by_keyboard = last_focus_trigger(document) == FocusTrigger::Key;
     web_authentication_field_received_focus(main_thread, input, given_by_pointer || given_by_keyboard);
 
     let facts = facts(type_state(input));
@@ -196,7 +193,7 @@ fn did_receive_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
 }
 
 fn did_lose_focus(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    close_data_list_suggestions(main_thread, input);
+    close_data_list_suggestions(input);
     reveal_cursor_in_control_if_pending(main_thread, input);
     if facts(type_state(input)) & INPUT_FACT_HAS_DATE_PICKER != 0 {
         date_time_fields::focus_changed(main_thread, input, false, false);

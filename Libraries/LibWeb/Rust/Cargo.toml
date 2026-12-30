@@ -19,12 +19,14 @@ ak = { path = "../../../AK/Rust" }
 chardetng = "1.0.0"
 encoding_rs = "0.8.44"
 foldhash = "0.2"
-getrandom = "0.4"
 hashbrown = "0.17.1"
 indexmap = "2"
 libcompositing_rust = { path = "../../LibCompositing/Rust" }
 libgc_api = { path = "../../LibGC/RustAPI" }
+libcore_rust = { path = "../../LibCore/Rust" }
 libgfx_rust = { path = "../../LibGfx/Rust", default-features = false }
+libhttp_rust = { path = "../../LibHTTP/Rust" }
+libimagedecoderclient_rust = { path = "../../LibImageDecoderClient/Rust" }
 libipc_rust = { path = "../../LibIPC/Rust" }
 libjs_abi = { path = "../../LibJS/ABI" }
 libmedia_rust = { path = "../../LibMedia/Rust" }

@@ -5,6 +5,7 @@
  */
 
 use super::*;
+use crate::css::parser::grid_parser::is_custom_ident_placement;
 use crate::css::parser::value_parser::{ParseContext, ParseOutcome, parse_css_value};
 use crate::css::property_metadata::{longhands_for_shorthand, property_id};
 use crate::css::style_value::{GridTemplateAreaPayload, GridTrackSizeListPayload, ShorthandPayload, StyleValueBox};
@@ -68,8 +69,8 @@ mod tests {
                     "[start] '雪 雨' minmax(10px, 1fr) [end] / 1fr 2fr",
                     "[start] \"雪 雨\" minmax(10px, 1fr) [end] / 1fr 2fr",
                 ),
-                (property_id::ROTATE, "calc(1 + 1) 0 0 30deg", "x 30deg"),
-                (property_id::SCALE, "calc(1 + 1) calc(50%)", "2 0.5"),
+                (property_id::ROTATE, "calc(1 + 1) 0 0 30deg", "calc(2) 0 0 30deg"),
+                (property_id::SCALE, "calc(1 + 1) calc(50%)", "calc(2) calc(50%)"),
                 (
                     property_id::TRANSFORM,
                     "scale(0.00001%)",
@@ -283,6 +284,16 @@ fn write_background_position(sink: &mut TextSink, x: &StyleValueData, y: &StyleV
     write(sink, y, mode);
 }
 
+// https://drafts.csswg.org/css-grid-2/#placement-shorthands
+// NB: Omitting the end line copies a lone <custom-ident>. Every other start line implies auto.
+pub(super) fn can_omit_grid_line(start: &StyleValueData, end: &StyleValueData) -> bool {
+    if is_custom_ident_placement(start) {
+        start == end
+    } else {
+        matches!(end, StyleValueData::GridTrackPlacement(placement) if placement.kind == 0)
+    }
+}
+
 pub(super) fn serialize(
     sink: &mut TextSink,
     whole: &StyleValueData,
@@ -416,7 +427,11 @@ pub(super) fn serialize(
         property_id::BACKGROUND_POSITION => {
             let x = get(property_id::BACKGROUND_POSITION_X);
             let y = get(property_id::BACKGROUND_POSITION_Y);
-            let count = layer_count(x).max(layer_count(y));
+            // NB: Lists of different lengths repeat on their own, which the shorthand can't express.
+            let count = layer_count(x);
+            if layer_count(y) != count {
+                return;
+            }
             for index in 0..count {
                 if index != 0 {
                     sink.push_ascii(", ");
@@ -469,12 +484,19 @@ pub(super) fn serialize(
                     }
                 })
                 .collect::<Vec<_>>();
+            // NB: A computed background has the layers of its background-image, whatever the other lists hold.
             let count = values
                 .iter()
-                .take(ids.len() - usize::from(background))
+                .take(if background && mode.is_resolved() {
+                    1
+                } else {
+                    ids.len() - usize::from(background)
+                })
                 .map(|value| layer_count(value))
                 .max()
                 .unwrap_or(1);
+            // NB: The lists of a computed background can be longer than its one layer.
+            let value_is_whole = count == 1 && !(background && mode.is_resolved());
             let initials = ids.iter().map(|id| text(&initial(*id), mode)).collect::<Vec<_>>();
             for entry in 0..count {
                 if entry != 0 {
@@ -482,7 +504,7 @@ pub(super) fn serialize(
                 }
                 let texts = values
                     .iter()
-                    .map(|value| text(if count == 1 { value } else { layer(value, entry) }, mode))
+                    .map(|value| text(if value_is_whole { value } else { layer(value, entry) }, mode))
                     .collect::<Vec<_>>();
                 if background && mode.is_resolved() {
                     // NB: Computed backgrounds include every component, with the color on the last layer, in the
@@ -753,42 +775,30 @@ pub(super) fn serialize(
             write(sink, get(property_id::FONT_FAMILY), mode);
         }
         property_id::GRID_AREA => {
-            let mut values = [
+            let values = [
                 get(property_id::GRID_ROW_START),
                 get(property_id::GRID_COLUMN_START),
                 get(property_id::GRID_ROW_END),
                 get(property_id::GRID_COLUMN_END),
             ];
-            let auto = |value: &StyleValueData| matches!(value, StyleValueData::GridTrackPlacement(placement) if placement.kind == 0);
-            let ident = |value: &StyleValueData| matches!(value, StyleValueData::CustomIdent { .. });
-            if auto(values[3]) && ident(values[1]) {
-                values[3] = values[1];
-            }
-            if auto(values[1]) && ident(values[0]) {
-                values = [values[0]; 4];
-            }
-            if auto(values[2]) && ident(values[0]) {
-                values[2] = values[0];
-            }
-            let count = if values.iter().all(|value| *value == values[0]) {
-                1
-            } else if values[0] == values[2] && values[1] == values[3] {
-                2
-            } else if values[1] == values[3] {
-                if auto(values[2]) {
-                    if auto(values[1]) { 1 } else { 2 }
-                } else {
-                    3
-                }
-            } else {
-                4
+            // https://drafts.csswg.org/css-grid-2/#propdef-grid-area
+            // When grid-column-end is omitted, if grid-column-start is a <custom-ident>, grid-column-end is set to
+            // that <custom-ident>; otherwise, it is set to auto.
+            // When grid-row-end is omitted, if grid-row-start is a <custom-ident>, grid-row-end is set to that
+            // <custom-ident>; otherwise, it is set to auto.
+            // When grid-column-start is omitted, if grid-row-start is a <custom-ident>, all four longhands are set to
+            // that value. Otherwise, it is set to auto.
+            let is_value_when_omitted = |index: usize| {
+                let start = values[index.saturating_sub(2)];
+                can_omit_grid_line(start, values[index])
             };
-            for (index, value) in values[..count].iter().enumerate() {
-                if index != 0 {
-                    sink.push_ascii(" / ");
-                }
+            let count = (1..values.len())
+                .rev()
+                .find(|index| !is_value_when_omitted(*index))
+                .map_or(1, |index| index + 1);
+            sink.push_separated(values[..count].iter(), " / ", |sink, value| {
                 write(sink, value, mode);
-            }
+            });
         }
         property_id::GRID | property_id::GRID_TEMPLATE => {
             use crate::css::style_value::GridTrackEntryKind;

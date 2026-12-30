@@ -35,9 +35,7 @@
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/Node.h>
-#include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
@@ -65,6 +63,7 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
 #include <LibWeb/WebDriver/Actions.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
@@ -74,6 +73,7 @@
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/WebDriver/Input.h>
 #include <LibWebCommon/WebView/Debugger.h>
+#include <LibWebCommon/WebView/PageTitle.h>
 #include <LibWebCommon/WebView/ZoomLevel.h>
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/DevToolsIndexedDB.h>
@@ -490,14 +490,14 @@ void PageClient::navigate_to_a_fragment(Web::HTML::CrossProcessId navigable_id, 
     navigable->navigate_to_a_fragment(url, history_handling, user_involvement, nullptr, {}, move(navigation_id), nullptr, {});
 }
 
-void PageClient::navigate_to_a_javascript_url(Web::HTML::CrossProcessId navigable_id, URL::URL const& url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, Web::HTML::NavigationSourceSnapshot const& source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
+void PageClient::navigate_to_a_javascript_url(Web::HTML::CrossProcessId navigable_id, Web::HTML::JavaScriptURLTarget const& target, URL::URL const& url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, Web::HTML::NavigationSourceSnapshot const& source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
 {
     auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(navigable_id).ptr());
     if (!navigable) {
         navigation_population_failed(navigable_id, navigation_id, Web::HTML::ResponseBodyAdopted::No);
         return;
     }
-    navigable->navigate_to_a_javascript_url_from_ui_process(url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
+    navigable->navigate_to_a_javascript_url_from_ui_process(target, url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
 }
 
 void PageClient::page_did_change_hosted_navigable_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::HostedNavigableState const& state)
@@ -553,6 +553,8 @@ Gfx::Palette PageClient::palette() const
 void PageClient::set_palette_impl(Gfx::PaletteImpl& impl)
 {
     m_palette_impl = impl;
+    // NB: The UI process falls back to the color of the system canvas when its theme changes.
+    m_last_reported_background_color.clear();
     page().invalidate_style_for_preference_change();
     // NB: Painting reads the palette's selection colors, which no style depends on.
     for (auto const& navigable : page().hosted_navigables()) {
@@ -564,6 +566,10 @@ void PageClient::set_palette_impl(Gfx::PaletteImpl& impl)
 
 void PageClient::set_preferred_color_scheme(Web::CSS::PreferredColorScheme color_scheme)
 {
+    // NB: The UI process falls back to the color of the system canvas when it sends this.
+    m_last_reported_background_color.clear();
+    if (m_preferred_color_scheme == color_scheme)
+        return;
     m_preferred_color_scheme = color_scheme;
     page().invalidate_style_for_preference_change();
 }
@@ -588,12 +594,16 @@ void PageClient::set_screen_shows_high_dynamic_range(bool screen_shows_high_dyna
 
 void PageClient::set_preferred_contrast(Web::CSS::PreferredContrast contrast)
 {
+    if (m_preferred_contrast == contrast)
+        return;
     m_preferred_contrast = contrast;
     page().invalidate_style_for_preference_change();
 }
 
 void PageClient::set_preferred_motion(Web::CSS::PreferredMotion motion)
 {
+    if (m_preferred_motion == motion)
+        return;
     m_preferred_motion = motion;
     page().invalidate_style_for_preference_change();
 }
@@ -726,7 +736,7 @@ void PageClient::set_viewport(Web::DevicePixelSize const& size, double device_pi
     // remote. The page takes the viewport again once it displays the tab anew.
     if (page().has_local_traversable()) {
         if (invalidate == Web::InvalidateDisplayList::No)
-            page().local_traversable()->set_viewport_size_after_rendering_update_in_flight(page().device_to_css_size(size));
+            page().local_traversable()->set_viewport_size_for_next_frame(page().device_to_css_size(size));
         else
             page().local_traversable()->set_viewport_size(page().device_to_css_size(size), invalidate);
     }
@@ -740,12 +750,14 @@ void PageClient::set_viewport(Web::DevicePixelSize const& size, double device_pi
 // at and their compositor contexts present at. The local roots take theirs from the UI process or the pages around them.
 void PageClient::device_pixels_per_css_pixel_did_change()
 {
+    auto changes = Web::DOM::StyleEnvironmentChange::DevicePixelRatio | Web::DOM::StyleEnvironmentChange::MediaFeatures;
     for (auto const& navigable : page().hosted_navigables()) {
         if (!navigable->is_local_root())
             navigable->set_viewport_size(navigable->viewport_rect().size(), Web::InvalidateDisplayList::PaintCommandsAndHitTestList);
         if (auto document = navigable->active_document())
-            document->record_style_environment_change(Web::DOM::StyleEnvironmentChange::DevicePixelRatio | Web::DOM::StyleEnvironmentChange::MediaFeatures);
+            document->record_style_environment_change(changes);
     }
+    Web::SVG::redraw_svg_images_for_environment_change(page(), changes);
     request_frame();
 }
 
@@ -1164,7 +1176,7 @@ void PageClient::set_maximum_frames_per_second(double maximum_frames_per_second)
 
 void PageClient::page_did_change_title(Utf16String const& title)
 {
-    client().async_did_change_title(m_id, title);
+    client().async_did_change_title(m_id, WebView::truncate_page_title(title));
 }
 
 void PageClient::page_did_update_editing_history_state(bool can_undo, bool can_redo)
@@ -1423,14 +1435,16 @@ void PageClient::publish_accessibility_tree(bool whole_tree_requested)
     };
 
     // The UI has the tree of the document it was last sent, which is not this one's when the page shows another.
-    auto change = document->build_accessibility_tree_change(whole_tree_requested || m_last_accessibility_publish_document_id != document->unique_id());
+    auto change = document->build_accessibility_tree_change(whole_tree_requested || m_must_publish_whole_accessibility_tree || m_last_accessibility_publish_document_id != document->unique_id());
     if (change.is_whole_tree) {
         auto tree = WebView::EncodedAccessibilityTree::encode(change.nodes);
         change.nodes = {};
         if (tree.is_error()) {
             dbgln("Unable to encode the accessibility tree: {}", tree.error());
+            m_must_publish_whole_accessibility_tree = true;
             return;
         }
+        m_must_publish_whole_accessibility_tree = false;
         client().async_did_get_accessibility_tree(m_id, ++m_accessibility_tree_sequence, tree.release_value());
         return;
     }
@@ -1487,10 +1501,10 @@ Optional<URL::URL> PageClient::generate_text_fragment_url(u64 generation_id)
     return document->generate_text_fragment_url(**range, document->url());
 }
 
-void PageClient::page_did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, GC::Ptr<Web::DOM::Range> selected_text_range)
+void PageClient::page_did_request_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, GC::Ptr<Web::DOM::Range> selected_text_range, String extension_options)
 {
     auto text_fragment_generation_id = prepare_text_fragment_generation(selected_text_range);
-    client().async_did_request_context_menu(m_id, local_root_id, navigable_id, page().css_to_device_point(content_position).to_type<int>(), for_input_events_target, move(misspelled_word), text_fragment_generation_id);
+    client().async_did_request_context_menu(m_id, local_root_id, navigable_id, page().css_to_device_point(content_position).to_type<int>(), for_input_events_target, move(misspelled_word), text_fragment_generation_id, move(extension_options));
 }
 
 void PageClient::page_did_request_spelling_menu_action_for_testing(Web::SpellingMenuActionForTesting action, u32 guess_index)
@@ -1498,20 +1512,20 @@ void PageClient::page_did_request_spelling_menu_action_for_testing(Web::Spelling
     client().async_did_request_spelling_menu_action_for_testing(m_id, action, guess_index);
 }
 
-void PageClient::page_did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString const& target, unsigned modifiers, GC::Ptr<Web::DOM::Range> selected_text_range, Optional<ByteString> download_filename)
+void PageClient::page_did_request_link_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, String link_text, unsigned modifiers, Utf16String selected_text, GC::Ptr<Web::DOM::Range> selected_text_range, Optional<ByteString> download_filename, String extension_options)
 {
     auto text_fragment_generation_id = prepare_text_fragment_generation(selected_text_range);
-    client().async_did_request_link_context_menu(m_id, local_root_id, navigable_id, page().css_to_device_point(content_position).to_type<int>(), move(navigation), target, modifiers, text_fragment_generation_id, move(download_filename));
+    client().async_did_request_link_context_menu(m_id, local_root_id, navigable_id, page().css_to_device_point(content_position).to_type<int>(), move(navigation), move(link_text), modifiers, move(selected_text), text_fragment_generation_id, move(download_filename), move(extension_options));
 }
 
-void PageClient::page_did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString const& target, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings const& request_settings)
+void PageClient::page_did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, String link_text, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings const& request_settings, String extension_options)
 {
-    client().async_did_request_image_context_menu(m_id, local_root_id, navigable_id, page().css_to_device_point(content_position).to_type<int>(), move(navigation), target, modifiers, image_can_be_copied, move(link_navigation), move(link_download_filename), move(image_mime_type), request_settings);
+    client().async_did_request_image_context_menu(m_id, local_root_id, navigable_id, page().css_to_device_point(content_position).to_type<int>(), move(navigation), move(link_text), modifiers, image_can_be_copied, move(link_navigation), move(link_download_filename), move(image_mime_type), request_settings, move(extension_options));
 }
 
-void PageClient::page_did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint content_position, ByteString const& target, unsigned modifiers, Web::Page::MediaContextMenu const& menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings const& request_settings)
+void PageClient::page_did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Web::CSSPixelPoint content_position, ByteString const& target, unsigned modifiers, Web::Page::MediaContextMenu const& menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings const& request_settings, String extension_options)
 {
-    client().async_did_request_media_context_menu(m_id, local_root_id, navigable_id, page().css_to_device_point(content_position).to_type<int>(), target, modifiers, menu, move(navigation), request_settings);
+    client().async_did_request_media_context_menu(m_id, local_root_id, navigable_id, page().css_to_device_point(content_position).to_type<int>(), target, modifiers, menu, move(navigation), request_settings, move(extension_options));
 }
 
 void PageClient::set_geolocation_emulated_position(WebView::GeolocationPositionData const& position, Optional<u16> error_code)
@@ -1955,9 +1969,9 @@ void PageClient::page_did_request_set_prompt_text(Utf16String const& text)
     client().async_did_request_set_prompt_text(m_id, text);
 }
 
-void PageClient::color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state)
+void PageClient::color_picker_update(u64 request_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state)
 {
-    page().color_picker_update(picked_color, state);
+    page().color_picker_update(request_id, picked_color, state);
 }
 
 void PageClient::toggle_media_play_state()
@@ -2008,7 +2022,7 @@ void PageClient::page_did_receive_document_cookie_version_buffer(Core::Anonymous
 void PageClient::page_did_request_document_cookie_version_index(Web::HTML::EnvironmentSettingsObject const& environment, Web::UniqueNodeID document_id, String const& domain)
 {
     // FIXME: Support transferring DistinctNumeric over IPC.
-    client().async_did_request_document_cookie_version_index(m_id, environment.id, document_id.value(), domain);
+    client().async_did_request_document_cookie_version_index(m_id, environment.id(), document_id.value(), domain);
 }
 
 void PageClient::page_did_receive_document_cookie_version_index(Web::UniqueNodeID document_id, Core::SharedVersionIndex document_index)
@@ -2096,7 +2110,7 @@ void PageClient::page_did_request_clear_storage_for_testing(Web::StorageAPI::Sto
     // Synchronous, so the browser has relayed the change before the page reads again; the mirror applies it once this
     // task yields, like any other change made elsewhere.
     if (auto* test_connection = client().test_connection())
-        test_connection->did_request_clear_storage_for_testing(m_id, storage_endpoint, environment.id);
+        test_connection->did_request_clear_storage_for_testing(m_id, storage_endpoint, environment.id());
 }
 
 ByteString PageClient::page_did_request_media_device_salt(Web::HTML::EnvironmentId const& environment_id)
@@ -2197,11 +2211,6 @@ void PageClient::page_did_post_message_to_service_worker(Web::ServiceWorker::Ser
     client().async_did_post_message_to_service_worker(m_id, source, service_worker_id, move(message));
 }
 
-void PageClient::page_did_update_resource_count(i32 count_waiting)
-{
-    client().async_did_update_resource_count(m_id, count_waiting);
-}
-
 PageClient::NewWebViewResult PageClient::page_did_request_new_web_view(Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String const& name, Web::HTML::TokenizedFeature::NoOpener no_opener, Optional<URL::URL> current_document_base_url)
 {
     // FIXME: Create an abstraction to let this WebContent process know about a new process we create?
@@ -2238,6 +2247,7 @@ void PageClient::page_did_close()
     client().async_did_close_browsing_context(m_id);
     m_requests.cancel_all();
     m_geolocation_request.cancel_all();
+    m_picker_request.cancel_all();
     m_select_dropdown_request.cancel_all();
 
     page().drop_retired_page_compositor_context();
@@ -2399,7 +2409,7 @@ Vector<bool> PageClient::page_did_request_tab_audibility_transitions_for_testing
 void PageClient::page_did_spoof_document_origin_for_testing(Web::HTML::EnvironmentSettingsObject const& environment, URL::Origin const& origin)
 {
     if (auto* test_connection = client().test_connection())
-        test_connection->did_spoof_document_origin_for_testing(m_id, environment.id, origin);
+        test_connection->did_spoof_document_origin_for_testing(m_id, environment.id(), origin);
 }
 
 void PageClient::send_bad_ipc_message_for_testing(StringView kind, URL::URL const& active_document_url)
@@ -2445,6 +2455,14 @@ void PageClient::request_extension_resource(URL::URL const& url, StringView meth
     }));
 }
 
+Optional<Web::PageClient::ExtensionFrameInfo> PageClient::page_did_request_extension_frame_info(Web::HTML::CrossProcessId navigable_id)
+{
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestExtensionFrameInfo>(m_id, navigable_id);
+    if (!response || !response->frame_id().has_value())
+        return {};
+    return ExtensionFrameInfo { *response->frame_id(), response->document_id() };
+}
+
 void PageClient::page_did_send_extension_api_request(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, String namespace_name, String function_name, String arguments_json, IPC::ReplyScope& scope, Function<void(Optional<String> error, Optional<String> result_json)> on_reply)
 {
     client().async_did_send_extension_api_request(m_id, document_id, move(content_script_extension_uuid), move(namespace_name), move(function_name), move(arguments_json), scope.track([on_reply = move(on_reply)](IPC::ReplyOr<Messages::WebContentClient::DidSendExtensionApiRequestResponse> response) {
@@ -2483,7 +2501,7 @@ void PageClient::request_file_for_webdriver(u64 command_id, Web::FileRequest fil
 
 Web::FileSystem::Response PageClient::page_did_request_file_system_operation(Web::HTML::EnvironmentSettingsObject const& environment, Web::FileSystem::Request const& request)
 {
-    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestFileSystemOperation>(m_id, environment.id, request);
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestFileSystemOperation>(m_id, environment.id(), request);
     if (!response)
         return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
     return response->take_response();
@@ -2491,7 +2509,7 @@ Web::FileSystem::Response PageClient::page_did_request_file_system_operation(Web
 
 Optional<Web::FileAPI::AddedBlobURLEntry> PageClient::page_did_add_blob_url_entry(Web::HTML::EnvironmentSettingsObject const& environment, Web::FileAPI::SerializedBlobURLEntry const& entry)
 {
-    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidAddBlobUrlEntry>(m_id, environment.id, entry);
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidAddBlobUrlEntry>(m_id, environment.id(), entry);
     if (!response) {
         dbgln("WebContent client disconnected during DidAddBlobUrlEntry");
         return {};
@@ -2503,7 +2521,7 @@ Optional<Web::FileAPI::AddedBlobURLEntry> PageClient::page_did_add_blob_url_entr
 
 void PageClient::page_did_remove_blob_url_entries(Web::HTML::EnvironmentSettingsObject const& environment, Vector<Utf16String> const& urls)
 {
-    if (!client().send_sync_but_allow_failure<Messages::WebContentClient::DidRemoveBlobUrlEntries>(m_id, environment.id, urls))
+    if (!client().send_sync_but_allow_failure<Messages::WebContentClient::DidRemoveBlobUrlEntries>(m_id, environment.id(), urls))
         dbgln("WebContent client disconnected during DidRemoveBlobUrlEntries");
 }
 
@@ -2522,23 +2540,39 @@ Optional<Web::FileAPI::SerializedBlobURLEntry> PageClient::page_did_request_blob
     return response->take_entry();
 }
 
-void PageClient::page_did_request_color_picker(Color current_color)
+Optional<URL::Origin> PageClient::page_did_request_blob_url_entry_origin(Utf16String const& url)
 {
-    client().async_did_request_color_picker(m_id, current_color);
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestBlobUrlEntryOrigin>(url);
+    if (!response) {
+        dbgln("WebContent client disconnected during DidRequestBlobUrlEntryOrigin");
+        return {};
+    }
+    return response->take_origin();
+}
+
+void PageClient::page_did_request_color_picker(u64 request_id, Color current_color)
+{
+    client().async_did_request_color_picker(m_id, request_id, current_color);
 }
 
 void PageClient::page_did_request_date_picker(Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, GC::Ref<GC::Function<void(Optional<Utf16String>)>> callback)
 {
-    client().async_did_request_date_picker(m_id, move(input_type), move(value), move(minimum), move(maximum), m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<Optional<Utf16String>> reply) {
+    client().async_did_request_date_picker(m_id, move(input_type), move(value), move(minimum), move(maximum), m_picker_request.track([callback = GC::Root { callback }](IPC::ReplyOr<Optional<Utf16String>> reply) {
         callback->function()(reply.is_error() ? Optional<Utf16String> {} : reply.release_value());
     }));
 }
 
 void PageClient::page_did_request_file_picker(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files, GC::Ref<GC::Function<void(Vector<Web::HTML::SelectedFile>)>> callback)
 {
-    client().async_did_request_file_picker(m_id, accepted_file_types, allow_multiple_files, m_requests.track([callback = GC::Root { callback }](IPC::ReplyOr<Vector<Web::HTML::SelectedFile>> reply) {
+    client().async_did_request_file_picker(m_id, accepted_file_types, allow_multiple_files, m_picker_request.track([callback = GC::Root { callback }](IPC::ReplyOr<Vector<Web::HTML::SelectedFile>> reply) {
         callback->function()(reply.is_error() ? Vector<Web::HTML::SelectedFile> {} : reply.release_value());
     }));
+}
+
+void PageClient::page_did_withdraw_picker()
+{
+    client().async_did_withdraw_color_picker(m_id);
+    m_picker_request.cancel_all();
 }
 
 void PageClient::page_did_show_validation_message(Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint position, Utf16String message)
@@ -2571,6 +2605,10 @@ void PageClient::page_did_change_theme_color(Gfx::Color color)
 
 void PageClient::page_did_change_background_color(Gfx::Color color)
 {
+    // NB: Every recording of a display list reports the color, also those of an animation that never changes it.
+    if (m_last_reported_background_color == color)
+        return;
+    m_last_reported_background_color = color;
     client().async_did_change_background_color(m_id, color);
 }
 
@@ -2803,39 +2841,9 @@ void PageClient::close_worker_agent(Web::HTML::WorkerAgentId agent_id, Web::HTML
     client().async_close_worker_agent(m_id, agent_id, owner_token);
 }
 
-void PageClient::page_did_mutate_dom(Utf16FlyString const& type, Web::DOM::Node const& target, Web::DOM::NodeList& added_nodes, Web::DOM::NodeList& removed_nodes, GC::Ptr<Web::DOM::Node>, GC::Ptr<Web::DOM::Node>, Optional<Utf16FlyString> const& attribute_name)
+void PageClient::page_did_mutate_dom(Web::DOM::Node const& target, WebView::Mutation::Type mutation)
 {
-    Optional<WebView::Mutation::Type> mutation;
-
-    if (type == Web::DOM::MutationType::attributes) {
-        VERIFY(attribute_name.has_value());
-
-        auto const& element = as<Web::DOM::Element>(target);
-        mutation = WebView::AttributeMutation {
-            *attribute_name,
-            element.attribute(*attribute_name)
-        };
-    } else if (type == Web::DOM::MutationType::characterData) {
-        auto const& character_data = as<Web::DOM::CharacterData>(target);
-        mutation = WebView::CharacterDataMutation { Web::DOM::data_of(character_data).to_utf8_but_should_be_ported_to_utf16() };
-    } else if (type == Web::DOM::MutationType::childList) {
-        Vector<Web::UniqueNodeID> added;
-        added.ensure_capacity(added_nodes.length());
-
-        Vector<Web::UniqueNodeID> removed;
-        removed.ensure_capacity(removed_nodes.length());
-
-        for (auto i = 0u; i < added_nodes.length(); ++i)
-            added.unchecked_append(added_nodes.item(i)->unique_id());
-        for (auto i = 0u; i < removed_nodes.length(); ++i)
-            removed.unchecked_append(removed_nodes.item(i)->unique_id());
-
-        mutation = WebView::ChildListMutation { move(added), move(removed), target.child_count() };
-    } else {
-        VERIFY_NOT_REACHED();
-    }
-
-    auto mutation_message = WebView::Mutation { type.to_utf16_string().to_utf8(), target.unique_id(), {}, mutation.release_value() };
+    WebView::Mutation mutation_message { target.unique_id(), {}, move(mutation) };
     if (m_pending_dom_mutations.is_empty() && layout_read_by_serialization_is_up_to_date(target)) {
         send_dom_mutation(target, move(mutation_message));
         return;
@@ -3253,7 +3261,7 @@ void PageClient::queue_screenshot_task(Compositing::ScreenshotRequestId request_
 
 void PageClient::page_did_cancel_screenshot(Compositing::ScreenshotRequestId request_id)
 {
-    client().async_did_cancel_screenshot(m_id, request_id);
+    client().async_did_cancel_screenshot(request_id);
 }
 
 }

@@ -30,6 +30,7 @@ AutocompleteSuggestion row(AutocompleteSuggestionSource source, StringView text)
         .highlight_input = {},
         .can_be_automatically_selected = true,
         .can_be_inline_completed = source == AutocompleteSuggestionSource::History || source == AutocompleteSuggestionSource::WebUI,
+        .extension_load_serial = {},
     };
 }
 
@@ -50,6 +51,7 @@ AutocompleteSuggestion non_automatic_history_row(StringView url, StringView titl
         .favicon_png = {},
         .highlight_input = {},
         .can_be_automatically_selected = false,
+        .extension_load_serial = {},
     };
 }
 
@@ -90,6 +92,13 @@ public:
         ++cancel_count;
     }
 
+    virtual bool accept_extension_input(String const& text, Optional<u64> load_serial, u64) override
+    {
+        return on_accept_extension_input ? on_accept_extension_input(text, load_serial) : false;
+    }
+
+    virtual bool extension_input_needs_refresh() const override { return extension_input_invalidated; }
+
     virtual void record_engagement(WebView::OmniboxEngagement engagement) override
     {
         engagements.append(move(engagement));
@@ -116,6 +125,8 @@ public:
     }
 
     Function<void()> after_delivery;
+    Function<bool(String const&, Optional<u64>)> on_accept_extension_input;
+    bool extension_input_invalidated { false };
 
     Vector<String> queries;
     Vector<WebView::AutocompleteQueryID> query_ids;
@@ -1380,6 +1391,37 @@ TEST_CASE(rows_held_while_suspended_show_on_resuming)
     EXPECT(harness.omnibox.is_popup_visible());
 }
 
+TEST_CASE(extension_rows_refresh_only_after_owner_is_lost)
+{
+    Harness harness;
+    harness.begin_editing();
+    harness.press_key('b');
+
+    auto typed = row(AutocompleteSuggestionSource::Extension, "b"sv);
+    typed.extension_load_serial = 42;
+    auto old = row(AutocompleteSuggestionSource::Extension, "b old"sv);
+    old.extension_suggestion_id = 1;
+    harness.provider->deliver({ typed, old });
+    EXPECT(harness.omnibox.select_next_suggestion());
+
+    harness.omnibox.set_suspended(true);
+    auto queries_before_resuming = harness.provider->queries.size();
+    harness.omnibox.set_suspended(false);
+    EXPECT_EQ(harness.provider->queries.size(), queries_before_resuming);
+    EXPECT_EQ(harness.omnibox.selected_suggestion(), 1u);
+
+    harness.omnibox.set_suspended(true);
+    harness.provider->extension_input_invalidated = true;
+    harness.omnibox.set_suspended(false);
+    EXPECT_EQ(harness.provider->queries.size(), queries_before_resuming + 1);
+
+    auto fresh = row(AutocompleteSuggestionSource::Extension, "b fresh"sv);
+    fresh.extension_suggestion_id = 2;
+    harness.provider->deliver({ typed, fresh });
+    EXPECT_EQ(harness.omnibox.suggestions().size(), 2u);
+    EXPECT_EQ(harness.omnibox.suggestions()[1].extension_suggestion_id, 2u);
+}
+
 TEST_CASE(refreshed_rows_held_while_suspended_keep_the_chosen_row)
 {
     Harness harness;
@@ -1731,7 +1773,7 @@ struct ScenarioProfile {
     Vector<WebView::HistoryEntry> history;
     Vector<WebView::AutocompleteBookmark> bookmarks;
     Vector<WebView::StoredOmniboxEngagement> engagements;
-    Optional<WebView::SearchEngine> search_engine { WebView::builtin_search_engines().first() };
+    Optional<WebView::SearchEngine> search_engine { { "Bing"_string, "https://www.bing.com/search?q=%s"_string } };
 
     void visit(StringView url, StringView title, i64 direct_visit_count, bool has_favicon = true)
     {
@@ -2105,10 +2147,34 @@ TEST_CASE(scenario_typed_text_that_looks_like_an_address_also_offers_a_search)
 
     // The search goes to the search engine, though its text reads as an address.
     auto const& search_engine = scenario.profile.search_engine;
-    auto search_url = WebView::url_for_omnibox_destination("setup.py"sv, WebView::OmniboxDestinationKind::Search, search_engine, WebView::AppendTLD::No);
-    EXPECT(search_url.has_value() && search_url->serialize() == search_engine->format_search_query_for_navigation("setup.py"sv));
-    auto address_url = WebView::url_for_omnibox_destination("setup.py"sv, WebView::OmniboxDestinationKind::URL, search_engine, WebView::AppendTLD::No);
-    EXPECT(address_url.has_value() && address_url->serialize() == "https://setup.py/"sv);
+    auto search = WebView::resolve_omnibox_destination("setup.py"sv, WebView::OmniboxDestinationKind::Search, search_engine, WebView::AppendTLD::No);
+    EXPECT_EQ(search.get<WebView::OmniboxSearch>().url.serialize(), search_engine->format_search_query_for_navigation("setup.py"sv));
+    auto address = WebView::resolve_omnibox_destination("setup.py"sv, WebView::OmniboxDestinationKind::URL, search_engine, WebView::AppendTLD::No);
+    EXPECT_EQ(address.get<WebView::OmniboxNavigation>().url.serialize(), "https://setup.py/"sv);
+}
+
+TEST_CASE(destination_of_committed_text)
+{
+    using WebView::AppendTLD;
+    using WebView::OmniboxDestinationKind;
+    WebView::SearchEngine engine { "Example"_string, "https://search.example/?q=%s"_string };
+
+    auto resolve = [](StringView text, OmniboxDestinationKind kind, Optional<WebView::SearchEngine> const& search_engine, AppendTLD append_tld) {
+        auto destination = WebView::resolve_omnibox_destination(text, kind, search_engine, append_tld);
+        return destination.visit(
+            [](WebView::OmniboxNavigation const& navigation) { return ByteString::formatted("navigate {}", navigation.url); },
+            [](WebView::OmniboxSearch const& search) { return ByteString::formatted("search {}", search.url); },
+            [](WebView::OmniboxExternalURL const& external) { return ByteString::formatted("open {}, or {}", external.url, external.fallback_search_url); },
+            [](Empty) { return ByteString { "nothing" }; });
+    };
+
+    EXPECT_EQ(resolve("panda"sv, OmniboxDestinationKind::Search, engine, AppendTLD::No), "search https://search.example/?q=panda"sv);
+    EXPECT_EQ(resolve("panda"sv, OmniboxDestinationKind::Search, engine, AppendTLD::Yes), "navigate https://panda.com/"sv);
+    EXPECT_EQ(resolve("panda"sv, OmniboxDestinationKind::Search, {}, AppendTLD::Yes), "navigate https://panda.com/"sv);
+    EXPECT_EQ(resolve("panda"sv, OmniboxDestinationKind::Search, {}, AppendTLD::No), "navigate about:settings#search"sv);
+    EXPECT_EQ(resolve("tel:123"sv, OmniboxDestinationKind::URL, engine, AppendTLD::No), "open tel:123, or https://search.example/?q=tel%3A123"sv);
+    EXPECT_EQ(resolve("tel:123"sv, OmniboxDestinationKind::URL, {}, AppendTLD::No), "open tel:123, or None"sv);
+    EXPECT_EQ(resolve("tel:123"sv, OmniboxDestinationKind::Search, engine, AppendTLD::No), "search https://search.example/?q=tel%3A123"sv);
 }
 
 TEST_CASE(scenario_a_typed_address_and_the_same_remote_phrase_offer_one_search)
@@ -2265,6 +2331,62 @@ TEST_CASE(escape_closes_a_popup_that_shows_older_rows)
     EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::ClosedPopup);
     EXPECT(!harness.shown_popup.is_visible);
     EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::EndEditing);
+}
+
+TEST_CASE(retained_extension_row_keeps_its_load_identity)
+{
+    Harness harness;
+    Optional<u64> accepted_load_serial;
+    harness.provider->on_accept_extension_input = [&](String const&, Optional<u64> load_serial) {
+        accepted_load_serial = load_serial;
+        return true;
+    };
+    harness.begin_editing("books"sv);
+    harness.press_key(' ');
+    auto suggestion = row(AutocompleteSuggestionSource::Extension, "books "sv);
+    suggestion.is_verbatim = true;
+    suggestion.extension_load_serial = 42;
+    harness.provider->deliver({ move(suggestion) });
+
+    EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::ClosedPopup);
+    EXPECT(harness.omnibox.select_next_suggestion());
+    harness.omnibox.suggestion_clicked(0);
+    EXPECT_EQ(accepted_load_serial, 42u);
+    EXPECT(harness.commits.is_empty());
+}
+
+TEST_CASE(escape_then_return_keeps_the_extension_that_claimed_the_text)
+{
+    Harness harness;
+    size_t accepted_count = 0;
+    String accepted_text;
+    Optional<u64> accepted_load_serial;
+    harness.provider->on_accept_extension_input = [&](String const& text, Optional<u64> load_serial) {
+        ++accepted_count;
+        accepted_text = text;
+        accepted_load_serial = load_serial;
+        return true;
+    };
+    harness.begin_editing("books"sv);
+    harness.press_key(' ');
+    auto suggestion = row(AutocompleteSuggestionSource::Extension, "books "sv);
+    suggestion.is_verbatim = true;
+    suggestion.extension_load_serial = 42;
+    harness.provider->deliver({ move(suggestion) });
+
+    EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::ClosedPopup);
+    harness.omnibox.return_pressed();
+    EXPECT_EQ(accepted_count, 1u);
+    EXPECT_EQ(accepted_text, "books "sv);
+    EXPECT_EQ(accepted_load_serial, 42u);
+    EXPECT(harness.commits.is_empty());
+
+    harness.press_key('x');
+    harness.omnibox.return_pressed();
+    EXPECT_EQ(accepted_count, 2u);
+    EXPECT_EQ(accepted_text, "books x"sv);
+    EXPECT(!accepted_load_serial.has_value());
+    EXPECT(harness.commits.is_empty());
 }
 
 TEST_CASE(completion_and_preview_show_the_decoded_address)

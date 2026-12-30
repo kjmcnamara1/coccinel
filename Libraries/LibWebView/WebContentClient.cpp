@@ -11,6 +11,7 @@
 #include <AK/WeakPtr.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Platform/ProcessPriority.h>
 #include <LibCore/Process.h>
 #include <LibCore/Timer.h>
 #include <LibDevTools/StorageHelpers.h>
@@ -25,13 +26,13 @@
 #include <LibWebCommon/WebDriver/Error.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/AudioServerControlClient.h>
-#include <LibWebView/AuthenticatorManager.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CameraServerControlClient.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
+#include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
@@ -39,7 +40,9 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -53,8 +56,10 @@
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/PageHost.h>
+#include <LibWebView/Passkeys.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
+#include <LibWebView/ProcessResponsiveness.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ScreenCaptureServerControlClient.h>
@@ -155,8 +160,10 @@ bool WebContentClient::has_hosted_only_tabs_like(CanonicalDocument const& docume
         && m_hosted_tabs_are_origin_keyed == document.relevant_global_object().agent().agent_cluster_is_origin_keyed();
 }
 
-bool WebContentClient::has_hosted_only_tabs_unlike(CanonicalDocument const& document) const
+bool WebContentClient::has_hosted_documents_unlike(CanonicalDocument const& document) const
 {
+    if (m_has_hosted_more_than_tabs_of_one_origin)
+        return true;
     // NB: The user may want no tabs to share a process, which makes every other tab unlike the tabs of a process.
     if (Application::the().tab_processes() == TabProcesses::PerTab)
         return m_origin_of_hosted_tabs.has_value();
@@ -195,15 +202,58 @@ Optional<CanonicalEnvironmentSettingsObject const&> WebContentClient::hosted_env
     return environment;
 }
 
+bool WebContentClient::may_have_blob_url_entries_of(URL::Origin const& origin)
+{
+    return hosts_an_environment_with_storage_key(Web::StorageAPI::obtain_a_storage_key_for_non_storage_purposes(origin));
+}
+
+void WebContentClient::rebind_named_blob_url_entry(URL::URL& url)
+{
+    (void)rebind_blob_url_entry_named_by_process(m_session->blob_url_store.ptr(), url, [&](URL::Origin const& origin) {
+        return may_have_blob_url_entries_of(origin);
+    });
+}
+
 void WebContentClient::did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token)
 {
+    auto entry_origin = m_session->blob_url_store->origin_of_entry(token);
+    if (!entry_origin.has_value() || !may_have_blob_url_entries_of(*entry_origin))
+        return;
+
     if (auto navigable = hosted_navigable(navigable_id); navigable.has_value())
         navigable->retain_blob_url_token(token);
 }
 
 Messages::WebContentClient::DidRequestBlobUrlEntryResponse WebContentClient::did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token)
 {
-    return m_session->blob_url_store->resolve(url, token);
+    auto entry = m_session->blob_url_store->resolve(url, token);
+    if (!entry.has_value())
+        return entry;
+
+    // https://w3c.github.io/FileAPI/#blob-url-obtain-object
+    // 2. If environment is an environment, then set isAuthorized to the result of checking for same-partition blob URL
+    //    usage with blobUrlEntry and environment.
+    // NB: A process can name any environment it hosts, so the check is for all of them. A top-level document may also
+    //     fetch its own URL, whatever its origin.
+    if (!may_have_blob_url_entries_of(entry->origin)
+        && !hosts_the_top_level_document_created_at(url))
+        return Optional<Web::FileAPI::SerializedBlobURLEntry> {};
+    return entry;
+}
+
+Messages::WebContentClient::DidRequestBlobUrlEntryOriginResponse WebContentClient::did_request_blob_url_entry_origin(Utf16String url)
+{
+    return m_session->blob_url_store->resolve(url, {}).map([](auto const& entry) { return entry.origin; });
+}
+
+bool WebContentClient::hosts_the_top_level_document_created_at(Utf16String const& url)
+{
+    bool hosts_it = false;
+    for_each_page([&](WebContentPage& page) {
+        hosts_it = page.hosts_the_top_level_document_created_at(url);
+        return hosts_it ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    return hosts_it;
 }
 
 ErrorOr<void> WebContentClient::connect_test_endpoint()
@@ -342,7 +392,38 @@ void WebContentClient::gamepad_stop_effects(Web::Gamepad::GamepadHandle handle)
 
 void WebContentClient::die()
 {
+    // The connection can end without the process, and one that's stuck in a script doesn't exit on its own.
+    Application::process_manager().force_exit_after_timeout(child_id(), close_server_exit_timeout_ms);
     did_lose_process();
+}
+
+void WebContentClient::process_did_exit(Badge<Application>)
+{
+    did_lose_process();
+    finish_waiting_for_exit(true);
+}
+
+void WebContentClient::wait_for_exit(Function<void(bool exited)> on_finish)
+{
+    // The process monitor can have reaped the child before a pending IPC request reports its failure.
+    if (!Application::process_manager().find_child(child_id()).has_value())
+        return on_finish(true);
+
+    // The deadline bounds one wait for this process to exit. Overlapping cache clears
+    // share its result and the time left on the first timer. A retry after a timeout
+    // starts a new wait if the process is still alive.
+    m_exit_waiters.append(move(on_finish));
+    if (!m_exit_wait_timer) {
+        m_exit_wait_timer = Core::Timer::create_single_shot(helper_response_timeout, [this] { finish_waiting_for_exit(false); });
+        m_exit_wait_timer->start();
+    }
+}
+
+void WebContentClient::finish_waiting_for_exit(bool exited)
+{
+    m_exit_wait_timer = nullptr;
+    for (auto& waiter : exchange(m_exit_waiters, {}))
+        waiter(exited);
 }
 
 // A tab the user left is likely to stay in the background for long, and its process keeps much that only makes it
@@ -366,6 +447,7 @@ bool WebContentClient::all_tabs_are_hidden() const
 
 void WebContentClient::did_change_visibility_of_a_tab()
 {
+    did_change_activity();
     if (!all_tabs_are_hidden()) {
         if (m_release_memory_of_hidden_tabs_timer)
             m_release_memory_of_hidden_tabs_timer->stop();
@@ -407,6 +489,105 @@ void WebContentClient::release_memory_of_hidden_tabs()
         }
     }
     async_release_memory();
+}
+
+// A hidden tab can be as busy as the one the user looks at, and would take cores from it. Once every tab of a process
+// was hidden for this long, with nothing going on in them that the user would notice, the process runs in the
+// background. The wait lets a tab that was just left finish what it was doing, and is short as the new tab needs the
+// cores most while it is being shown. A process that has to stay out of the background is looked at again less often.
+static constexpr auto time_hidden_before_running_in_background = AK::Duration::from_seconds(1);
+static constexpr auto time_before_trying_to_run_in_background_again = AK::Duration::from_seconds(10);
+
+bool WebContentClient::may_run_in_background() const
+{
+    if (!all_tabs_are_hidden())
+        return false;
+
+    // NB: The browser waits for what the process answers, such as when a tab closes. Pages that are shown wait for those
+    //     of extensions, which answer their messages and rule on their requests.
+    if (ResponsivenessWatch::is_watching(*this) || hosted_extension())
+        return false;
+
+    // NB: A call can be silent for long, and has to be heard from its first sound on.
+    bool has_webrtc_client = false;
+    Application::process_manager().for_each_process([&](Process& process) {
+        has_webrtc_client |= process.type() == ProcessType::WebRTCClient && process.owner_child_id() == child_id();
+    });
+    if (has_webrtc_client)
+        return false;
+
+    // NB: Tabs that are shown can use these workers too.
+    auto const& worker_agent_manager = WorkerAgentManager::the();
+    if (worker_agent_manager.hosts_shared_worker(*this) || worker_agent_manager.hosts_service_worker(*this))
+        return false;
+
+    auto now = MonotonicTime::now();
+    auto is_busy_for_the_user = [&](ViewImplementation const& view) {
+        return view.is_loading() || view.has_devtools_client() || view.was_asked_to_close()
+            || view.discard_blockers_of_activity(now) != DiscardBlockers::None;
+    };
+    for (auto const& [page_id, page] : m_pages) {
+        // NB: The process still runs what the page does as it closes, after the browser closed it on its side.
+        if (page->detached_close_pending())
+            return false;
+        if (!page->is_open() || !page->has_traversable())
+            continue;
+        auto view = page->traversable().view();
+        if (!view.has_value())
+            continue;
+        if (is_busy_for_the_user(*view))
+            return false;
+        // NB: A view that another view owns has no tab of its own, and what it does shows on its owner.
+        if (auto owner_view_id = view->owner_view_id(); owner_view_id.has_value()) {
+            if (auto owner = ViewImplementation::find_view_by_id(*owner_view_id); owner.has_value() && is_busy_for_the_user(*owner))
+                return false;
+        }
+    }
+    return true;
+}
+
+void WebContentClient::did_change_activity()
+{
+    // NB: This process raises the other one, as one in the background may not get to run for long enough to raise itself.
+    if (m_runs_in_background && is_open()) {
+        // NB: If this fails, the next change tries again.
+        if (auto result = Core::Platform::set_process_in_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
+            warnln("Could not take WebContent process {} out of the background: {}", pid(), result.error());
+        else
+            m_runs_in_background = false;
+    }
+
+    if (!all_tabs_are_hidden()) {
+        if (m_run_in_background_timer)
+            m_run_in_background_timer->stop();
+        return;
+    }
+    if (!m_run_in_background_timer) {
+        m_run_in_background_timer = Core::Timer::create_single_shot(time_hidden_before_running_in_background, [this] {
+            run_in_background_if_possible();
+        });
+    }
+    m_run_in_background_timer->restart(time_hidden_before_running_in_background);
+}
+
+void WebContentClient::run_in_background_if_possible()
+{
+    if (!is_open() || !all_tabs_are_hidden())
+        return;
+    // NB: Tests would wait for hidden pages longer than they allow for. This is not asked before the timer fires, as
+    //     pages also close after the application is gone.
+    auto const& browser_options = Application::browser_options();
+    if (browser_options.headless_mode.has_value() || browser_options.webdriver_browser_endpoint.has_value())
+        return;
+    // NB: Not everything that keeps the process out of the background tells when it is over.
+    if (!may_run_in_background()) {
+        m_run_in_background_timer->restart(time_before_trying_to_run_in_background_again);
+        return;
+    }
+    // NB: Where this fails, it may still have done a part of its work, which has to be undone later.
+    m_runs_in_background = true;
+    if (auto result = Core::Platform::set_process_in_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
+        warnln("Could not put WebContent process {} in the background: {}", pid(), result.error());
 }
 
 void WebContentClient::did_misbehave(StringView message_name, StringView reason)
@@ -701,6 +882,11 @@ Optional<CanonicalNavigable&> WebContentClient::hosted_navigable(Web::HTML::Cros
         return result.has_value() ? IterationDecision::Break : IterationDecision::Continue;
     });
     return result;
+}
+
+void WebContentClient::render_svg_icon(Core::AnonymousBuffer const& data, Gfx::IntSize size, Web::CSS::PreferredColorScheme color_scheme, IPC::ReplyCallback<Optional<Gfx::ShareableBitmap>> reply)
+{
+    async_render_svg_icon(m_unassigned_initial_page_id.value(), data, size, color_scheme, move(reply));
 }
 
 void WebContentClient::close_server_if_unused()
@@ -999,6 +1185,21 @@ Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse WebCo
     return "{}"_string;
 }
 
+Messages::WebContentClient::DidRequestExtensionFrameInfoResponse WebContentClient::did_request_extension_frame_info(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
+{
+    // A window can represent a frame hosted by another renderer, but the ID must belong to this page's tree.
+    auto* page = this->page(page_id);
+    if (!page || !page->view_if_exists())
+        return { {}, {} };
+    auto frame = page->traversable().find(navigable_id);
+    if (!frame.has_value())
+        return { {}, {} };
+    auto const& entry = frame->active_session_history_entry();
+    if (!entry || !entry->document_state->document)
+        return { {}, {} };
+    return { frame->extension_frame_id(), frame->active_document().id() };
+}
+
 void WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId page_id, String extension_id, IPC::Reply<String> answer)
 {
     // NB: Only the user opens the popup of an extension, with a click on its toolbar button.
@@ -1014,8 +1215,8 @@ void WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId 
         answer("The page has no view"_string);
         return;
     }
-    if (auto url = Application::the().extension_popup_url(*view, extension_id); url.is_error()) {
-        answer(url.release_error());
+    if (auto target = Application::the().extension_popup_target(*view, extension_id); target.is_error()) {
+        answer(target.release_error());
         return;
     }
     // NB: The popup's page may go to the process that waits for this answer, so it opens after the answer.
@@ -1072,10 +1273,30 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
     auto view_id = view ? Optional<u64> { view->view_id() } : Optional<u64> {};
     // NB: An extension that unloads may close pages of this process, so the change happens after this message.
     Core::deferred_invoke([action = move(action), argument = move(argument), answer = move(answer), view_id] mutable {
-        if (action.is_one_of("click-action"sv, "action-state"sv)) {
+        if (action.is_one_of("vertical-tabs"sv, "horizontal-tabs"sv)) {
+            auto tabs = Application::settings().tab_settings();
+            tabs.vertical_tabs_enabled = action == "vertical-tabs"sv;
+            Application::settings().set_tab_settings(tabs);
+            answer(String {});
+            return;
+        }
+        if (action == "idle-time"sv) {
+            answer(ExtensionIdle::set_idle_time_for_testing(argument));
+            return;
+        }
+        if (action.is_one_of("pin-action"sv, "unpin-action"sv)) {
+            auto result = Application::extension_registry().set_pinned_to_toolbar(argument, action == "pin-action"sv);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action.is_one_of("click-action"sv, "action-state"sv, "omnibox"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
                 answer("The page has no view"_string);
+                return;
+            }
+            if (action == "omnibox"sv) {
+                answer(ExtensionOmnibox::input_for_testing(*view, argument));
                 return;
             }
             answer(action == "click-action"sv ? ExtensionActions::click_for_testing(*view, argument) : ExtensionActions::state_for_testing(*view, argument));
@@ -1090,7 +1311,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(action == "menu-items"sv ? ExtensionMenus::items_for_testing(*view, argument) : ExtensionMenus::click_for_testing(*view, argument));
             return;
         }
-        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv, "tab-placement-hold"sv, "tab-placement-release"sv)) {
+        if (action.is_one_of("window-starting"sv, "window-started"sv, "window-report"sv, "window-request"sv, "window-request-done"sv, "tab-placement-hold"sv, "tab-placement-release"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
                 answer("The page has no view"_string);
@@ -1099,7 +1320,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             ExtensionTabs::play_ui_for_testing(*view, action, argument, move(answer));
             return;
         }
-        if (action.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv, "sessions-close"sv)) {
+        if (action.is_one_of("history-visit"sv, "history-title"sv, "history-remove"sv, "history-hold-clear"sv, "history-finish-clear"sv, "bookmarks-set"sv, "bookmarks-import"sv, "bookmarks-change"sv, "bookmarks-edit-folder"sv, "bookmarks-last-modified"sv, "sessions-close"sv, "sessions-keep-values"sv, "sessions-release-values"sv)) {
             answer(ExtensionPlaces::play_ui_for_testing(action, argument));
             return;
         }
@@ -1137,7 +1358,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
                 answer(String {});
                 return;
             }
-            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+            background_page->when_loaded([answer = move(answer)](Optional<String> error) {
                 answer(error.has_value() ? error.release_value() : String {});
             });
             return;
@@ -1152,8 +1373,8 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(extension ? extension->uninstall_url().value_or({}) : "No loaded extension has the ID"_string);
             return;
         }
-        if (action == "unload"sv) {
-            auto result = Application::the().unload_extension(argument);
+        if (action.is_one_of("unload"sv, "enable"sv)) {
+            auto result = action == "unload"sv ? Application::the().disable_extension(argument) : Application::the().enable_extension_for_testing(argument);
             answer(result.is_error() ? result.release_error() : String {});
             return;
         }
@@ -1184,7 +1405,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
                 answer("No loaded extension with the ID has a background page"_string);
                 return;
             }
-            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+            background_page->when_loaded([answer = move(answer)](Optional<String> error) {
                 answer(error.has_value() ? error.release_value() : String {});
             });
             return;
@@ -1209,7 +1430,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
         }
         if (view_id.has_value())
             ExtensionTabs::register_extension_for_testing(*view_id, extension.value()->uuid());
-        background_page->when_loaded_for_testing([loaded = loaded.serialized(), answer = move(answer)](Optional<String> error) {
+        background_page->when_loaded([loaded = loaded.serialized(), answer = move(answer)](Optional<String> error) {
             answer(error.has_value() ? error.release_value() : loaded);
         });
     });
@@ -1222,26 +1443,17 @@ Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvaila
     auto* view = page ? page->view_if_exists() : nullptr;
     if (!view)
         return false;
-    return AuthenticatorManager::the().is_user_verifying_platform_authenticator_available(view->view_id(), !!view->on_request_pin);
+    return Passkeys::is_user_verifying_platform_authenticator_available(*view);
 }
 
 // Runs a command of the WebAuthn WebDriver extension for a test, on the virtual authenticators of the test's view, and
 // answers with {"value": ...} or with {"error": a WebDriver error code}.
 Messages::WebContentClient::DidRequestVirtualAuthenticatorCommandForTestingResponse WebContentClient::did_request_virtual_authenticator_command_for_testing(Web::PageId page_id, String command, String parameters)
 {
-    JsonObject response;
     auto* page = this->page(page_id);
-    auto parsed_parameters = JsonValue::from_string(parameters);
-    if (Application::web_content_options().is_test_mode != IsTestMode::Yes || !page || !page->view_if_exists() || parsed_parameters.is_error() || !parsed_parameters.value().is_object()) {
-        response.set("error"sv, "invalid argument"sv);
-        return response.serialized();
-    }
-    auto result = AuthenticatorManager::the().run_automation_command(page->view().view_id(), command, parsed_parameters.value().as_object());
-    if (result.is_error())
-        response.set("error"sv, result.release_error());
-    else
-        response.set("value"sv, result.release_value());
-    return response.serialized();
+    if (Application::web_content_options().is_test_mode != IsTestMode::Yes || !page || !page->view_if_exists())
+        return R"({"error":"invalid argument"})"_string;
+    return Passkeys::run_automation_command(page->view().view_id(), command, parameters);
 }
 
 Messages::WebContentClient::DidRequestNamedCookieResponse WebContentClient::did_request_named_cookie(URL::URL url, String name)
@@ -1414,6 +1626,11 @@ void WebContentClient::register_dedicated_worker(Web::PageId page_id, Web::HTML:
 {
     if (auto* page = this->page(page_id))
         page->register_dedicated_worker(move(request), move(end));
+}
+
+void WebContentClient::did_cancel_screenshot(Compositing::ScreenshotRequestId request_id)
+{
+    Application::the().web_content_did_cancel_screenshot(*this, request_id);
 }
 
 void WebContentClient::did_close_browsing_context(Web::PageId page_id)
@@ -1637,10 +1854,8 @@ void WebContentClient::request_video_presentation_channel()
 
 ErrorOr<void> WebContentClient::connect_audio_server_client(IPC::ChannelEnd<AudioServerEndpoint> client)
 {
-    // The server knows of the permission and the authorizations before any client gets its connection. One that dies as
-    // it is told of them is replaced once.
-    if (ensure_audio_server_controller().is_error())
-        TRY(ensure_audio_server_controller());
+    // The server knows of the permission and the authorizations before any client gets its connection.
+    TRY(ensure_audio_server_controller());
     return connect_new_audio_server_client(*m_audio_server_client, m_audio_tab_id, move(client));
 }
 
@@ -1648,17 +1863,12 @@ ErrorOr<void> WebContentClient::ensure_audio_server_controller()
 {
     auto* previous_controller = m_audio_server_client.ptr();
     TRY(ensure_audio_server_is_running(m_audio_server_client, child_id(), is_private()));
-    if (m_audio_server_client.ptr() == previous_controller)
-        return {};
-    // A server that isn't told everything gets no clients; the next attempt starts over with another.
-    if (auto result = initialize_audio_server_controller(); result.is_error()) {
-        m_audio_server_client->shutdown();
-        return result.release_error();
-    }
+    if (m_audio_server_client.ptr() != previous_controller)
+        initialize_audio_server_controller();
     return {};
 }
 
-ErrorOr<void> WebContentClient::initialize_audio_server_controller()
+void WebContentClient::initialize_audio_server_controller()
 {
     m_audio_server_client->on_capture_requested = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, ByteString const&, Audio::PlaybackGroupId group, IPC::Reply<bool> reply) {
         auto self = weak_self.strong_ref();
@@ -1678,14 +1888,15 @@ ErrorOr<void> WebContentClient::initialize_audio_server_controller()
             auto self = weak_self.strong_ref();
             return self && tab_id == self->m_audio_tab_id;
         });
+    // NB: Clients are connected through the same channel as these, so the server knows of them all by then, and nothing
+    //     has to wait for its process to start.
     if (m_audio_capture_permitted)
-        TRY(tell_audio_server_of_capture_permission());
+        m_audio_server_client->async_set_capture_permission(m_audio_tab_id, true, expect_helper_to_reply(*m_audio_server_client));
     // A muted group is never heard: the mutes land before the authorizations.
     for (auto group : m_muted_audio_playback_groups)
         m_audio_server_client->async_mute_playback_group(m_audio_tab_id, group);
     for (auto group : m_authorized_audio_playback_groups)
-        TRY(tell_audio_server_of_playback_authorization(group));
-    return {};
+        m_audio_server_client->async_authorize_playback_group(m_audio_tab_id, group, expect_helper_to_reply(*m_audio_server_client));
 }
 
 String WebContentClient::audio_capture_permission_key(URL::URL const& url)
@@ -1761,7 +1972,7 @@ bool WebContentClient::page_may_capture(WebContentPage const& page, Web::Permiss
             return false;
         return file_grants.contains(audio_capture_permission_key(tab_view->url()));
     }
-    return session().permission_manager->effective_state(name, origin) == Web::Permissions::EffectiveState::Granted;
+    return session().permission_manager->site_permission(name, origin).effective_state == Web::Permissions::EffectiveState::Granted;
 }
 
 // A tab's grant reaches only the documents whose permissions policy allows them the feature. A window that is part of
@@ -2188,7 +2399,8 @@ static void did_select_display_capture_source(WeakPtr<WebContentClient> const& r
 ErrorOr<void> WebContentClient::start_display_capture_selection(u64 session_id, ScreenCapture::SelectionOptions options)
 {
     TRY(ensure_screen_capture_server());
-    m_screen_capture_server_client->async_start_selection(session_id, options, [weak_self = make_weak_ptr<WebContentClient>(), session_id](auto result) {
+    m_screen_capture_server_client->async_start_selection(session_id, options, [weak_self = make_weak_ptr<WebContentClient>(), session_id, system_prompt = OwnPtr<SystemPromptScope> { make<SystemPromptScope>() }](auto result) mutable {
+        system_prompt = nullptr;
         did_select_display_capture_source(weak_self, session_id, move(result));
     });
     return {};
@@ -2239,6 +2451,7 @@ void WebContentClient::request_webrtc_client_connection(IPC::ChannelEnd<WebRTCCl
 
     if (auto result = launch_webrtc_client_process(*this, client); result.is_error())
         warnln("Unable to launch a WebRTCClient: {}", result.error());
+    did_change_activity();
 }
 
 void WebContentClient::did_host_document_of_site(Utf16String site)

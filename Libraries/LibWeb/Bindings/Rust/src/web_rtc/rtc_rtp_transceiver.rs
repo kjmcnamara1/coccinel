@@ -21,8 +21,8 @@ use super::rtc_peer_connection::RTCPeerConnection;
 use super::rtc_rtp_capabilities::{capabilities_for_receiving, capabilities_for_sending, codec_dictionary_match};
 use super::rtc_rtp_receiver::RTCRtpReceiver;
 use super::rtc_rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters, RTCRtpSender};
+use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
-use crate::bindings::dom_node::dom_exception;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::media_capture::media_stream::MediaStream;
@@ -267,14 +267,14 @@ impl RTCRtpTransceiver {
     }
 
     /// https://w3c.github.io/webrtc-pc/#dom-rtcrtptransceiver-stop
-    pub(crate) fn stop(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    pub(crate) fn stop(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. Let transceiver be the RTCRtpTransceiver object on which the method is invoked.
         // 2. Let connection be the RTCPeerConnection object associated with transceiver.
         let connection = self.connection;
 
         // 3. If connection.[[IsClosed]] is true, throw an InvalidStateError.
         if connection.is_closed() {
-            return Err(dom_exception("InvalidStateError", "RTCPeerConnection is closed"));
+            return Err(Exception::dom("InvalidStateError", "RTCPeerConnection is closed"));
         }
 
         // 4. If transceiver.[[Stopping]] is true, abort these steps.
@@ -283,7 +283,7 @@ impl RTCRtpTransceiver {
         }
 
         // 5. Stop sending and receiving with transceiver.
-        self.stop_sending_and_receiving(cx.vm(), false);
+        self.stop_sending_and_receiving(false);
 
         // 6. Update the negotiation-needed flag for connection.
         RTCPeerConnection::update_negotiation_needed_flag(&connection);
@@ -335,7 +335,7 @@ impl RTCRtpTransceiver {
                 .iter()
                 .find(|capability| codec_dictionary_match(codec, capability))
             else {
-                return Err(dom_exception(
+                return Err(Exception::dom(
                     "InvalidModificationError",
                     "Codec is not one that can be sent or received",
                 ));
@@ -353,7 +353,7 @@ impl RTCRtpTransceiver {
                 .any(|subtype| mime_type.ends_with(subtype))
         };
         if !unique_codecs.iter().any(carries_media) {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "InvalidModificationError",
                 "Codec preferences leave nothing to send or receive media with",
             ));
@@ -389,7 +389,7 @@ impl RTCRtpTransceiver {
     }
 
     /// https://w3c.github.io/webrtc-pc/#stop-sending-and-receiving
-    fn stop_sending_and_receiving(&self, vm: &Vm, disappear: bool) {
+    fn stop_sending_and_receiving(&self, disappear: bool) {
         // 1. Let sender be transceiver.[[Sender]].
         let sender = self.sender;
 
@@ -408,7 +408,7 @@ impl RTCRtpTransceiver {
 
         // 5. If disappear is false, execute the steps for receiver.[[ReceiverTrack]] to be ended. This fires an event.
         if !disappear {
-            receiver.track_value().end(vm);
+            receiver.track_value().end();
         }
 
         // 6. Set transceiver.[[Direction]] to "inactive".
@@ -419,10 +419,10 @@ impl RTCRtpTransceiver {
     }
 
     /// https://w3c.github.io/webrtc-pc/#stop-the-rtcrtptransceiver
-    pub(super) fn stop_the_transceiver(&self, vm: &Vm, disappear: bool) {
+    pub(super) fn stop_the_transceiver(&self, disappear: bool) {
         // 1. If transceiver.[[Stopping]] is false, stop sending and receiving with transceiver and disappear.
         if !self.stopping.get() {
-            self.stop_sending_and_receiving(vm, disappear);
+            self.stop_sending_and_receiving(disappear);
         }
 
         // 2. Set transceiver.[[Stopped]] to true.

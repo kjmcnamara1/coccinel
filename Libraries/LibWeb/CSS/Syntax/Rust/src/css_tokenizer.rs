@@ -12,10 +12,7 @@ use ak::unicode_utils::{
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::ffi::c_void;
 use std::ops::Range;
-#[cfg(test)]
-use std::ptr;
 use std::sync::Arc;
 
 use crate::block::Unit;
@@ -26,111 +23,10 @@ const REPLACEMENT_CHARACTER: u32 = char::REPLACEMENT_CHARACTER as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub enum CssTokenType {
-    EndOfFile,
-    Ident,
-    Function,
-    AtKeyword,
-    Hash,
-    String,
-    BadString,
-    Url,
-    BadUrl,
-    Delim,
-    Number,
-    Percentage,
-    Dimension,
-    Whitespace,
-    CDO,
-    CDC,
-    Colon,
-    Semicolon,
-    Comma,
-    OpenSquare,
-    CloseSquare,
-    OpenParen,
-    CloseParen,
-    OpenCurly,
-    CloseCurly,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
 pub enum CssNumberType {
     Number,
     IntegerWithExplicitSign,
     Integer,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct CssSyntaxToken {
-    pub token_type: CssTokenType,
-    pub start_line: usize,
-    pub start_column: usize,
-    pub end_line: usize,
-    pub end_column: usize,
-}
-
-/// # Safety
-/// - `input` and `input_len` must point to a valid string
-/// - `ctx` must be a valid pointer to a CallbackContext
-/// - Parameters provided to `callback` must be valid pointers
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_css_tokenize_for_syntax_highlighting(
-    ascii_input: *const u8,
-    utf16_input: *const u16,
-    input_len: usize,
-    ctx: *mut c_void,
-    callback: unsafe extern "C" fn(ctx: *mut c_void, token: *const CssSyntaxToken),
-) {
-    let Some(input) = (unsafe { TokenizerInput::from_raw_parts(ascii_input, utf16_input, input_len) }) else {
-        return;
-    };
-    let emit = |token: CssSyntaxToken| unsafe { callback(ctx, &raw const token) };
-    match filter_code_points(input).as_input() {
-        TokenizerInput::Latin1(units) => highlight(units, emit),
-        TokenizerInput::Utf16(units) => highlight(units, emit),
-    }
-}
-
-fn highlight<U: Unit>(units: &[U], mut emit: impl FnMut(CssSyntaxToken)) {
-    for (token, range) in positioned_tokens(units) {
-        let token_type = match token.kind {
-            Kind::EndOfFile => CssTokenType::EndOfFile,
-            Kind::Ident => CssTokenType::Ident,
-            Kind::Function => CssTokenType::Function,
-            Kind::AtKeyword => CssTokenType::AtKeyword,
-            Kind::Hash => CssTokenType::Hash,
-            Kind::String => CssTokenType::String,
-            Kind::BadString => CssTokenType::BadString,
-            Kind::Url => CssTokenType::Url,
-            Kind::BadUrl => CssTokenType::BadUrl,
-            Kind::Delim => CssTokenType::Delim,
-            Kind::Number => CssTokenType::Number,
-            Kind::Percentage => CssTokenType::Percentage,
-            Kind::Dimension => CssTokenType::Dimension,
-            Kind::Whitespace | Kind::Comment => CssTokenType::Whitespace,
-            Kind::Cdo => CssTokenType::CDO,
-            Kind::Cdc => CssTokenType::CDC,
-            Kind::Colon => CssTokenType::Colon,
-            Kind::Semicolon => CssTokenType::Semicolon,
-            Kind::Comma => CssTokenType::Comma,
-            Kind::OpenSquare => CssTokenType::OpenSquare,
-            Kind::CloseSquare => CssTokenType::CloseSquare,
-            Kind::OpenParen => CssTokenType::OpenParen,
-            Kind::CloseParen => CssTokenType::CloseParen,
-            Kind::OpenCurly => CssTokenType::OpenCurly,
-            Kind::CloseCurly => CssTokenType::CloseCurly,
-        };
-        emit(CssSyntaxToken {
-            token_type,
-            start_line: range.start.line as usize,
-            start_column: range.start.column as usize,
-            end_line: range.end.line as usize,
-            end_column: range.end.column as usize,
-        });
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -319,8 +215,76 @@ impl FilteredTokenizerInput<'_> {
     }
 }
 
+struct SourceReplacement {
+    position: u32,
+    original: u16,
+    was_crlf: bool,
+}
+
+/// Changes made during preprocessing that affect the spelling of a declaration in CSSOM.
+#[derive(Default)]
+pub struct SourceReplacements(Vec<SourceReplacement>);
+
+impl SourceReplacements {
+    pub fn preprocess(&mut self, input: TokenizerInput<'_>) -> Arc<SourceStorage> {
+        self.0.clear();
+        let filtered = filter_code_points_with_replacements(input, |position, original| {
+            let unit = original.code_unit_at(0);
+            // INTEROP: CSSOM keeps the original line endings and nulls, but replaces unpaired surrogates.
+            if !ak::character_types::is_unicode_surrogate(u32::from(unit)) {
+                self.0.push(SourceReplacement {
+                    position: position as u32,
+                    original: unit,
+                    was_crlf: original.len() == 2,
+                });
+            }
+        });
+        Arc::new(match filtered {
+            FilteredTokenizerInput::Borrowed(input) => SourceStorage::from_input(input),
+            FilteredTokenizerInput::Owned(units) => SourceStorage::Utf16(units.into_boxed_slice()),
+        })
+    }
+
+    /// The spelling of a range changed by input preprocessing, if any.
+    pub fn original_text(&self, source: TokenizerInput<'_>, range: Range<usize>) -> Option<Vec<u16>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let first = self
+            .0
+            .partition_point(|change| (change.position as usize) < range.start);
+        let changes = &self.0[first..];
+        if changes.first()?.position as usize >= range.end {
+            return None;
+        }
+        let mut start = range.start;
+        let mut text = Vec::with_capacity(range.len());
+        for change in changes
+            .iter()
+            .take_while(|change| (change.position as usize) < range.end)
+        {
+            source.slice(start..change.position as usize).append_to(&mut text);
+            text.push(change.original);
+            if change.was_crlf {
+                text.push(u16::from(b'\n'));
+            }
+            start = change.position as usize + 1;
+        }
+        source.slice(start..range.end).append_to(&mut text);
+        Some(text)
+    }
+}
+
 // https://drafts.csswg.org/css-syntax-3/#input-preprocessing
 pub fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizerInput<'_> {
+    filter_code_points_with_replacements(input, |_, _| {})
+}
+
+/// Reports each replacement and its position in the preprocessed text to callers preserving the original spelling.
+fn filter_code_points_with_replacements<'a>(
+    input: TokenizerInput<'a>,
+    mut replaced: impl FnMut(usize, TokenizerInput<'a>),
+) -> FilteredTokenizerInput<'a> {
     let needs_filtering = match input {
         TokenizerInput::Latin1(units) => units.iter().any(|unit| matches!(unit, b'\r' | b'\x0c' | b'\0')),
         TokenizerInput::Utf16(units) => {
@@ -351,7 +315,6 @@ pub fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizerInput<'
 
     let mut output = Vec::with_capacity(input.len());
     let mut index = 0;
-    let mut last_was_carriage_return = false;
     while index < input.len() {
         let (code_point, length) = match input {
             TokenizerInput::Latin1(units) => (u32::from(units[index]), 1),
@@ -365,37 +328,22 @@ pub fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizerInput<'
         // Replace any U+000D CARRIAGE RETURN (CR) code points, U+000C FORM FEED (FF) code points,
         // or pairs of U+000D CARRIAGE RETURN (CR) followed by U+000A LINE FEED (LF) in input by a single
         // U+000A LINE FEED (LF) code point.
-        if code_point == u32::from(b'\r') {
-            if last_was_carriage_return {
-                output.push(u16::from(b'\n'));
-            } else {
-                last_was_carriage_return = true;
-            }
-            continue;
-        }
-
-        if last_was_carriage_return {
-            output.push(u16::from(b'\n'));
-        }
-
         match code_point {
-            value if value == u32::from(b'\n') => {
-                if !last_was_carriage_return {
-                    output.push(u16::from(b'\n'));
+            0x0d | 0x0c => {
+                let start = index - 1;
+                if code_point == 0x0d && index < input.len() && input.code_unit_at(index) == 0x0a {
+                    index += 1;
                 }
+                replaced(output.len(), input.slice(start..index));
+                output.push(u16::from(b'\n'));
             }
-            value if value == u32::from(b'\x0c') => output.push(u16::from(b'\n')),
             // Replace any U+0000 NULL or surrogate code points in input with U+FFFD REPLACEMENT CHARACTER (�).
             value if value == 0 || ak::character_types::is_unicode_surrogate(value) => {
+                replaced(output.len(), input.slice(index - 1..index));
                 output.push(REPLACEMENT_CHARACTER as u16);
             }
             value => code_point_to_utf16(value, |unit| output.push(unit)),
         }
-        last_was_carriage_return = false;
-    }
-
-    if last_was_carriage_return {
-        output.push(u16::from(b'\n'));
     }
 
     FilteredTokenizerInput::Owned(output)
@@ -942,9 +890,13 @@ pub fn tokens_without_source<U: Unit>(units: &[U]) -> impl Iterator<Item = Parse
 
 pub fn tokenize_for_parser<'a>(input: impl Into<TokenizerInput<'a>>) -> Vec<ParserToken> {
     let source = Arc::new(SourceStorage::from_input(filter_code_points(input.into()).as_input()));
+    tokenize_preprocessed_for_parser(&source)
+}
+
+pub fn tokenize_preprocessed_for_parser(source: &Arc<SourceStorage>) -> Vec<ParserToken> {
     match source.as_ref() {
-        SourceStorage::Latin1(units) => tokens_with_source(units, &source),
-        SourceStorage::Utf16(units) => tokens_with_source(units, &source),
+        SourceStorage::Latin1(units) => tokens_with_source(units, source),
+        SourceStorage::Utf16(units) => tokens_with_source(units, source),
     }
 }
 
@@ -1307,78 +1259,5 @@ mod tests {
         assert!(matches!(storage.as_ref(), SourceStorage::Utf16(_)));
         assert_eq!(range.clone(), 0..utf16.len());
         assert_eq!(utf16_tokens[0].source.to_vec(), utf16);
-    }
-
-    #[test]
-    fn highlights_function_parentheses_and_counts_unicode_columns() {
-        let units: Vec<u16> = "𐀀/**/url(  'x')".encode_utf16().collect();
-        let mut spans = Vec::new();
-        highlight(&units, |token| {
-            spans.push((token.token_type, token.start_column, token.end_column));
-        });
-        assert_eq!(
-            spans,
-            [
-                (CssTokenType::Ident, 0, 1),
-                (CssTokenType::Whitespace, 1, 5),
-                (CssTokenType::Function, 5, 9),
-                (CssTokenType::Whitespace, 9, 11),
-                (CssTokenType::String, 11, 14),
-                (CssTokenType::CloseParen, 14, 15),
-                (CssTokenType::EndOfFile, 15, 15),
-            ]
-        );
-    }
-
-    #[test]
-    fn syntax_highlighting_tokens_only_contain_types_and_positions() {
-        let input = b"color:\r\n rgb(1 2 3)";
-        let mut tokens = Vec::<CssSyntaxToken>::new();
-
-        unsafe extern "C" fn append_token(ctx: *mut c_void, token: *const CssSyntaxToken) {
-            unsafe {
-                let tokens = &mut *ctx.cast::<Vec<CssSyntaxToken>>();
-                tokens.push(*token);
-            }
-        }
-
-        unsafe {
-            rust_css_tokenize_for_syntax_highlighting(
-                input.as_ptr(),
-                ptr::null(),
-                input.len(),
-                (&raw mut tokens).cast(),
-                append_token,
-            );
-        }
-
-        let tokens = tokens
-            .iter()
-            .map(|token| {
-                (
-                    token.token_type,
-                    token.start_line,
-                    token.start_column,
-                    token.end_line,
-                    token.end_column,
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            tokens,
-            vec![
-                (CssTokenType::Ident, 0, 0, 0, 5),
-                (CssTokenType::Colon, 0, 5, 0, 6),
-                (CssTokenType::Whitespace, 0, 6, 1, 1),
-                (CssTokenType::Function, 1, 1, 1, 5),
-                (CssTokenType::Number, 1, 5, 1, 6),
-                (CssTokenType::Whitespace, 1, 6, 1, 7),
-                (CssTokenType::Number, 1, 7, 1, 8),
-                (CssTokenType::Whitespace, 1, 8, 1, 9),
-                (CssTokenType::Number, 1, 9, 1, 10),
-                (CssTokenType::CloseParen, 1, 10, 1, 11),
-                (CssTokenType::EndOfFile, 1, 11, 1, 11),
-            ]
-        );
     }
 }

@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use libweb_rust::dom::bindings::EventTimingEntry;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Trace, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, RecordedCell, Trace, Vm};
 
 use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventTargetCell};
 
@@ -63,7 +63,7 @@ pub(crate) struct WindowEventTimingState {
     last_click_interaction_value: Cell<Option<u64>>,
     // eventCounts, a map with entries of the form type → numEvents.
     // NB: This is created when it is first asked for.
-    event_counts: Cell<Option<Ref<EventCounts>>>,
+    event_counts: RecordedCell<Option<Ref<EventCounts>>>,
     // interactionCount, an integer which counts the total number of distinct user interactions, for which there was a
     // unique interactionId computed via computing interactionId.
     interaction_count: Cell<u64>,
@@ -99,7 +99,7 @@ impl WindowEventTimingState {
             is_contextmenu_triggered: Cell::new(false),
             last_key_down_interaction_value: Cell::new(None),
             last_click_interaction_value: Cell::new(None),
-            event_counts: Cell::new(None),
+            event_counts: RecordedCell::new(None),
             interaction_count: Cell::new(0),
             last_target_selector: RefCell::default(),
         })
@@ -445,6 +445,7 @@ fn compute_interaction_id(vm: &Vm, event: AnyEvent, window: &CppWindow) -> u64 {
 fn initialize_event_timing(
     vm: &Vm,
     event: AnyEvent,
+    window: &CppWindow,
     processing_start: f64,
     interaction_id: u64,
 ) -> Ref<PerformanceEventTiming> {
@@ -462,7 +463,7 @@ fn initialize_event_timing(
     PerformanceEventTiming::create(
         vm,
         event.core().r#type().into(),
-        event.core().time_stamp(),
+        event.time_stamp_for(&window.relevant_settings_object()),
         processing_start,
         event.core().cancelable(),
         interaction_id,
@@ -828,7 +829,7 @@ pub(crate) fn initialize_event_timing_of_dispatch(
 
     // 2. Let timingEntry be the result of initializing event timing given event, the current high resolution time, and
     //    interactionId.
-    let timing_entry = initialize_event_timing(vm, event, processing_start, interaction_id);
+    let timing_entry = initialize_event_timing(vm, event, &window, processing_start, interaction_id);
     // SAFETY: The entry is a live PerformanceEventTiming.
     Some(unsafe { EventTimingEntry::from_cell(timing_entry.as_non_null().cast()) })
 }

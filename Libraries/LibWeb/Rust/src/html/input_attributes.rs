@@ -13,13 +13,15 @@
 use ak::Utf16StringUnits;
 
 use crate::css::element_states::element_matches_state;
-use crate::css::element_states::indicates_focus;
+use crate::css::state_invalidation::can_record_state_changes as element_can_record_state_changes;
 use crate::css::state_invalidation::invalidate_after_default_state_change;
 use crate::css::state_invalidation::invalidate_after_read_write_state_change;
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::state_invalidation::record_current_state;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
+use crate::css::style::presentational_hints::republish_presentational_hints;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
 use crate::dom::element_core::ElementCore;
@@ -37,9 +39,11 @@ use crate::dom::hooks;
 use crate::dom::hooks::InputStep;
 use crate::dom::layout_invalidation::LayoutTreeUpdateReason;
 use crate::dom::layout_invalidation::LayoutUpdateReason;
+use crate::dom::layout_invalidation::publish_dom_paint_facts;
 use crate::dom::layout_invalidation::set_needs_layout_tree_update;
 use crate::dom::layout_invalidation::set_needs_layout_update;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::pseudo_element::clear_element_reference_pseudo_elements;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
@@ -49,7 +53,7 @@ use crate::html::attr_associated::clear_explicitly_set_attr_element;
 use crate::html::color_well;
 use crate::html::data_list_suggestions::close_data_list_suggestions;
 use crate::html::date_time_fields;
-use crate::html::focus::focused_area;
+use crate::html::focus::{focused_area, should_indicate_focus};
 use crate::html::form::default_button_state_maybe_changed;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::submit_button_state_changed;
@@ -66,6 +70,7 @@ use crate::html::input_state::INPUT_FACT_VALUE_MODE_VALUE;
 use crate::html::input_state::facts;
 use crate::html::input_state::sanitize_value;
 use crate::html::input_state::type_state;
+use crate::html::pickers::close_picker_of_previous_type;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::radio_button_group;
@@ -251,7 +256,7 @@ pub(crate) fn attribute_change_steps(
             }
         }
         b"disabled" | b"readonly" | b"hidden" => {
-            close_data_list_suggestions(main_thread, input);
+            close_data_list_suggestions(input);
         }
         b"list" => {
             input_shadow_tree::suggestions_source_element_did_change(main_thread, input);
@@ -351,7 +356,7 @@ pub(crate) fn attribute_change_steps(
     //         invalidation in that case.
     // OPTIMIZATION: The branches above already told these attributes apart, which spares comparing the name again.
     if may_change_validity && value_changed {
-        hooks::invalidate_style_after_validity_change(main_thread, input);
+        invalidate_after_validity_change(main_thread, input);
     }
 }
 
@@ -427,7 +432,8 @@ fn update_rendering_and_behavior_to_type_state(
     old_state: u8,
     new_state: u8,
 ) {
-    close_data_list_suggestions(main_thread, input);
+    close_data_list_suggestions(input);
+    close_picker_of_previous_type(input);
 
     // NB: A focused input changing type can change whether it is sensitive, such as a password field.
     let focused_area = focused_area(input.document());
@@ -439,7 +445,7 @@ fn update_rendering_and_behavior_to_type_state(
     //               the states it matched before the change, nor for the ones it matches after it. Only a form owner,
     //               which restyles its default button as well, takes the :default state the element had.
     let form = form_owner(input);
-    let can_record_state_changes = hooks::input_step(main_thread, input, InputStep::CanRecordStateChanges, false);
+    let can_record_state_changes = element_can_record_state_changes(input);
     let was_default =
         (can_record_state_changes || form.is_some()) && element_matches_state(main_thread, input, StateFact::Default);
     let was_read_write = can_record_state_changes && element_matches_state(main_thread, input, StateFact::ReadWrite);
@@ -460,12 +466,12 @@ fn update_rendering_and_behavior_to_type_state(
     //     leaving it changes the element's hints without any attribute changing.
     let presentational_hints_changed =
         (old_state == INPUT_TYPE_STATE_IMAGE_BUTTON) != (new_state == INPUT_TYPE_STATE_IMAGE_BUTTON);
-    hooks::input_step(
-        main_thread,
-        input,
-        InputStep::TypeStateChanged,
-        presentational_hints_changed,
-    );
+    // NB: Whether the element is a devolvable widget depends on its state.
+    publish_dom_paint_facts(main_thread, input);
+    if presentational_hints_changed {
+        republish_presentational_hints(main_thread, input);
+    }
+    clear_element_reference_pseudo_elements(input);
 
     radio_button_group::update_radio_button_group_registration_if_needed(main_thread, input);
 
@@ -488,7 +494,7 @@ fn update_rendering_and_behavior_to_type_state(
         record_element_state_changed(
             focused_element,
             FfiStateFact::FocusVisible,
-            indicates_focus(focused_element),
+            should_indicate_focus(main_thread, focused_element),
         );
     }
 }
@@ -557,8 +563,8 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
     }
 
     update_rendering_and_behavior_to_type_state(main_thread, input, old_state, new_state);
-    let should_materialize_shadow_tree = input.shadow_root().is_some()
-        || hooks::input_step(main_thread, input, InputStep::InstalledStyleNeedsShadowTree, false);
+    let should_materialize_shadow_tree =
+        input.shadow_root().is_some() || input_shadow_tree::installed_style_needs_shadow_tree(main_thread, input);
     image_button::update_image_client(input);
     input_shadow_tree::type_changed(main_thread, input, old_state, should_materialize_shadow_tree);
 

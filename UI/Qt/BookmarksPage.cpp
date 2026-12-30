@@ -7,14 +7,15 @@
 #include <AK/ByteString.h>
 #include <LibCore/File.h>
 #include <LibCore/Promise.h>
+#include <LibWebView/BookmarkStore.h>
 #include <UI/Qt/Application.h>
-#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BookmarksPage.h>
 #include <UI/Qt/CardDialog.h>
+#include <UI/Qt/DialogLifetime.h>
 #include <UI/Qt/StringUtils.h>
 
-#include <QFileDialog>
+#include <QDir>
 #include <QPointer>
 #include <QStandardPaths>
 
@@ -34,7 +35,7 @@ static Vector<String> item_ids(JsonObject const& object)
 
 BookmarksPage::BookmarksPage(u64 web_ui_id)
     : WebUIPage(web_ui_id)
-    , BookmarkStoreObserver(Application::bookmark_store())
+    , WebView::BookmarkStoreObserver(Application::bookmark_store())
 {
 }
 
@@ -100,8 +101,9 @@ void BookmarksPage::new_folder(JsonValue const& data)
     }
 
     Application::the().display_add_bookmark_folder_dialog({}, target_folder_id)->when_resolved([](Application::BookmarkDialogResult result) {
-        auto& folder = result.data.get<BookmarkItem::Folder>();
-        Application::bookmark_store().add_folder(move(folder.title), result.target_folder_id);
+        auto& folder = result.data.get<WebView::BookmarkItem::Folder>();
+        if (!Application::bookmark_store().add_folder(move(folder.title), result.target_folder_id).has_value())
+            Application::the().display_error_dialog("Could not save the bookmark folder."sv);
     });
 }
 
@@ -110,7 +112,8 @@ void BookmarksPage::import_bookmarks(JsonValue const& data)
     if (!data.is_array())
         return;
 
-    Application::bookmark_store().import_items(data.as_array());
+    if (!Application::bookmark_store().import_items(data.as_array()))
+        Application::the().display_error_dialog("Could not import the bookmarks."sv);
 }
 
 static void show_export_error(Error const& error)
@@ -123,8 +126,11 @@ void BookmarksPage::export_bookmarks(JsonValue const& data)
     if (!data.is_string())
         return;
 
-    auto* dialog = new QFileDialog(nullptr, "Select save location", QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    // NB: A dialog given a directory that does not exist suggests the name of that directory for the file.
+    auto directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (!QDir { directory }.exists())
+        directory = QDir::homePath();
+    auto* dialog = new FileDialog(nullptr, "Select save location", directory);
     dialog->setAcceptMode(QFileDialog::AcceptSave);
     dialog->selectFile("bookmarks.html");
 

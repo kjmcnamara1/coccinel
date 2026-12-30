@@ -9,7 +9,6 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
-use ak::Utf16String;
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, Realm, Trace};
 
@@ -17,6 +16,8 @@ use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::Canvas;
+use crate::canvas_2d::context::BackingStorage;
+use crate::html::canvas_bitmap::transparent_frame;
 use crate::html::image_bitmap::ImageBitmap;
 use crate::web_gl::web_gl_rendering_context_base::HTMLCanvasElementOrOffscreenCanvas;
 
@@ -67,7 +68,7 @@ impl ImageBitmapRenderingContext {
     pub(crate) fn new(_: &DeferGc<'_>, canvas: Canvas, alpha: bool) -> Self {
         // 1. Let settings be the result of converting options to the dictionary type ImageBitmapRenderingContextSettings.
         //    (This can throw an exception.)
-        // NB: HTMLCanvasElement::get_context() converts the options, and passes alpha.
+        // NB: The canvas converts the options in its getContext(), and passes alpha.
 
         // 2. Let context be a new ImageBitmapRenderingContext object.
         // 3. Initialize context's canvas attribute to point to target.
@@ -114,10 +115,7 @@ impl ImageBitmapRenderingContext {
         // 3. If the value of bitmap's [[Detached]] internal slot is set to true, then throw an "InvalidStateError"
         //    DOMException.
         if bitmap.is_detached() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("The ImageBitmap is detached"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "The ImageBitmap is detached"));
         }
 
         // 4. Run the steps to set an ImageBitmapRenderingContext's output bitmap, with the context argument equal to
@@ -158,6 +156,22 @@ impl ImageBitmapRenderingContext {
             }
         }
         self.canvas.did_change_content();
+    }
+
+    /// Has the output bitmap refer to a transparent black bitmap of the same size, once transferToImageBitmap() took the
+    /// bitmap data.
+    pub(crate) fn replace_output_bitmap_with_cleared_bitmap(&self) {
+        // NB: A blank output bitmap is transparent black already.
+        if let Some(frame) = self.valid_output_bitmap() {
+            let cleared_frame = frame.and_then(|frame| transparent_frame(frame.size()));
+            self.set_output_bitmap(Some((cleared_frame, true)));
+        }
+    }
+
+    /// A canvas in the Compositor that shows the output bitmap until it is dropped, if the output bitmap has bitmap data.
+    pub(crate) fn canvas_showing_output_bitmap(&self) -> Option<BackingStorage> {
+        let frame = self.valid_output_bitmap().flatten()?;
+        BackingStorage::showing_frame(self.canvas, &frame)
     }
 
     /// The frame of the output bitmap, which stays valid until the output bitmap changes; null in blank mode, and for

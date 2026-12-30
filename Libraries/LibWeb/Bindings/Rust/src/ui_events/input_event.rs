@@ -85,7 +85,7 @@ impl InputEvent {
         r#type: Utf16String,
         event_init_dict: InputEventInit<'_>,
     ) -> WebIdlResult<Ref<Self>> {
-        let ui_event = UIEvent::new::<Self>(cx.realm(), &r#type, &event_init_dict.parent);
+        let ui_event = UIEvent::new::<Self>(&r#type, &event_init_dict.parent);
         let target_ranges = event_init_dict.target_ranges.values();
         Ok(Self::create(
             cx.vm(),
@@ -173,7 +173,7 @@ pub(crate) fn create_input_event(
     data: Option<&Utf16String>,
 ) -> EventRef {
     let (ui_event, _) =
-        UIEvent::new_for_user_input::<InputEvent>(target, UserInputEventType::Input, InputType::InsertText, false);
+        UIEvent::new_for_user_input::<InputEvent>(target, UserInputEventType::Input, InputType::InsertText);
     let event = InputEvent::create(
         Vm::of_this_thread(),
         ui_event,
@@ -206,12 +206,8 @@ pub(crate) fn create_beforeinput_event(target: &NodeCell, platform_event: &mut P
         )),
         _ => None,
     };
-    let (ui_event, user_input) = UIEvent::new_for_user_input::<InputEvent>(
-        target,
-        UserInputEventType::BeforeInput,
-        platform_event.input_type,
-        false,
-    );
+    let (ui_event, user_input) =
+        UIEvent::new_for_user_input::<InputEvent>(target, UserInputEventType::BeforeInput, platform_event.input_type);
     platform_event.input_type_name = user_input.input_type_name;
     let data = platform_event.has_data.then(|| {
         // SAFETY: libweb_rust keeps the data alive for the call.

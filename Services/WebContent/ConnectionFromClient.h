@@ -20,6 +20,7 @@
 #include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibJS/Forward.h>
+#include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/IndexedDB/IndexedDBClient.h>
@@ -59,18 +60,13 @@ class WebContentTestServerEndpoint;
 class WebUIServerEndpoint;
 class WebWorkerServerEndpoint;
 
-namespace ImageDecoderClient {
-
-class Client;
-
-}
-
 namespace WebContent {
 
 class ConnectionFromClient final
     : public IPC::ConnectionFromClient<WebContentClientEndpoint, WebContentServerEndpoint>
     , public Web::StorageAPI::StorageAreaMirrorClient
-    , public Web::IndexedDB::IndexedDBClient {
+    , public Web::IndexedDB::IndexedDBClient
+    , public Web::Compositor::CompositorConnectionClient {
     C_OBJECT(ConnectionFromClient);
 
     friend class TestConnection;
@@ -87,11 +83,6 @@ public:
     void did_destroy_compositor_context(Web::CompositorContextId);
 
     Function<void(IPC::ChannelEnd<RequestClientEndpoint> const&, int client_id, Optional<Utf16String> const& top_level_site)> on_request_server_connection;
-
-    // Asks the Browser to spawn this process's MediaServer if it has none, and to connect a client to it.
-    // The transport to this process's ScreenCaptureServer, which the client of display capture sessions talks to it over.
-    // A server hands it out once, so the client keeps it for as long as the server lives.
-    ErrorOr<NonnullRefPtr<ImageDecoderClient::Client>> connect_to_image_decoder();
 
     // Null outside test mode: the UI process connects the test endpoint only when it runs tests.
     TestConnection* test_connection();
@@ -110,6 +101,7 @@ private:
 
     virtual void set_font_service(IPC::ChannelEnd<FontClientEndpoint>, IPC::File catalog, u64 catalog_size, u64 generation) override;
     virtual void release_memory() override;
+    virtual void clear_http_memory_cache(bool websites_only, IPC::Reply<>) override;
     virtual void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::RendererSeed renderer_seed, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) override;
     virtual void create_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) override;
     virtual void create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) override;
@@ -140,6 +132,11 @@ private:
     virtual void set_site_compatibility_data(JsonValue data) override;
     virtual void set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot) override;
     virtual void compositor_process_reconnected() override;
+    virtual void compositor_was_lost() override;
+    virtual void compositor_forwarded_mouse_event(Web::PageId, Web::MouseEvent) override;
+    virtual void compositor_forwarded_pinch_event(Web::PageId, Web::PinchEvent) override;
+    virtual void compositor_finished_keyboard_scroll(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll) override;
+    virtual void request_video_presentation_channel() override;
     virtual void update_system_theme(Web::PageId page_id, Core::AnonymousBuffer) override;
     virtual void update_screen_rects(Web::PageId page_id, Vector<Web::DevicePixelRect>, Vector<Web::DevicePixelRect>, u32) override;
     virtual void populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulation) override;
@@ -147,7 +144,7 @@ private:
     virtual void set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, Web::HTML::UserNavigationInvolvement, Utf16String navigation_id) override;
-    virtual void navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id) override;
+    virtual void navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::JavaScriptURLTarget target, URL::URL url, Web::HTML::HistoryHandlingBehavior, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id) override;
     virtual void navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void navigation_params_creation_started(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void clear_pending_resource_timing_start_time_of_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
@@ -282,6 +279,7 @@ private:
     virtual void set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) override;
     virtual void set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) override;
     virtual void set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies) override;
+    virtual void render_svg_icon(Web::PageId, Core::AnonymousBuffer, Gfx::IntSize, Web::CSS::PreferredColorScheme, IPC::Reply<Optional<Gfx::ShareableBitmap>>) override;
     virtual void set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme) override;
     virtual void set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast) override;
     virtual void set_preferred_motion(Web::PageId page_id, Web::CSS::PreferredMotion) override;
@@ -327,7 +325,7 @@ private:
     virtual void run_javascript(Web::PageId page_id, String) override;
 
     virtual void did_open_dialog_in_another_process(Web::PageId page_id, Web::Page::PendingDialog dialog, Utf16String message) override;
-    virtual void color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
+    virtual void color_picker_update(Web::PageId page_id, u64 request_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
 
     virtual void request_translation_language_sample(Web::PageId page_id, IPC::Reply<Web::TranslationLanguageSample> reply) override;
     virtual void start_translation(Web::PageId page_id, String source_language, String target_language) override;
@@ -348,6 +346,7 @@ private:
     virtual void toggle_media_controls_state(Web::PageId page_id) override;
 
     virtual void take_document_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId, bool from_the_viewport) override;
+    virtual void take_tab_screenshot(Web::PageId, Compositing::ScreenshotRequestId, Web::HTML::CrossProcessId document_id, Optional<Gfx::IntRect> rect) override;
     virtual void take_dom_node_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId, Web::UniqueNodeID node_id) override;
     virtual void screenshot_finished(Web::PageId page_id, Compositing::ScreenshotRequestId) override;
 
@@ -374,7 +373,7 @@ private:
     virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
     virtual void unmark_text_from_input_method(Web::PageId page_id) override;
 
-    virtual void system_time_zone_changed() override;
+    virtual void set_system_time_zone(Utf16String) override;
     virtual void set_system_font_family(String family) override;
 
     virtual void set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer) override;

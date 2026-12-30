@@ -15,7 +15,7 @@ use super::input_extras::{ensure_input_extras, input_extras};
 use super::input_interaction::{commit_pending_changes, set_has_uncommitted_changes};
 use super::input_shadow_tree::suggestions_source_element;
 use super::input_state::{
-    self, INPUT_FACT_SUPPORTS_A_PICKER, facts, is_focusable, is_mutable, is_open, sanitize_value, set_is_open,
+    self, INPUT_FACT_SUPPORTS_A_PICKER, facts, is_mutable, is_open, sanitize_value, set_is_open,
     supports_data_list_suggestions, type_state,
 };
 use super::key_input::{InputType, TargetRange};
@@ -26,15 +26,16 @@ use super::text_control::{
     set_the_selection_range, set_user_validity, text_control_core,
 };
 use crate::dom::dispatch::{PlatformInputEvent, create_beforeinput_event, fire_input_event, fire_user_input_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
-use crate::dom::hooks::{self, SelectPickerItem, SelectPickerItemKind};
 use crate::dom::node_ref::NodeRef;
 use crate::editing::composition::is_composing;
 use crate::editing::history::forget_steps_for;
-use crate::html::focus::focused_area;
+use crate::html::focus::{focused_area, is_focusable};
 use crate::html::text_control::reveal_cursor_after_edit;
 use crate::html::text_control_editing::will_fire_user_edit_input_event;
+use crate::page::{self, SelectPickerItem, SelectPickerItemKind};
 use crate::stage::MainThread;
 
 unsafe extern "C" {
@@ -115,7 +116,7 @@ fn email_address_at_caret(
 /// The suggestions for what the user typed into `input`, the ones whose value starts with it first.
 fn matching_suggestions(main_thread: &mut MainThread<'_>, input: NodeRef) -> Vec<(ak::Utf16String, ak::Utf16String)> {
     if !input.is_connected()
-        || !hooks::is_fully_active(main_thread, input.document())
+        || !is_fully_active(input.document())
         || focused_area(input.document()) != Some(input)
         || !is_mutable(main_thread, input, facts(type_state(input)))
         || !is_focusable(main_thread, input)
@@ -170,13 +171,8 @@ fn matching_suggestions(main_thread: &mut MainThread<'_>, input: NodeRef) -> Vec
 }
 
 /// Has the page show `suggestions` below `input`, and answers whether it took the request.
-fn request_drop_down_box(
-    main_thread: &mut MainThread<'_>,
-    input: NodeRef,
-    suggestions: &[Suggestion],
-    highlighted_index: Option<usize>,
-) -> bool {
-    let items: Vec<_> = suggestions
+fn request_drop_down_box(input: NodeRef, suggestions: &[Suggestion], highlighted_index: Option<usize>) -> bool {
+    let items = suggestions
         .iter()
         .enumerate()
         .map(|(index, suggestion)| SelectPickerItem {
@@ -184,11 +180,11 @@ fn request_drop_down_box(
             selected: highlighted_index == Some(index),
             disabled: false,
             id: suggestion.id,
-            label: suggestion.label.clone().into_raw(),
-            value: suggestion.value.clone().into_raw(),
+            label: suggestion.label.clone(),
+            value: suggestion.value.clone(),
         })
         .collect();
-    hooks::request_select_dropdown(main_thread, input, &items)
+    (page::hooks().request_select_dropdown)(input.cell(), items)
 }
 
 /// Shows the suggestions that match the value of `input`, or closes its drop-down box if there are none. Answers
@@ -200,7 +196,7 @@ pub(crate) fn show_data_list_suggestions(main_thread: &mut MainThread<'_>, input
 
     let matches = matching_suggestions(main_thread, input);
     if matches.is_empty() {
-        close_data_list_suggestions(main_thread, input);
+        close_data_list_suggestions(input);
         return false;
     }
 
@@ -216,7 +212,7 @@ pub(crate) fn show_data_list_suggestions(main_thread: &mut MainThread<'_>, input
             }
         })
         .collect();
-    if !request_drop_down_box(main_thread, input, &suggestions, None) {
+    if !request_drop_down_box(input, &suggestions, None) {
         return false;
     }
     shown.suggestions.replace(suggestions);
@@ -226,11 +222,11 @@ pub(crate) fn show_data_list_suggestions(main_thread: &mut MainThread<'_>, input
 }
 
 /// Closes the drop-down box of `input`, and answers whether it was open.
-pub(crate) fn close_data_list_suggestions(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
+pub(crate) fn close_data_list_suggestions(input: NodeRef) -> bool {
     if !is_open(input) || facts(type_state(input)) & INPUT_FACT_SUPPORTS_A_PICKER != 0 {
         return false;
     }
-    hooks::close_select_dropdown(main_thread, input);
+    (page::hooks().close_select_dropdown)(input.cell());
     did_close(input);
     true
 }
@@ -264,7 +260,7 @@ pub(crate) fn move_highlight(main_thread: &mut MainThread<'_>, input: NodeRef, d
         None if down => 0,
         None => last,
     };
-    if !request_drop_down_box(main_thread, input, &suggestions, Some(index)) {
+    if !request_drop_down_box(input, &suggestions, Some(index)) {
         return false;
     }
     shown.highlighted_index.set(Some(index));
@@ -285,7 +281,7 @@ pub(crate) fn accept_highlighted_suggestion(main_thread: &mut MainThread<'_>, in
         let suggestions = shown.suggestions.borrow();
         Some(suggestions.get(shown.highlighted_index.get()?)?.value.clone())
     });
-    close_data_list_suggestions(main_thread, input);
+    close_data_list_suggestions(input);
     let Some(choice) = choice else {
         return false;
     };

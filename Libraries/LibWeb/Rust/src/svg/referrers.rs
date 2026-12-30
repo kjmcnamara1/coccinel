@@ -8,11 +8,11 @@
 //! pattern their href names, and the elements whose style names markers, masks or clip paths.
 
 use crate::dom::element::as_element;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks::IsSubtreeRoot;
+use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodePointer;
-use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{BorrowedString, units_equal};
@@ -25,23 +25,6 @@ use ak::{Utf16FlyString, Utf16StringUnits};
 use core::cell::{Cell, RefCell};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
-
-/// The reason C++ gives the layout tree update that web_svg_request_layout_tree_rebuild() requests.
-#[repr(u8)]
-pub(crate) enum LayoutTreeRebuild {
-    UseElementShadowTree = 0,
-    ResourceContentChange = 1,
-    ConditionalProcessingAttributeChange = 2,
-    ResourceElementRemoved = 3,
-}
-
-unsafe extern "C" {
-    /// Has the layout tree of `element` rebuilt for `reason`.
-    pub(crate) fn web_svg_request_layout_tree_rebuild(element: RawNodeRef, reason: LayoutTreeRebuild);
-
-    /// Has `element` laid out again.
-    pub(crate) fn web_svg_request_layout_update(element: RawNodeRef);
-}
 
 /// The IDs of the resources that the style of an element names: its markers, and the masks and the clip path of its CSS
 /// box.
@@ -295,24 +278,16 @@ pub(crate) fn set_referenced_resource_ids(
 
 /// Republishes the patterns whose `href` chain passes through `id`, and has the layout trees of the elements whose
 /// style names `id` rebuilt, for `id` now names another element in the document `document`, or none.
-///
-/// # Safety
-///
-/// The document must be live, `id` the raw word of a live Utf16FlyString, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_resource_id_changed(document: EntryNode<'_>, id: usize) {
-    let (mut main_thread, document) = document.enter();
+pub(crate) fn resource_id_changed(main_thread: &mut MainThread<'_>, document: NodeRef, id: &Utf16FlyString) {
     let Some(references) = document_references(document) else {
         return;
     };
-    // SAFETY: Guaranteed by the caller.
-    let id = unsafe { Utf16FlyString::from_raw_borrowed(id) };
-    republish_patterns_inheriting_from(&mut main_thread, references, id.as_units());
+    republish_patterns_inheriting_from(main_thread, references, id.as_units());
 
     let referrers: Vec<NodeRef> = references
         .resource_referrers
         .borrow()
-        .get(&id)
+        .get(id)
         .map(|referrers| {
             referrers
                 .values()
@@ -322,7 +297,6 @@ pub unsafe extern "C" fn rust_svg_resource_id_changed(document: EntryNode<'_>, i
         })
         .unwrap_or_default();
     for referrer in referrers {
-        // SAFETY: The referrer is live.
-        unsafe { web_svg_request_layout_tree_rebuild(referrer, LayoutTreeRebuild::ResourceContentChange) };
+        set_needs_layout_tree_update(main_thread, referrer, LayoutTreeUpdateReason::SVGResourceContentChange);
     }
 }

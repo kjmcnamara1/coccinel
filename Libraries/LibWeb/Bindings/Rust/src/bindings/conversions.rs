@@ -19,22 +19,25 @@ use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, ErrorKind, ErrorType, FunctionObject, Gc,
     GcRefCell, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, Promise, PromiseCapability, PropertyKey,
     Realm, ThrowCompletionOr, Trace, TypedArrayBase, TypedArrayKind, Value, Vm, create_typed_array_on_buffer,
-    get_iterator_from_method_impl, get_view_byte_length, host_class_of, host_data_of, is_typed_array_out_of_bounds,
-    is_view_out_of_bounds, iterated_array_like_element, iterator_step_value, make_data_view_with_buffer_witness_record,
-    make_typed_array_with_buffer_witness_record, packed_array_iteration_is_unobservable, to_well_formed,
-    typed_array_byte_length, wrappable_of,
+    get_iterator_from_method_impl, get_view_byte_length, host_class_of, host_data_of, is_host_instance_of,
+    is_typed_array_out_of_bounds, is_view_out_of_bounds, iterated_array_like_element, iterator_step_value,
+    make_data_view_with_buffer_witness_record, make_typed_array_with_buffer_witness_record,
+    packed_array_iteration_is_unobservable, to_well_formed, typed_array_byte_length, wrappable_of,
 };
 
 use crate::ak_format::ak_formatted;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Interface, Ref, create_dictionary_object, wrap};
+use crate::bindings::intrinsics::cpp_wrapper_class;
 use crate::bindings::promise::WebIdlPromise;
-use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
-use crate::bindings::services::{web_bindings_window_proxy_in_world, web_bindings_wrappable_implements_interface};
+use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
+use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{CallContext, WebIdlResult};
-use crate::html::window_proxy::{WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_object_if_created};
+use crate::html::window_proxy::{
+    WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_for, window_proxy_object_if_created,
+};
 
 /// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed.
 #[repr(transparent)]
@@ -63,7 +66,7 @@ impl UsvString {
     pub(crate) fn utf8_length(&self) -> usize {
         match self.units() {
             Utf16StringUnits::Ascii(bytes) => bytes.len(),
-            Utf16StringUnits::Latin1(bytes) => bytes.len() + bytes.iter().filter(|&&byte| byte >= 0x80).count(),
+            Utf16StringUnits::Latin1(bytes) => ak::utf8_length_from_latin1(bytes),
             Utf16StringUnits::Utf16(code_units) => utf8_length_from_valid_utf16(code_units),
         }
     }
@@ -82,35 +85,14 @@ impl UsvString {
                 bytes.len()
             }
             Utf16StringUnits::Latin1(bytes) => {
-                let mut length = 0;
-                for &byte in bytes {
-                    let mut buffer = [0; 2];
-                    let encoded = char::from(byte).encode_utf8(&mut buffer).as_bytes();
-                    output[length..length + encoded.len()].write_copy_of_slice(encoded);
-                    length += encoded.len();
-                }
-                length
+                // SAFETY: The caller provides enough room for the UTF-8 encoding.
+                unsafe { ak::convert_latin1_to_utf8(bytes, output) }
             }
             Utf16StringUnits::Utf16(code_units) => {
                 debug_assert!(output.len() >= utf8_length_from_valid_utf16(code_units));
                 // SAFETY: A USVString is well-formed, and the caller gives the output room for its encoding.
                 unsafe { convert_valid_utf16_to_utf8(code_units, output) }
             }
-        }
-    }
-
-    /// The string without its first code unit, if that is the ASCII character.
-    pub(crate) fn strip_ascii_prefix(&self, prefix: u8) -> Option<Self> {
-        match self.units() {
-            Utf16StringUnits::Ascii(bytes) => bytes.strip_prefix(&[prefix]).map(Self::from_ascii),
-            Utf16StringUnits::Latin1(bytes) => bytes.strip_prefix(&[prefix]).map(|rest| {
-                Self(Utf16String::from_utf16(
-                    &rest.iter().map(|&byte| u16::from(byte)).collect::<Vec<_>>(),
-                ))
-            }),
-            Utf16StringUnits::Utf16(code_units) => code_units
-                .strip_prefix(&[u16::from(prefix)])
-                .map(|rest| Self(Utf16String::from_utf16(rest))),
         }
     }
 
@@ -136,17 +118,18 @@ impl UsvString {
     }
 
     pub(crate) fn to_utf8(&self) -> String {
-        match self.units() {
-            Utf16StringUnits::Ascii(bytes) => String::from_utf8(bytes.to_vec()),
-            Utf16StringUnits::Latin1(bytes) => Ok(bytes.iter().map(|&byte| char::from(byte)).collect()),
-            Utf16StringUnits::Utf16(code_units) => String::from_utf16(code_units).map_err(|_| unreachable!()),
-        }
-        .expect("a USVString is well-formed")
+        ak::Utf16View::from(self.units())
+            .to_utf8_if_well_formed()
+            .expect("a USVString is well-formed")
     }
 
     /// The string of the code units, with U+FFFD in place of every surrogate that is not part of a pair.
     pub(crate) fn from_utf16_replacing_lone_surrogates(code_units: &[u16]) -> Self {
-        Self(to_well_formed(&Utf16String::from_utf16(code_units)))
+        Self(
+            ak::Utf16View::Utf16(code_units)
+                .replace_unpaired_surrogates()
+                .unwrap_or_else(|| Utf16String::from_utf16(code_units)),
+        )
     }
 }
 
@@ -163,6 +146,11 @@ pub(crate) struct ByteString {
 }
 
 impl ByteString {
+    pub(crate) fn from_latin1_string(string: Utf16String) -> Self {
+        assert!(!matches!(string.as_units(), Utf16StringUnits::Utf16(_)));
+        Self { string }
+    }
+
     pub(crate) fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
         Self {
             string: Utf16String::from_latin1(bytes.as_ref()),
@@ -202,7 +190,11 @@ pub(crate) fn to_usv_string(vm: &Vm, value: Value) -> ThrowCompletionOr<UsvStrin
     let string = to_dom_string(vm, value)?;
 
     // 2. Return an IDL USVString value that is the result of converting string to a sequence of scalar values.
-    Ok(UsvString(to_well_formed(&string)))
+    Ok(UsvString(
+        ak::Utf16View::from(string.as_units())
+            .replace_unpaired_surrogates()
+            .unwrap_or(string),
+    ))
 }
 
 // https://webidl.spec.whatwg.org/#js-to-ByteString
@@ -1535,10 +1527,7 @@ impl CppInterface {
 /// Whether the object is a wrapper of an object that implements the interface, which LibWeb implements in C++ and
 /// knows by the value of its Web::Bindings::InterfaceName.
 pub(crate) fn implements_cpp_interface(object: Gc<Object>, interface_name: u16) -> bool {
-    wrappable_of(&object).is_some_and(|wrappable| {
-        // SAFETY: The wrappable of a live wrapper is live.
-        unsafe { web_bindings_wrappable_implements_interface(wrappable.as_ptr(), interface_name) }
-    })
+    is_host_instance_of(&object, cpp_wrapper_class(interface_name))
 }
 
 /// An object of an interface that LibWeb implements in C++ converted from a JS value,
@@ -1625,9 +1614,8 @@ pub(crate) unsafe fn window_proxy_of_realm(
 ) -> Option<CppInterface> {
     let vm = Vm::of_this_thread();
     let wrapper_world = wrapper_world_of(vm, realm);
-    // SAFETY: Guaranteed by the caller, the world is live, and LibWeb returns null or a live WindowProxy.
-    let window_proxy =
-        NonNull::new(unsafe { web_bindings_window_proxy_in_world(window_proxy, wrapper_world.as_ptr()) })?;
+    // SAFETY: Guaranteed by the caller.
+    let window_proxy = unsafe { window_proxy_for(NonNull::new(window_proxy)?, wrapper_world) };
     // SAFETY: As above.
     Some(CppInterface(unsafe {
         ensure_window_proxy_object(vm, window_proxy, realm)
@@ -1723,7 +1711,6 @@ impl FrozenArray {
 
 #[derive(Trace)]
 struct WorldArray {
-    #[gc(untraced)]
     world: WrapperWorld,
     array: FrozenArray,
 }

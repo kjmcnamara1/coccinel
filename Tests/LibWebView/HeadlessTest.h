@@ -32,7 +32,7 @@ class HeadlessApplication : public WebView::Application {
 public:
     explicit HeadlessApplication(Optional<ByteString> ladybird_binary_path);
 
-private:
+protected:
     virtual void create_platform_options(WebView::BrowserOptions&, WebView::RequestServerOptions&, WebView::WebContentOptions&) override;
     virtual Core::EventLoop& create_platform_event_loop() override { return Core::EventLoop::current(); }
     virtual bool should_coordinate_browser_process() const override { return false; }
@@ -47,6 +47,9 @@ public:
     HeadlessTestEnvironment& operator=(HeadlessTestEnvironment const&) = delete;
 
     ByteString const& directory() const { return m_directory; }
+
+    // Gives each test a deadline of its own in a suite whose tests share an environment.
+    void restart_timeout(unsigned timeout_seconds = 60);
 
     template<typename ApplicationType = HeadlessApplication>
     ErrorOr<NonnullOwnPtr<ApplicationType>> create_application(ReadonlySpan<StringView> extra_arguments = {})

@@ -120,7 +120,7 @@ inherits_event!(FetchEvent, ExtendableEvent, extendable_event);
 
 impl FetchEvent {
     fn create(vm: &Vm, realm: Gc<Realm>, event_type: &Utf16String, event_init: FetchEventInit) -> Ref<Self> {
-        let event = Event::new::<Self>(realm, event_type, &event_init.parent.parent);
+        let event = Event::new::<Self>(event_type, &event_init.parent.parent);
 
         // When an event is created the attribute must be initialized to a promise resolved with undefined.
         let preload_response = event_init
@@ -205,17 +205,17 @@ impl FetchEvent {
 
         // 2. If event's dispatch flag is unset, throw an "InvalidStateError" DOMException.
         if !event.core().dispatch() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_utf8("respondWith() was called on an event that is not being dispatched"),
+                "respondWith() was called on an event that is not being dispatched",
             ));
         }
 
         // 3. If event's respond-with entered flag is set, throw an "InvalidStateError" DOMException.
         if this.respond_with_entered_flag.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_utf8("respondWith() was already called on the event"),
+                "respondWith() was already called on the event",
             ));
         }
 
@@ -351,9 +351,9 @@ impl FetchEvent {
             unsafe { (dispatched.on_settled)(dispatched.ctx, outcome as u8, response, reader) };
         };
         let network_error = || {
-            Exception::Dom(
+            Exception::dom(
                 "NetworkError",
-                Utf16String::from_utf8("The service worker did not respond to the fetch event with a response"),
+                "The service worker did not respond to the fetch event with a response",
             )
         };
 

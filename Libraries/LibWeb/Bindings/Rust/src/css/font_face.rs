@@ -21,7 +21,7 @@ use libgfx_rust::face_font::RenderingTypeface;
 use libgfx_rust::font::PendingFontState;
 use libgfx_rust::typeface::Typeface;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Realm, Trace, Value, Vm,
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Realm, RecordedCell, Trace, Value, Vm,
 };
 use libweb_rust::NativeStyleSheet;
 use libweb_rust::fonts::{
@@ -157,14 +157,14 @@ enum FontDisplayPeriod {
 // https://drafts.csswg.org/css-font-loading/#fontface
 #[derive(Trace)]
 pub(crate) struct FontFace {
-    this: Cell<Option<Ref<FontFace>>>,
+    this: RecordedCell<Option<Ref<FontFace>>>,
     environment: CppEnvironmentSettingsObject,
     #[gc(untraced)]
     id: FontFaceId,
 
-    font_status_promise: Cell<Option<StoredPromise>>, // [[FontStatusPromise]]
+    font_status_promise: RecordedCell<Option<StoredPromise>>, // [[FontStatusPromise]]
     #[gc(untraced)]
-    data: RefCell<Box<[u8]>>,      // [[Data]]
+    data: RefCell<Box<[u8]>>,              // [[Data]]
     #[gc(untraced)]
     urls: RefCell<Rc<[LoadableFontSource]>>, // [[Urls]]
     #[gc(untraced)]
@@ -178,7 +178,7 @@ pub(crate) struct FontFace {
     /// period has not failed.
     #[gc(untraced)]
     rendering_typeface: RenderingTypeface,
-    font_loader: Cell<Option<FontLoaderRef>>,
+    font_loader: RecordedCell<Option<FontLoaderRef>>,
 
     // https://drafts.csswg.org/css-fonts-4/#font-display-timeline
     #[gc(untraced)]
@@ -192,7 +192,7 @@ pub(crate) struct FontFace {
     font_download_completed: Cell<bool>,
 
     is_from_injected_style_sheet: bool,
-    css_connection: Cell<Option<CssConnectionRef>>,
+    css_connection: RecordedCell<Option<CssConnectionRef>>,
     containing_sets: GcRefCell<Vec<Ref<FontFaceSet>>>,
 }
 
@@ -224,17 +224,17 @@ impl FontFace {
     fn create(vm: &Vm, environment: CppEnvironmentSettingsObject, is_from_injected_style_sheet: bool) -> Ref<Self> {
         let id = FontFaceId::next();
         let font_face = allocate(vm, |_| Self {
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             environment,
             id,
-            font_status_promise: Cell::new(None),
+            font_status_promise: RecordedCell::new(None),
             data: RefCell::default(),
             urls: RefCell::new(Rc::new([])),
             status: Cell::new(FontFaceLoadStatus::Unloaded),
             values: RefCell::default(),
             parsed_font: RefCell::new(None),
             rendering_typeface: RenderingTypeface::default(),
-            font_loader: Cell::new(None),
+            font_loader: RecordedCell::new(None),
             font_download_timer_start: Cell::new(None),
             font_download_timer: GcRefCell::new(None),
             font_display_time_for_testing: Cell::new(None),
@@ -242,7 +242,7 @@ impl FontFace {
             font_display_failed: Cell::new(false),
             font_download_completed: Cell::new(false),
             is_from_injected_style_sheet,
-            css_connection: Cell::new(None),
+            css_connection: RecordedCell::new(None),
             containing_sets: GcRefCell::new(Vec::new()),
         });
         font_face.this.set(Some(font_face));
@@ -767,7 +767,7 @@ impl FontFace {
 
                     // 2. Otherwise, reject font face’s [[FontStatusPromise]] with a DOMException named "SyntaxError"
                     //    and set font face’s status attribute to "error".
-                    font_face.reject_status_promise(vm, Exception::syntax_error(error_message));
+                    font_face.reject_status_promise(vm, Exception::Dom("SyntaxError", error_message));
 
                     font_face.did_finish_loading_in_containing_sets(vm, false);
                 });
@@ -800,9 +800,7 @@ impl FontFace {
         //    If any of them fail to parse correctly, reject font face’s [[FontStatusPromise]] with a DOMException named "SyntaxError",
         //    set font face’s corresponding attributes to the empty string, and set font face’s status attribute to "error".
         //    Otherwise, set font face’s corresponding attributes to the serialization of the parsed values.
-        let invalid = |name: &str| {
-            Exception::syntax_error(Utf16String::from_utf8(&format!("FontFace constructor: Invalid {name}")))
-        };
+        let invalid = |name: &str| Exception::dom("SyntaxError", &format!("FontFace constructor: Invalid {name}"));
         let length = font_face.length_resolution_context(vm);
         let try_set_descriptor = |descriptor: FontFaceDescriptor, string: &Utf16String| match parse_value_for_descriptor(
             FONT_FACE_AT_RULE,
@@ -858,7 +856,7 @@ impl FontFace {
         if font_face.data.borrow().is_empty() && !font_face.has_urls() {
             font_face.reject_status_promise(
                 vm,
-                Exception::syntax_error(Utf16String::from_ascii(b"FontFace constructor: Invalid font source")),
+                Exception::dom("SyntaxError", "FontFace constructor: Invalid font source"),
             );
         }
 
@@ -906,10 +904,13 @@ impl FontFace {
         // If it does not match the grammar, throw a SyntaxError; otherwise, set the attribute to the serialization of
         // the parsed value.
         let Some(value) = parse_value_for_descriptor(FONT_FACE_AT_RULE, descriptor.name(), string) else {
-            return Err(Exception::syntax_error(Utf16String::from_utf8(&format!(
-                "FontFace.{} setter: Invalid descriptor value",
-                attribute_name(descriptor)
-            ))));
+            return Err(Exception::dom(
+                "SyntaxError",
+                &format!(
+                    "FontFace.{} setter: Invalid descriptor value",
+                    attribute_name(descriptor)
+                ),
+            ));
         };
         let vm = cx.vm();
         if let Some(connection) = self.css_connection.get() {
@@ -1113,7 +1114,7 @@ impl FontFace {
 }
 
 fn failed_to_load_font() -> Exception {
-    Exception::Dom("NetworkError", Utf16String::from_ascii(b"Failed to load font"))
+    Exception::dom("NetworkError", "Failed to load font")
 }
 
 /// The name of the attribute that reflects a descriptor.

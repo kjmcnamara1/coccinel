@@ -5,7 +5,7 @@
  */
 
 #include <Compositor/BackingStoreFactory.h>
-#include <Compositor/ConnectionFromClient.h>
+#include <Compositor/CompositorState.h>
 #include <Compositor/FontSkia.h>
 #include <Compositor/OpenGLContext.h>
 #include <Compositor/Sandbox.h>
@@ -22,9 +22,7 @@
 #include <LibCore/ResourceImplementationFile.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
-#include <LibGfx/Font/Font.h>
 #include <LibGfx/GpuDeviceIdentity.h>
-#include <LibIPC/SingleServer.h>
 #include <LibMain/Main.h>
 #include <LibPlatformFeatures/ProcessFeatures.h>
 
@@ -122,6 +120,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     if (enable_test_mode)
         Compositor::use_test_font_rendering();
+#if defined(AK_OS_WINDOWS)
+    Compositor::load_windows_text_settings();
+#endif
 
     Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(resource_root));
     if (force_fontconfig)
@@ -186,9 +187,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 #endif
 
-    auto client = TRY(IPC::take_over_accepted_client_from_system_server<Compositor::ConnectionFromClient>(
-        mach_server_name, move(skia_backend_context), enable_test_mode));
-    client->async_gpu_device_reported(move(gpu_device_identity), gpu_render_node);
+    auto compositor_state = Compositor::CompositorState::create(move(skia_backend_context), enable_test_mode);
+    TRY(compositor_state->connect_to_browser(mach_server_name, gpu_device_identity, gpu_render_node));
 
     if (stats_log)
         stats_log->start_sampling([](JsonObject& values) {

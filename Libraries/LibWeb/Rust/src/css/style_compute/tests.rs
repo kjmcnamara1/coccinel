@@ -166,6 +166,7 @@ fn element_adjustment_input() -> FfiBoxTypeTransformationInput {
         writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
         parent_writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
         is_svg_element: false,
+        is_outermost_svg_element: false,
         parent_display: FfiDisplay::block(),
         is_wbr_element: false,
         disallow_display_contents: false,
@@ -444,7 +445,7 @@ fn every_unit_but_container_relative_ones_resolves_against_its_basis() {
         ("px", 1.0, false),
         ("cm", 96.0 / 2.54, false),
         ("mm", 96.0 / 25.4, false),
-        ("Q", 96.0 / 101.6, false),
+        ("q", 96.0 / 101.6, false),
         ("in", 96.0, false),
         ("pt", 96.0 / 72.0, false),
         ("pc", 16.0, false),
@@ -930,7 +931,6 @@ fn svg_axis_case(svg: bool, vertical: bool) -> [f64; 3] {
                 &mut results,
                 &mut color_scheme,
                 false,
-                false,
             );
         }
         [prop::WIDTH, prop::HEIGHT, prop::MARGIN_LEFT].map(|property| match writer.get(property).unwrap().data() {
@@ -1063,7 +1063,6 @@ fn font_phase_axis_case(
                         None,
                         &mut results,
                         &mut color_scheme,
-                        false,
                         false,
                     );
                 }

@@ -16,7 +16,6 @@
 #include <LibURL/Origin.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/Bindings/PerformanceNavigationTiming.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossOriginIsolationMode.h>
@@ -24,6 +23,7 @@
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 
 namespace Web::HTML {
 
@@ -54,9 +54,6 @@ struct NavigationParams : GC::Cell {
 
     // AD-HOC: The unsafe shared current time from before navigable's active document unloaded.
     Optional<double> unsafe_navigation_start_time;
-
-    // A window environment reserved during the fetch takes over this target browsing context.
-    GC::Ptr<BrowsingContext> reserved_environment_target_browsing_context;
 
     // null or an algorithm accepting a Document, once it has been created
     GC::Ptr<GC::Function<void(DOM::Document&)>> commit_early_hints { nullptr };

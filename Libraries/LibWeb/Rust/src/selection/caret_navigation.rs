@@ -23,7 +23,9 @@ use crate::css::css_enums::{keyword, white_space_collapse};
 use crate::css::css_pixels::CssPixels;
 use crate::css::property_metadata::property_id;
 use crate::dom::character_data::{grapheme_segmenter, word_segmenter};
+use crate::dom::document::{UpdateLayoutReason, update_layout_if_needed_for_node};
 use crate::dom::editability;
+use crate::dom::flat_tree::{Document, FlatTree};
 use crate::dom::hooks;
 
 use crate::dom::node_class::NodeClassId;
@@ -38,7 +40,7 @@ use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts::kind_is_replaced_box;
 use crate::layout::query::inline_cursor::{LineEdge, OppositeRun, RunExtent};
 use crate::layout::script_entries::{
-    FfiCaretPosition, layout_script_forced_break_ends_empty_line, paintable_absolute_padding_box_rect,
+    FfiCaretPosition, layout_script_forced_break_ends_empty_line, page_padding_box_rect,
 };
 use crate::layout::shell_reads::layout_row_containing_block_if_live;
 use crate::painting::ffi::{
@@ -297,7 +299,7 @@ impl<'m> Navigator<'_, 'm> {
         {
             return;
         }
-        hooks::update_layout_if_needed_for_node(self.main_thread, node, hooks::LayoutRead::CaretGeometry);
+        update_layout_if_needed_for_node(self.main_thread, node, UpdateLayoutReason::CursorLineNavigation);
         self.layout_updated_for = Some(node);
     }
 
@@ -490,12 +492,22 @@ impl<'m> Navigator<'_, 'm> {
         if !self.boundary_visual_lines_share_line(before, after) {
             return false;
         }
-        let mut node = next_in_pre_order(before, None);
+        // NB: Navigation in editable content finds adjacent text in the order of the DOM tree.
+        let is_editable = self.is_editable(before);
+        let next = |node| match is_editable {
+            true => next_in_pre_order(node, None),
+            false => Document::Selectable.next(node, None),
+        };
+        let holds_after = |node: NodeRef| match is_editable {
+            true => node.is_inclusive_ancestor_of(after),
+            false => Document::Selectable.is_inclusive_ancestor(node, after),
+        };
+        let mut node = next(before);
         while let Some(current) = node
             && current != after
         {
-            node = next_in_pre_order(current, None);
-            if current.is_inclusive_ancestor_of(after) {
+            node = next(current);
+            if holds_after(current) {
                 continue;
             }
             if is_text(current) {
@@ -666,7 +678,6 @@ impl<'m> Navigator<'_, 'm> {
     }
 
     fn adjacent_caret_host(&self, from: NodeRef, scope: NodeRef, direction: SelectionDirection) -> Option<NodeRef> {
-        let editable = editability::is_in_editable_subtree(self.main_thread(), scope);
         let mut node = from;
         loop {
             node = match direction {
@@ -680,13 +691,42 @@ impl<'m> Navigator<'_, 'm> {
             if node.is_inclusive_ancestor_of(from) {
                 continue;
             }
-            if editable {
-                if self.is_caret_host_child(node) {
-                    return Some(node);
-                }
-            } else if editability::is_in_editable_subtree(self.main_thread(), node) {
+            if self.is_caret_host_child(node) {
+                return Some(node);
+            }
+        }
+    }
+
+    /// The block around `text` in the flat tree that has a box.
+    fn flat_tree_block_around(&mut self, text: NodeRef) -> NodeRef {
+        let mut node = text;
+        while let Some(parent) = Document::Selectable.parent(node) {
+            node = parent;
+            if self.layout_row(node).is_some() && self.is_block_node(node) {
+                break;
+            }
+        }
+        node
+    }
+
+    /// The rendered text next to `text`, which is not editable, in the flat tree within the block around it, unless
+    /// editable content comes first.
+    fn adjacent_non_editable_text(&mut self, text: NodeRef, direction: SelectionDirection) -> Option<NodeRef> {
+        let block = self.flat_tree_block_around(text);
+        if editability::is_in_editable_subtree(self.main_thread(), block) {
+            return None;
+        }
+        self.update_layout_for(block);
+        let mut node = text;
+        loop {
+            node = match direction {
+                SelectionDirection::Forward => Document::Selectable.next(node, Some(block))?,
+                SelectionDirection::Backward => Document::Selectable.previous(node)?,
+            };
+            if node == block || editability::is_in_editable_subtree(self.main_thread(), node) {
                 return None;
-            } else if is_text(node) && self.text_node_has_rendered_text(node) {
+            }
+            if is_text(node) && self.text_node_has_rendered_text(node) {
                 return Some(node);
             }
         }
@@ -1115,10 +1155,11 @@ impl<'m> Navigator<'_, 'm> {
             }
 
             let moved_location = moved.then_some(location);
-            let Some(editing_host) = editing_host else {
-                return moved_location;
+            let adjacent = match editing_host {
+                Some(editing_host) => self.adjacent_caret_host(text, editing_host, direction),
+                None => self.adjacent_non_editable_text(text, direction),
             };
-            let Some(adjacent) = self.adjacent_caret_host(text, editing_host, direction) else {
+            let Some(adjacent) = adjacent else {
                 return moved_location;
             };
             if self.is_atomic_inline_caret_host(adjacent) {
@@ -1278,7 +1319,7 @@ impl<'m> Navigator<'_, 'm> {
 
         // INTEROP: A page is the smaller of the editing host and viewport heights, less 12.5% (or on macOS, at least 40
         //          CSS pixels) of overlap. A page move walks lines until the next one would be farther away than that.
-        let padding_box_rect = paintable_absolute_padding_box_rect(self.host, editing_host_row);
+        let padding_box_rect = page_padding_box_rect(self.host, editing_host_row).on_page();
         let page_height = padding_box_rect.height.to_int().min(viewport_height);
         if page_height <= 0 {
             return None;
@@ -1691,12 +1732,7 @@ impl<'m> Navigator<'_, 'm> {
                 let adjacent = if let Some(text) = text
                     && !self.is_editable(text)
                 {
-                    let block = self.block_node_of_node(text)?;
-                    if editability::is_in_editable_subtree(self.main_thread(), block) {
-                        return None;
-                    }
-                    self.update_layout_for(block);
-                    let target = self.adjacent_caret_host(text, block, direction)?;
+                    let target = self.adjacent_non_editable_text(text, direction)?;
                     let (before, after) = if forward { (text, target) } else { (target, text) };
                     if !self.boundary_visual_lines_share_inline_context(before, after) {
                         return None;

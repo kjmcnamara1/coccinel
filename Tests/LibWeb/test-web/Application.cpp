@@ -18,7 +18,6 @@
 #include <LibDatabase/Database.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGamepad/SDLGamepadSource.h>
-#include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -107,6 +106,10 @@ void Application::create_platform_options(WebView::BrowserOptions& browser_optio
     browser_options.headless_mode = WebView::HeadlessMode::Test;
     browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
 
+    // Never send a cookie without a SameSite attribute on a cross-site POST. Otherwise, it's sent while it's recent, so a
+    // test's result depends on how long the test runs.
+    browser_options.lax_allowing_unsafe_cookies = HTTP::Cookie::LaxAllowingUnsafe::No;
+
     request_server_options.http_disk_cache_mode = WebView::HTTPDiskCacheMode::Testing;
 
     // Every test is served from a site of its own, so a site's RequestServer is never used again once its test is done.
@@ -144,11 +147,11 @@ void Application::create_platform_options(WebView::BrowserOptions& browser_optio
     }
 }
 
-ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file) const
+ErrorOr<ByteString> Application::default_download_directory() const
 {
     if (!downloads_directory.has_value())
         return Error::from_errno(ECANCELED);
-    return LexicalPath::join(*downloads_directory, Web::sanitize_suggested_download_filename(file));
+    return *downloads_directory;
 }
 
 NonnullOwnPtr<WebView::NotificationBackend> Application::create_notification_backend()

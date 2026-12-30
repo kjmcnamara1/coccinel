@@ -193,7 +193,7 @@ impl Regex {
             literal_fast_path.is_none().then_some(&parsed),
         );
         if literal_fast_path.is_none() {
-            hints.find_start_characters_if_no_other_start_hint(&program);
+            hints.find_start_and_trailing_characters(&program);
         }
         // NB: The analysis above looks at the splits that this replaces.
         if literal_fast_path.is_none() || flags.sticky {
@@ -248,6 +248,25 @@ impl Regex {
     /// Test whether the regex matches anywhere in the input.
     pub fn test(&self, input: &[u16], start: usize) -> vm::VmResult {
         self.test_input(input, start)
+    }
+
+    pub fn instruction_count(&self) -> usize {
+        self.program.instructions.len()
+    }
+
+    /// Limits VM steps across all candidate positions. Exhausting the budget interrupts the search.
+    /// Returns the result, and the number of steps taken.
+    pub fn test_with_budget(&self, input: &[u16], start: usize, budget: u64) -> (vm::VmResult, u64) {
+        let mut scratch = self.scratch.borrow_mut();
+        vm::test_with_budget(
+            &self.program,
+            input,
+            start,
+            &self.hints,
+            &mut scratch,
+            self.flags.sticky,
+            budget,
+        )
     }
 
     pub fn test_latin1(&self, input: &[u8], start: usize) -> vm::VmResult {
@@ -385,7 +404,8 @@ impl Regex {
             pos = alternatives.find_start(input, pos, end)?;
             let first_ch = input.code_unit(pos);
             for alt in &alternatives.literals {
-                if alt[0] == first_ch && input.matches_u16_at(pos, alt) {
+                // NB: Many alternatives are one code unit long, such as those of /\r\n|\r|\n/.
+                if alt[0] == first_ch && (alt.len() == 1 || input.matches_u16_at(pos, alt)) {
                     return Some(MatchPair {
                         start: pos,
                         end: pos + alt.len(),
@@ -549,6 +569,27 @@ mod tests {
             assert_eq!(found, Regex::literal_alt_search(input.as_bytes(), start, &alts, &flags));
         }
         found.map(|found| [found.start, found.end])
+    }
+
+    #[test]
+    fn a_budget_bounds_one_search_and_resets_for_the_next() {
+        for pattern in ["z", "a+z", "a+?z", "(a+)\\1z", "(?=a+z)"] {
+            let regex = Regex::compile(pattern, Flags::default(), |_| ()).unwrap();
+            let units: Vec<_> = ("a".repeat(128) + "z").encode_utf16().collect();
+            assert_eq!(regex.test_with_budget(&units, 0, 100).0, vm::VmResult::Interrupted);
+            assert_eq!(regex.test_with_budget(&units, 0, 50_000).0, vm::VmResult::Match);
+            assert_eq!(regex.test(&units, 0), vm::VmResult::Match);
+        }
+    }
+
+    #[test]
+    fn greedy_repetition_counts_toward_the_search_budget() {
+        let regex = Regex::compile("^a+!$", Flags::default(), |_| ()).unwrap();
+        let units: Vec<_> = ("a".repeat(49_980) + "!").encode_utf16().collect();
+        let (result, steps) = regex.test_with_budget(&units, 0, 50_000);
+        assert_eq!(result, vm::VmResult::Match);
+        assert!((49_980..50_000).contains(&steps), "{steps}");
+        assert_eq!(regex.test_with_budget(&units, 0, steps).0, vm::VmResult::Interrupted);
     }
 
     #[test]

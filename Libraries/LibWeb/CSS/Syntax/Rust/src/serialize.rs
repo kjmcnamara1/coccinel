@@ -67,13 +67,6 @@ impl TextSink {
         }
     }
 
-    /// Empties the sink and keeps its memory.
-    fn clear(&mut self) {
-        self.ascii.clear();
-        self.utf16.clear();
-        self.is_ascii = true;
-    }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -112,6 +105,23 @@ impl TextSink {
             self.ascii.extend_from_slice(text.as_bytes());
         } else {
             self.utf16.extend(text.bytes().map(u16::from));
+        }
+    }
+
+    /// Writes each item with `write`, and `separator` between two items.
+    // NB: Always inlined, so that a constant separator is as cheap as it is in a loop written by hand.
+    #[inline(always)]
+    pub fn push_separated<T>(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+        separator: &str,
+        mut write: impl FnMut(&mut Self, T),
+    ) {
+        for (index, item) in items.into_iter().enumerate() {
+            if index > 0 {
+                self.push_ascii(separator);
+            }
+            write(self, item);
         }
     }
 
@@ -255,39 +265,6 @@ pub fn serialize_component_values_to_utf16(
         ));
     }
     sink.into_utf16()
-}
-
-thread_local! {
-    static SERIALIZATION_SINK: std::cell::Cell<Option<TextSink>> = const { std::cell::Cell::new(None) };
-}
-
-/// Serializes `values` into `out` in place of what it holds, with the memory of the last serialization of the thread
-/// for the work in between.
-pub fn serialize_component_values_into_utf16(
-    values: &[crate::component_value::ComponentValue],
-    mode: ComponentSerializationMode,
-    out: &mut Vec<u16>,
-) {
-    let mut sink = SERIALIZATION_SINK.take().unwrap_or_default();
-    sink.clear();
-    if !serialize_component_values_into(&mut sink, values, mode) {
-        sink.clear();
-        assert!(serialize_component_values_into(
-            &mut sink,
-            values,
-            ComponentSerializationMode::Normalized,
-        ));
-    }
-    out.clear();
-    if sink.is_ascii {
-        out.extend(sink.ascii.iter().map(|&byte| u16::from(byte)));
-    } else {
-        out.extend_from_slice(&sink.utf16);
-    }
-    // NB: The thread keeps the memory for the next serialization, but not the memory of one very large one.
-    if sink.ascii.capacity() <= 4096 && sink.utf16.capacity() <= 4096 {
-        SERIALIZATION_SINK.set(Some(sink));
-    }
 }
 
 pub fn normalized_component_values_equal(
@@ -512,12 +489,15 @@ pub fn serialize_a_string_sink(sink: &mut TextSink, contents: &TextSink) {
 
 /// Transfers a native `AK::Utf16String` ownership reference without copying.
 pub fn sink_into_raw(sink: TextSink) -> usize {
-    let string = if sink.is_ascii {
+    sink_into_string(sink).into_raw()
+}
+
+pub fn sink_into_string(sink: TextSink) -> ak::Utf16String {
+    if sink.is_ascii {
         // SAFETY: The ASCII representation is valid UTF-8.
         let text = unsafe { str::from_utf8_unchecked(&sink.ascii) };
         ak::Utf16String::from_utf8(text)
     } else {
         ak::Utf16String::from_utf16(&sink.utf16)
-    };
-    string.into_raw()
+    }
 }

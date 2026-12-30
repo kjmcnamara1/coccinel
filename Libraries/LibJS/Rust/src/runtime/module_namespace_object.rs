@@ -12,7 +12,7 @@ use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -32,7 +32,7 @@ use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::same_value;
-use crate::utf16::{Utf16View, to_utf16_fly_string};
+use crate::utf16::to_utf16_fly_string;
 
 /// The names of the exports, sorted, each with what it resolved to once it was read.
 struct Exports(IndexMap<Utf16FlyString, Cell<Option<ExportTarget>>, foldhash::fast::RandomState>);
@@ -43,6 +43,11 @@ unsafe impl Trace for Exports {
         for target in self.0.values() {
             target.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The targets are outside the heap, and the object dirties itself when it resolves one.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -65,7 +70,6 @@ pub static MODULE_NAMESPACE_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_define_own_property: Some(ModuleNamespaceObject::internal_define_own_property),
     internal_has_property: Some(ModuleNamespaceObject::internal_has_property),
     internal_get: Some(ModuleNamespaceObject::internal_get),
-    is_cacheable_for_property_absence: false,
     internal_set: Some(ModuleNamespaceObject::internal_set),
     internal_delete: Some(ModuleNamespaceObject::internal_delete),
     internal_own_property_keys: Some(ModuleNamespaceObject::internal_own_property_keys),
@@ -74,14 +78,6 @@ pub static MODULE_NAMESPACE_OBJECT_METHODS: ObjectMethods = ObjectMethods {
 };
 
 define_cell!(ModuleNamespaceObject, Object, extends: [Object], methods: MODULE_NAMESPACE_OBJECT_METHODS);
-
-impl core::ops::Deref for ModuleNamespaceObject {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 /// The module namespace object an internal method of a module namespace object was called on.
 fn as_module_namespace_object(object: &Object) -> &ModuleNamespaceObject {
@@ -97,27 +93,22 @@ impl ModuleNamespaceObject {
     ) -> Gc<ModuleNamespaceObject> {
         // Note: We just perform step 6 of 10.4.6.12 ModuleNamespaceCreate ( module, exports ), https://tc39.es/ecma262/#sec-modulenamespacecreate
         // 6. Let sortedExports be a List whose elements are the elements of exports ordered as if an Array of the same values had been sorted using %Array.prototype.sort% using undefined as comparefn.
-        exports.sort_by(|lhs, rhs| {
-            let (lhs, rhs) = (Utf16View::of_fly_string(lhs), Utf16View::of_fly_string(rhs));
-            if lhs.is_code_unit_less_than(rhs) {
-                core::cmp::Ordering::Less
-            } else if rhs.is_code_unit_less_than(lhs) {
-                core::cmp::Ordering::Greater
-            } else {
-                core::cmp::Ordering::Equal
-            }
-        });
+        exports.sort();
 
-        realm.create_object(vm, |_| ModuleNamespaceObject {
-            base: Object::new_with_prototype(
+        realm.create_object(vm, |_| {
+            let base = Object::new_with_prototype(
                 vm,
                 Self::CLASS,
                 realm,
                 Some(realm.object_prototype()),
                 MayInterfereWithIndexedPropertyAccess::Yes,
-            ),
-            module,
-            exports: Exports(exports.into_iter().map(|name| (name, Cell::new(None))).collect()),
+            );
+            base.set_has_properties_beyond_shape();
+            ModuleNamespaceObject {
+                base,
+                module,
+                exports: Exports(exports.into_iter().map(|name| (name, Cell::new(None))).collect()),
+            }
         })
     }
 
@@ -128,7 +119,7 @@ impl ModuleNamespaceObject {
         object.define_direct_property(
             vm,
             &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Module")),
+            Value::from_utf8(vm, "Module"),
             PropertyAttributes::new(0),
         );
     }
@@ -188,6 +179,9 @@ impl ModuleNamespaceObject {
             // 11. If targetEnv is empty, throw a ReferenceError exception.
             ExportTarget::binding(target_module.environment()?, &binding.export_name)
         };
+        // NB: The targets are outside the heap, so the object they belong to is recorded.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         target.set(Some(resolved));
         Some(resolved)
     }

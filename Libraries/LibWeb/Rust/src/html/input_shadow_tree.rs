@@ -12,6 +12,13 @@
 //! The element keeps the parts of the tree of a text input in its payload, see html/html_input_element.rs, and the other
 //! parts of these trees in its InputExtras.
 
+use crate::css::css_enums;
+use crate::css::selector::PseudoElementType;
+use crate::css::state_invalidation::invalidate_after_validity_change;
+use crate::css::state_invalidation::record_current_state;
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::computed_style_read::is_in_display_none_subtree;
+use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::shadow_root::remove_shadow_root;
 use libgc_api::Trace;
@@ -37,7 +44,6 @@ use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
 use crate::dom::hooks;
 use crate::dom::hooks::InputStep;
-use crate::dom::hooks::ShadowHostPseudoElement;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_interface::string_replace_all;
@@ -201,8 +207,8 @@ fn styled_div(main_thread: &mut MainThread<'_>, input: NodeRef, style: &str) -> 
     )
 }
 
-fn associate(main_thread: &mut MainThread<'_>, element: NodeRef, pseudo_element: ShadowHostPseudoElement) {
-    hooks::set_associated_shadow_host_pseudo_element(main_thread, element, pseudo_element);
+fn associate(main_thread: &mut MainThread<'_>, element: NodeRef, pseudo_element: PseudoElementType) {
+    set_associated_shadow_host_pseudo_element(main_thread, element, pseudo_element);
 }
 
 /// Gives `element` the style attribute `style`, where it has another. An absent attribute is an empty one.
@@ -375,7 +381,7 @@ pub(crate) fn show_value_set_by_script(main_thread: &mut MainThread<'_>, input: 
         return;
     }
     // AD-HOC: Changing the value may change which validity pseudo-classes match.
-    hooks::invalidate_style_after_validity_change(main_thread, input);
+    invalidate_after_validity_change(main_thread, input);
 
     let value = text_control_core(&input).value();
     set_value_text(main_thread, input, &value);
@@ -450,12 +456,7 @@ pub(crate) fn update_text_input_decorations(main_thread: &mut MainThread<'_>, in
 fn update_text_decorations(main_thread: &mut MainThread<'_>, input: NodeRef, placeholder_update: PlaceholderUpdate) {
     // Whether the placeholder shows is decided by the control's value, which no attribute carries,
     // so `:placeholder-shown` moves with it and the style engine has to be told.
-    hooks::input_step(
-        main_thread,
-        input,
-        InputStep::InvalidateStyleAfterPlaceholderShownChange,
-        false,
-    );
+    record_current_state(main_thread, input, FfiStateFact::PlaceholderShown);
 
     if let Some(button) = shadow_parts(input).and_then(|parts| part(&parts.search_clear_button)) {
         if text_control_core(&input).value.units().is_empty() {
@@ -561,7 +562,7 @@ fn update_text_input_shadow_tree(
         return;
     };
     // The `textfield` appearance is used to hide the stepper buttons.
-    let style = if hooks::input_step(main_thread, input, InputStep::ComputedAppearanceIsTextfield, false) {
+    let style = if computed_appearance_is(main_thread, input, css_enums::appearance::TEXTFIELD) {
         STEPPER_BUTTON_STYLE_WHEN_HIDDEN
     } else {
         STEPPER_BUTTON_STYLE_WHEN_VISIBLE
@@ -642,7 +643,8 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
     let element = styled_div(
         main_thread,
         input,
-        "display: flex; height: 100%; align-items: center; white-space: pre; border: none; flex: 1; min-width: 0;",
+        "display: flex; height: 100%; align-items: center; white-space: pre; border: none; flex: 1; \
+         min-inline-size: 0;",
     );
     append(main_thread, shadow_root, element);
 
@@ -651,7 +653,7 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
         text_container = styled_div(
             main_thread,
             input,
-            "display: flex; align-items: center; flex: 1; min-width: 0;",
+            "display: flex; align-items: center; flex: 1; min-inline-size: 0;",
         );
         append(main_thread, element, text_container);
     }
@@ -681,7 +683,7 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
         let inner_text = styled_div(
             main_thread,
             input,
-            "width: 100%; min-height: 1lh; overflow: auto; scrollbar-width: none; text-overflow: clip; \
+            "inline-size: 100%; min-height: 1lh; overflow: auto; scrollbar-width: none; text-overflow: clip; \
                  white-space: pre;",
         );
         set_part(&parts.inner_text_element, Some(inner_text));
@@ -727,7 +729,7 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
                  9.2 5.7 11.5 4.5 10.3 6.8 8Z",
             ),
         );
-        associate(main_thread, button, ShadowHostPseudoElement::WebkitSearchCancelButton);
+        associate(main_thread, button, PseudoElementType::WebkitSearchCancelButton);
     }
     if type_state == INPUT_TYPE_STATE_NUMBER {
         // NB: The buttons start out with the style they have when shown, so that the style application that follows
@@ -855,7 +857,7 @@ fn create_placeholder_element_if_needed(main_thread: &mut MainThread<'_>, input:
         &[placeholder_element],
     );
     debug_assert!(validity == PreInsertValidity::Valid, "the shadow tree takes the node");
-    associate(main_thread, placeholder_element, ShadowHostPseudoElement::Placeholder);
+    associate(main_thread, placeholder_element, PseudoElementType::Placeholder);
 
     let placeholder = placeholder(main_thread, input);
     let placeholder_text_node = create_text(main_thread, input, placeholder);
@@ -872,18 +874,14 @@ fn create_color_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeR
     //     can override it.
     let swatch_wrapper = create_element(main_thread, input, CreatedElementName::Div);
     append(main_thread, shadow_root, swatch_wrapper);
-    associate(
-        main_thread,
-        swatch_wrapper,
-        ShadowHostPseudoElement::WebkitColorSwatchWrapper,
-    );
+    associate(main_thread, swatch_wrapper, PseudoElementType::WebkitColorSwatchWrapper);
 
     let parts = ensure_shadow_parts(main_thread, input);
     let color_well = create_element(main_thread, input, CreatedElementName::Div);
     set_part(&parts.color_well_element, Some(color_well));
     hooks::set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&color));
     append(main_thread, swatch_wrapper, color_well);
-    associate(main_thread, color_well, ShadowHostPseudoElement::ColorSwatch);
+    associate(main_thread, color_well, PseudoElementType::ColorSwatch);
 }
 
 fn update_color_well_element(main_thread: &mut MainThread<'_>, input: NodeRef) {
@@ -912,12 +910,12 @@ fn create_range_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeR
     let track = create_element(main_thread, input, CreatedElementName::Div);
     set_part(&parts.slider_runnable_track, Some(track));
     append(main_thread, slider_container, track);
-    associate(main_thread, track, ShadowHostPseudoElement::SliderTrack);
+    associate(main_thread, track, PseudoElementType::SliderTrack);
 
     let progress = create_element(main_thread, input, CreatedElementName::Div);
     set_part(&parts.slider_progress_element, Some(progress));
     append(main_thread, track, progress);
-    associate(main_thread, progress, ShadowHostPseudoElement::SliderFill);
+    associate(main_thread, progress, PseudoElementType::SliderFill);
 
     // Keep the thumb's positioning grid inside the track so pages can style the track's display.
     let thumb_container = styled_div(main_thread, input, SLIDER_THUMB_CONTAINER_STYLE);
@@ -927,7 +925,7 @@ fn create_range_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeR
     let thumb = create_element(main_thread, input, CreatedElementName::Div);
     set_part(&parts.slider_thumb, Some(thumb));
     append(main_thread, thumb_container, thumb);
-    associate(main_thread, thumb, ShadowHostPseudoElement::SliderThumb);
+    associate(main_thread, thumb, PseudoElementType::SliderThumb);
 
     set_part(&parts.slider_ticks_element, None);
     if let Some(extras) = input_extras(input) {
@@ -971,7 +969,7 @@ fn update_slider_shadow_tree_elements(main_thread: &mut MainThread<'_>, input: N
     // NB: Only the native slider rounds its track and shows how far the value is along it; a slider with
     //     `appearance: none` leaves both for the author to style. Writing the thumb container's style can update
     //     style, which can change the appearance, so it is read after that write.
-    let is_native = !hooks::input_step(main_thread, input, InputStep::ComputedAppearanceIsNone, false);
+    let is_native = !computed_appearance_is(main_thread, input, css_enums::appearance::NONE);
 
     if let Some(track) = track {
         // NB: A slider with `appearance: none` draws no band for its track, and its track wraps the thumb, so that a
@@ -1034,7 +1032,7 @@ fn update_slider_ticks(main_thread: &mut MainThread<'_>, input: NodeRef) {
     };
 
     let mut positions = Vec::new();
-    let is_native = !hooks::input_step(main_thread, input, InputStep::ComputedAppearanceIsNone, false);
+    let is_native = !computed_appearance_is(main_thread, input, css_enums::appearance::NONE);
     if is_native
         && has_attribute(as_element(main_thread, input), ak::fly_string_raw!("list"))
         && let Some(data_list) = suggestions_source_element(main_thread, input)
@@ -1123,7 +1121,7 @@ fn refresh_data_list_suggestions(main_thread: &mut MainThread<'_>, input: NodeRe
     if supports_data_list_suggestions(main_thread, input) {
         show_data_list_suggestions(main_thread, input);
     } else {
-        close_data_list_suggestions(main_thread, input);
+        close_data_list_suggestions(input);
     }
 }
 
@@ -1184,9 +1182,7 @@ pub(crate) fn update_image_button_alt_text_shadow_tree(main_thread: &mut MainThr
     // Whether an image button renders as its alternative text decides which box it asks for.
     record_element_facts(main_thread, input, ELEMENT_FACTS_BOX_KIND);
 
-    if input.shadow_root().is_none()
-        && !hooks::input_step(main_thread, input, InputStep::InstalledStyleNeedsShadowTree, false)
-    {
+    if input.shadow_root().is_none() && !installed_style_needs_shadow_tree(main_thread, input) {
         return;
     }
 
@@ -1213,7 +1209,7 @@ fn create_file_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
     let button = create_element(main_thread, input, CreatedElementName::Button);
     set_part(&parts.file_button, Some(button));
     append(main_thread, shadow_root, button);
-    associate(main_thread, button, ShadowHostPseudoElement::FileSelectorButton);
+    associate(main_thread, button, PseudoElementType::FileSelectorButton);
 
     let label = create_element_with(
         main_thread,
@@ -1298,9 +1294,23 @@ pub(crate) fn update_file_input_shadow_tree(main_thread: &mut MainThread<'_>, in
     hooks::input_step(main_thread, input, InputStep::RecordReplacedContentInput, false);
 }
 
+/// Whether the style that `input` installed needs its shadow tree.
+pub(super) fn installed_style_needs_shadow_tree(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
+    as_element(main_thread, input)
+        .installed_style()
+        .is_some_and(|style| !is_in_display_none_subtree(style))
+}
+
+/// Whether the computed value of the appearance property of `input` is `appearance`.
+fn computed_appearance_is(main_thread: &MainThread<'_>, input: NodeRef, appearance: u8) -> bool {
+    as_element(main_thread, input)
+        .installed_style()
+        .is_some_and(|style| style.computed_values().appearance() == appearance)
+}
+
 /// Has the shadow tree of `input` follow its computed properties, which changed.
 pub(crate) fn computed_properties_changed(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    if hooks::input_step(main_thread, input, InputStep::InstalledStyleNeedsShadowTree, false) {
+    if installed_style_needs_shadow_tree(main_thread, input) {
         create_shadow_tree_if_needed(main_thread, input);
     }
     update_shadow_tree(main_thread, input);

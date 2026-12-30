@@ -9,6 +9,23 @@
 
 namespace Web::DOM {
 
+// Whether DOM/NodeClasses.json lists T under the class it derives from.
+template<typename T>
+static constexpr bool is_listed_under_its_base()
+{
+    if constexpr (IsSame<T, Node>)
+        return NodeClassTraits<T>::parent == NodeClassId::NotANode;
+    else
+        return NodeClassTraits<T>::parent == NodeClassTraits<typename T::Base>::id;
+}
+
+// NB: Every class DOM/NodeClasses.json lists is checked here, including those no node is ever constructed as, and
+//     GC::CellConstructionHook in DOM/Node.h checks that it lists every class a node is constructed as.
+#define __ENUMERATE_NODE_CLASS(T) \
+    static_assert(is_listed_under_its_base<T>(), "DOM/NodeClasses.json must list each class of nodes under the class it derives from");
+ENUMERATE_NODE_CLASSES(__ENUMERATE_NODE_CLASS)
+#undef __ENUMERATE_NODE_CLASS
+
 // The C++ half of the nodes whose objects libweb_rust defines (see Rust/src/dom/node_objects.rs): the vtable pointers
 // of their classes, and what C++ does with the members it keeps in the opaque slots of their prefixes.
 struct RustNodeObjectHooks {
@@ -71,11 +88,6 @@ struct RustNodeObjectHooks {
         __builtin_memcpy(&vtable_pointer, address, sizeof(vtable_pointer));
         return vtable_pointer;
     }
-
-    // NB: libweb_rust makes the copies of these nodes when it clones them, and runs no cloning steps for them.
-    template<typename T>
-    static constexpr bool has_no_cloning_steps = IsSame<decltype(&T::cloned), WebIDL::ExceptionOr<void> (Node::*)(Node&, bool) const>;
-    static_assert(has_no_cloning_steps<Text> && has_no_cloning_steps<CDATASection> && has_no_cloning_steps<Comment> && has_no_cloning_steps<ProcessingInstruction> && has_no_cloning_steps<DocumentType> && has_no_cloning_steps<Attr> && has_no_cloning_steps<DocumentFragment>);
 
     // NB: The generated classes leave out what Rust lays out after their base class.
     static_assert(sizeof(CDATASection) == sizeof(Text) && sizeof(Comment) == sizeof(CharacterData) && sizeof(ProcessingInstruction) == sizeof(CharacterData) && sizeof(DocumentType) == sizeof(Node) && sizeof(Attr) == sizeof(Node) && sizeof(CharacterData) == sizeof(Node) && sizeof(ParentNode) == sizeof(Node) && sizeof(DocumentFragment) == sizeof(ParentNode) && sizeof(ShadowRoot) == sizeof(ParentNode));

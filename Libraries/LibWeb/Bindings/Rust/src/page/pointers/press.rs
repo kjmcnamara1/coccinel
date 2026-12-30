@@ -14,10 +14,10 @@ use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::mouse_selection::{
     MouseSelectionInput, MouseSelectionOutcome, MouseSelectionStep, mouse_selection_step,
 };
+use libweb_rust::html::pointer_input;
 
 use super::Pointers;
 use super::contact::ContentPointers;
-use super::mouse::web_page_set_node_and_ancestors_being_activated;
 use super::mouse_input::MouseInput;
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::dom_node::DomNode;
@@ -87,6 +87,9 @@ pub(super) struct MousePress {
     /// Whether the press put off changing the selection it landed in.
     #[gc(untraced)]
     pub(super) preserved_selection: Cell<bool>,
+    /// The button and click count of the press that ended as it opened the context menu, whose release may still come.
+    #[gc(untraced)]
+    pub(super) released_into_context_menu: Cell<Option<(u32, i32)>>,
 }
 
 /// What a press does to the page that it is in. Laid out as PressEvent in Page/Pointers.h.
@@ -140,10 +143,10 @@ impl Pointers {
 
     /// Ends the press, whose clicks are counted on from `click_count`.
     pub(super) fn clear_press(&self, click_count: i32) {
+        self.mouse.end_media_controls_slider_drag(Vm::of_this_thread());
         let press = &self.press;
         if let Some(target) = press.target.get() {
-            // SAFETY: The node is live.
-            unsafe { web_page_set_node_and_ancestors_being_activated(target.as_ptr(), false) };
+            pointer_input::set_node_and_ancestors_being_activated(target.on_main_thread(), target.cell(), false);
         }
         press.target.clear();
         press.position.set(None);
@@ -152,6 +155,7 @@ impl Pointers {
         press.opened_context_menu.set(false);
         press.is_drag_candidate.set(false);
         press.preserved_selection.set(false);
+        press.released_into_context_menu.set(None);
     }
 
     /// Ends the press, whose release went to another document.

@@ -2,6 +2,7 @@
 #include <LibCompositing/Types.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/Rect.h>
+#include <LibGfx/ShareableBitmap.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibIPC/BufferCopiedOnReceipt.h>
 #include <LibIPC/File.h>
@@ -80,6 +81,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 {
     set_font_service(IPC::ChannelEnd<FontClientEndpoint> end, IPC::File catalog, u64 catalog_size, u64 generation) =|
     release_memory() =|
+    clear_http_memory_cache(bool websites_only) => async ()
     [NotRouted] initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::RendererSeed renderer_seed, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) =|
     [NotRouted] create_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) =|
     [NotRouted] create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) =|
@@ -119,7 +121,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id) =|
-    navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::NavigationType csp_navigation_type, Utf16String navigation_id) =|
+    navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::JavaScriptURLTarget target, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::NavigationType csp_navigation_type, Utf16String navigation_id) =|
     navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     navigation_params_creation_started(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     clear_pending_resource_timing_start_time_of_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
@@ -253,6 +255,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     // Has the compositor take the screenshot the Browser asked it for.
     take_document_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, bool from_the_viewport) =|
+    take_tab_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::HTML::CrossProcessId document_id, Optional<Gfx::IntRect> rect) =|
     take_dom_node_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::UniqueNodeID node_id) =|
     // The Browser has the screenshot, or no longer wants it, so a compositor that replaces a lost one isn't told of it.
     screenshot_finished(Web::PageId page_id, Compositing::ScreenshotRequestId request_id) =|
@@ -286,6 +289,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) =|
     set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) =|
     set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies) =|
+    render_svg_icon(Web::PageId page_id, Core::AnonymousBuffer data, Gfx::IntSize size, Web::CSS::PreferredColorScheme color_scheme) => async (Optional<Gfx::ShareableBitmap> icon)
     set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme) =|
     set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast contrast) =|
     set_preferred_motion(Web::PageId page_id, Web::CSS::PreferredMotion motion) =|
@@ -330,7 +334,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     update_visibility_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::VisibilityState visibility_state) =|
 
     did_open_dialog_in_another_process(Web::PageId page_id, Web::PendingDialog dialog, Utf16String message) =|
-    color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
+    color_picker_update(Web::PageId page_id, u64 request_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
 
     request_translation_language_sample(Web::PageId page_id) => async (Web::TranslationLanguageSample sample)
     start_translation(Web::PageId page_id, String source_language, String target_language) =|
@@ -351,7 +355,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     toggle_media_picture_in_picture_state(Web::PageId page_id) =|
     toggle_media_controls_state(Web::PageId page_id) =|
 
-    system_time_zone_changed() =|
+    set_system_time_zone(Utf16String time_zone) =|
     set_system_font_family(String family) =|
 
     set_document_cookie_version_buffer(Web::PageId page_id, Core::AnonymousBuffer document_cookie_version_buffer) =|

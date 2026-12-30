@@ -13,6 +13,7 @@
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
+#include <AK/Noncopyable.h>
 #include <AK/NonnullRawPtr.h>
 #include <AK/Optional.h>
 #include <AK/Variant.h>
@@ -61,6 +62,7 @@
 #include <LibWebView/BrowserProcess.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/DownloadStore.h>
+#include <LibWebView/ExtensionButton.h>
 #include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
@@ -96,6 +98,18 @@ namespace WebView {
 struct ApplicationSettingsObserver;
 enum class InstalledExtensionChange : u8;
 struct ApplicationPermissionManagerObserver;
+
+// Stands for a prompt that the browser process has the operating system show, for as long as it may be open.
+class WEBVIEW_API SystemPromptScope {
+    AK_MAKE_NONCOPYABLE(SystemPromptScope);
+    AK_MAKE_NONMOVABLE(SystemPromptScope);
+
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    SystemPromptScope();
+    ~SystemPromptScope();
+};
 
 class WEBVIEW_API Application : public DevTools::DevToolsDelegate {
     AK_MAKE_NONCOPYABLE(Application);
@@ -153,6 +167,8 @@ public:
     // extension that is not loaded. Its pages in frames of other pages stay, as do its content scripts in their
     // documents, but none of them can use its API any more. Its UUID and the storage it keeps stay.
     ErrorOr<void, String> unload_extension(StringView id);
+    ErrorOr<void, String> disable_extension(StringView id);
+    ErrorOr<void, String> enable_extension_for_testing(StringView id);
     ErrorOr<NonnullRefPtr<Extension>, String> forget_extension_and_load_again_for_testing(StringView id);
     // Unloads the extension with the ID and loads it again from where it loaded, as runtime.reload() asks.
     ErrorOr<void, String> reload_extension(StringView id);
@@ -182,6 +198,7 @@ public:
     // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
     // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
     void set_installed_extension_enabled(StringView id, bool enabled);
+    void set_user_scripts_allowed(Badge<ExtensionsUI>, StringView id, bool from_folder, bool allowed);
     void allow_unsigned_extensions_setting_changed(Badge<ApplicationSettingsObserver>);
     // Lets the extension run in private windows or not, which takes effect as it loads again. The user is shown why it
     // could not be changed, which this returns too.
@@ -205,9 +222,13 @@ public:
 
     // Opens the popup of the toolbar button of the extension with the ID, as part of the tab of the view, and closes the
     // one that the tab had open. See ExtensionPopup.h.
-    ErrorOr<void, String> open_extension_popup(ViewImplementation& owner_view, StringView extension_id);
+    ErrorOr<void, String> open_extension_popup(ViewImplementation& owner_view, StringView extension_id, Optional<ExtensionButton> = {});
     // The URL of the popup that open_extension_popup() would open, or why it would not.
-    ErrorOr<URL::URL, String> extension_popup_url(ViewImplementation const& owner_view, StringView extension_id) const;
+    struct PopupTarget {
+        URL::URL url;
+        ExtensionButton button;
+    };
+    ErrorOr<PopupTarget, String> extension_popup_target(ViewImplementation const& owner_view, StringView extension_id, Optional<ExtensionButton> = {}) const;
     ErrorOr<void, String> open_extension_sidebar(u64 window_id, Extension const&);
     ErrorOr<void, String> open_extension_sidebar(u64 window_id, Extension const&, Optional<u64> tab_id);
     ErrorOr<void, String> close_extension_side_panel(u64 window_id, Extension const&, Optional<u64> tab_id);
@@ -296,7 +317,7 @@ public:
 
     virtual OwnPtr<PictureInPictureWindow> create_picture_in_picture_window(WebContentPage& requesting_page, CanonicalTraversable&, Gfx::IntSize video_size);
     virtual OwnPtr<ExtensionSidebar> create_extension_sidebar(ViewImplementation&, u64 window_id, String extension_id);
-    virtual OwnPtr<ExtensionPopup> create_extension_popup(ViewImplementation& owner_view, String extension_id);
+    virtual OwnPtr<ExtensionPopup> create_extension_popup(ViewImplementation& owner_view, String extension_id, ExtensionButton);
     // An extension was loaded.
     virtual Vector<String> browser_shortcuts() const { return {}; }
     virtual void extensions_did_change() { }
@@ -368,7 +389,7 @@ public:
     void did_disconnect_request_server_client(int client_id);
     // Installs what every RequestServer asks the UI process for: cookies, and where to put the HSTS policies and
     // cookies of responses.
-    void configure_request_server_control_client(Requests::RequestControlClient&);
+    void configure_request_server_control_client(Requests::RequestControlClient&, RequestServerInstance&);
     RefPtr<BrowsingSession> session_for_request_server_client(int client_id) const;
     Vector<int> request_server_client_ids_for_testing(BrowsingSession const&) const;
 
@@ -462,9 +483,8 @@ public:
     void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize, IPC::ReplyCallback<void> on_reply);
     void commit_synchronized_resize(u64 remote_layer_id, u64 token, IPC::ReplyCallback<void> on_reply);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
-    // Asks the Compositor for a screenshot that the page names the context and area of once it is sent the request. The
-    // callback is called once the Compositor answers, or the page's process says it won't name them, or goes away.
-    Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    // A screenshot of an element can come from a subframe. A tab capture must use the context of the requested page.
+    Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>, Optional<Web::CompositorContextId> required_context_id = {}, Optional<Gfx::IntSize> required_viewport_size = {});
     void cancel_screenshot(Compositing::ScreenshotRequestId);
     void web_content_did_cancel_screenshot(WebContentClient&, Compositing::ScreenshotRequestId);
     bool handle_and_dispatch_key_event_in_compositor(WebContentClient&, Web::CompositorContextId, u64 dispatch_id, Web::KeyEvent const&, bool allow_keyboard_scroll);
@@ -503,15 +523,20 @@ public:
 
     virtual bool should_capture_web_content_output() const { return false; }
 
-    virtual ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
+    virtual ErrorOr<ByteString> default_download_directory() const;
+    ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
     NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
 
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const;
     virtual void display_error_dialog(StringView error_message) const;
     // Tells the user that Ladybird has to be rebuilt against the OpenSSL that the system's curl uses.
     virtual void display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const&) { }
+    // Called right before the browser process makes the operating system ask the user something, and after the answer.
+    virtual void did_open_system_prompt() { }
+    virtual void did_close_system_prompt() { }
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     virtual void display_update_check_result(UpdateCheckResult const&, UpdateCheckTrigger) { }
+    virtual void finish_update_download(String const&, UpdateDownloadResult, ByteString) { }
 
     UpdateChecker* update_checker() { return m_update_checker.ptr(); }
 #endif
@@ -555,7 +580,10 @@ public:
     NonnullRefPtr<Core::Promise<Empty>> clear_browsing_data(ClearBrowsingDataOptions const&);
 
     // Options every page runs with, which the user can change while browsing.
+    Web::CSS::PreferredColorScheme website_color_scheme() const { return m_color_scheme; }
+    Web::CSS::PreferredContrast preferred_contrast() const { return m_contrast; }
     void set_preferred_contrast(Web::CSS::PreferredContrast);
+    Web::CSS::PreferredMotion preferred_motion() const { return m_motion; }
     void set_preferred_motion(Web::CSS::PreferredMotion);
     void set_user_agent_string(String);
     void set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode);
@@ -575,13 +603,17 @@ public:
 
     FileDownloader& file_downloader() { return m_file_downloader; }
 
-    void apply_view_options(Badge<ViewImplementation>, ViewImplementation&, WebContentPage&);
+    void apply_view_options(Badge<ViewImplementation>, WebContentPage&);
 
     ErrorOr<void> toggle_devtools_enabled();
     ErrorOr<void> launch_devtools_client();
     void refresh_tab_list();
 
     Optional<Core::TimeZoneWatcher&> time_zone_watcher();
+
+    // A page's process can't always find out the time zone of the system from inside its sandbox.
+    void send_system_time_zone_to(WebContentClient&);
+    void system_time_zone_did_change();
 
     // The GPU that hardware decoders must output to for the Compositor to display their frames, if there is one.
     struct CompositorGpuDevice {
@@ -598,6 +630,14 @@ public:
     // Wait for this launch's probe only until the startup deadline, then use the facts available.
     void when_platform_features_are_current(Function<void()>);
     PlatformFeatures::ProcessFeatures platform_features_for(FeatureProcess) const;
+
+    // What a VideoDecoderServer can decode with the current GPU and features, as one gave it, for a MediaServer to read.
+    // This is empty while it is not known.
+    Optional<ByteBuffer> video_decoder_capabilities() const;
+    // Answers a MediaServer once they are known for the current GPU and features, for which a VideoDecoderServer is asked
+    // if need be. The answer is empty if no server could be launched, or if it did not answer in time.
+    void request_video_decoder_capabilities(IPC::Reply<Optional<ByteBuffer>>);
+
     // Whether GPU painting is in the features the Compositor was last launched with. Until the Compositor first launches,
     // it counts as enabled.
     bool compositor_gpu_painting_enabled() const { return m_compositor_gpu_painting_enabled; }
@@ -667,13 +707,17 @@ private:
     void run_platform_feature_callbacks();
     void reevaluate_platform_features();
     ErrorOr<void> launch_compositor_process();
+    void retry_compositor_launch_later(Error const&);
     void bring_up_compositor_process();
 #if defined(AK_OS_WINDOWS)
     bool is_window_of_compositor_process(u64 window_handle);
 #endif
     void compositor_reported_gpu_device(CompositorGpuDevice);
+    void update_video_decoder_capabilities();
+    void answer_video_decoder_capabilities_requests();
     void handle_compositor_process_death();
     void recover_compositor_process();
+    void relaunch_compositor_process_after_failure();
     void relaunch_compositor_process(bool counts_as_crash);
     ErrorOr<void> launch_request_server();
     ErrorOr<void> launch_devtools_server();
@@ -701,8 +745,13 @@ private:
 
     void initialize_page_options();
     void initialize_extensions(ProfileOwnership);
-    void did_load_extension(NonnullRefPtr<Extension> const&);
-    void load_installed_extension(StringView id, String const& error_title);
+    enum class ExtensionLoadEvent {
+        None,
+        Installed,
+        Enabled,
+    };
+    void did_load_extension(NonnullRefPtr<Extension> const&, ExtensionLoadEvent = ExtensionLoadEvent::None);
+    void load_installed_extension(StringView id, String const& error_title, ExtensionLoadEvent);
     ErrorOr<void, String> did_change_private_browsing_allowed(StringView id, ErrorOr<InstalledExtensionChange, String>);
     void clear_site_data_of_forgotten_extensions();
 
@@ -808,8 +857,10 @@ private:
 #endif
 
     Optional<Profile> m_profile;
-    OwnPtr<Settings> m_settings;
+    // Another browser may start on the profile as soon as this is destroyed, so everything that writes to the profile is
+    // declared after it.
     OwnPtr<BrowserProcess> m_browser_process;
+    OwnPtr<Settings> m_settings;
     bool m_should_exit_after_profile_coordination { false };
     bool m_browser_is_unresponsive { false };
     OwnPtr<ApplicationSettingsObserver> m_settings_observer;
@@ -853,6 +904,7 @@ private:
         URL::URL url;
         ByteString path;
         ContentBlockerListUpdateTrigger trigger;
+        bool may_redirect_to_http { false };
         u8 redirect_count { 0 };
     };
     Vector<ByteString> m_explicit_content_blocker_list_paths;
@@ -929,6 +981,8 @@ private:
     struct PendingScreenshot {
         WeakPtr<WebContentClient> client;
         Web::PageId page_id;
+        Optional<Web::CompositorContextId> required_context_id;
+        Optional<Gfx::IntSize> required_viewport_size;
         Function<void(Optional<Gfx::ShareableBitmap>)> callback;
         // The request to the Compositor, if it was asked already.
         OwnPtr<IPC::ReplyScope> request {};
@@ -955,6 +1009,27 @@ private:
     // The last GPU a Compositor reported, which outlives that Compositor until its replacement reports.
     Optional<CompositorGpuDevice> m_compositor_gpu_device;
     Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;
+
+    // What the decoders of a VideoDecoderServer depend on.
+    struct VideoDecoderEnvironment {
+        CompositorGpuDevice gpu_device;
+        ByteString platform_features;
+
+        bool operator==(VideoDecoderEnvironment const&) const = default;
+    };
+    VideoDecoderEnvironment video_decoder_environment() const;
+
+    struct VideoDecoderCapabilities {
+        VideoDecoderEnvironment environment;
+        ByteBuffer capabilities;
+    };
+    // Every MediaServer is told of each change.
+    void set_video_decoder_capabilities(Optional<VideoDecoderCapabilities>);
+    Optional<VideoDecoderCapabilities> m_video_decoder_capabilities;
+    Vector<IPC::Reply<Optional<ByteBuffer>>> m_video_decoder_capabilities_requests;
+    bool m_is_querying_video_decoder_capabilities { false };
+    RefPtr<Core::Timer> m_video_decoder_capabilities_startup_timer;
+
     size_t m_compositor_restart_count { 0 };
     MonotonicTime m_compositor_launch_time { MonotonicTime::now() };
     AK::Duration m_compositor_stable_uptime { AK::Duration::from_seconds(60) };
@@ -1008,6 +1083,18 @@ private:
     OwnPtr<CaptureAuthorizer> m_capture_authorizer;
     OwnPtr<DefaultBrowser> m_default_browser;
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
+    Optional<Utf16String> m_system_time_zone;
+
+    struct TimeZoneFile {
+        ByteString path;
+        u64 device { 0 };
+        u64 inode { 0 };
+        i64 changed_at { 0 };
+
+        bool operator==(TimeZoneFile const&) const = default;
+    };
+    static Optional<TimeZoneFile> system_time_zone_file();
+    Optional<TimeZoneFile> m_system_time_zone_file;
 
     Core::EventLoop* m_event_loop { nullptr };
 #if defined(AK_OS_WINDOWS)

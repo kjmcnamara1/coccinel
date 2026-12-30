@@ -372,7 +372,7 @@ impl<'sized> ChildSizedHere<'sized> {
 pub(crate) struct ChildrenSummary {
     pub(crate) baselines: DerivedBaselines,
     /// The lines laid out in the container, where an inline formatting context laid them out.
-    pub(crate) lines: Option<used_values::LineData>,
+    pub(crate) lines: used_values::LineDataState,
     /// The break token of the container, where the fragmentainer stopped while its children were laid out.
     pub(crate) fragmentainer_stop_token: Option<std::rc::Rc<fragmentation::BlockBreakToken>>,
     /// Whether the lines of the container are kept together in one fragmentainer.
@@ -404,49 +404,18 @@ pub(crate) struct LastInFlowChild {
     pub(crate) collapsed_margin_after_clearance: Option<CssPixels>,
 }
 
-/// A child of the run's root that its flow laid out, as the automatic block size of the root reads it.
-#[derive(Clone, Copy)]
-pub(crate) struct RootFlowChild {
-    pub(crate) node: Node,
-    /// The block end of the child's border box, in the root's content box.
-    pub(crate) border_box_block_end: CssPixels,
-    pub(crate) margin_bottom: CssPixels,
-    pub(crate) collapses_through: bool,
-    pub(crate) is_invisible_for_line_clamp: bool,
-    /// See [`BlockLevelBoxOutcome::collapsed_margin_after_clearance`].
-    pub(crate) collapsed_margin_after_clearance: Option<CssPixels>,
-}
-
-impl RootFlowChild {
-    fn of(node: Node, outcome: &BlockLevelBoxOutcome) -> Self {
-        Self {
-            node,
-            border_box_block_end: outcome.border_box_block_end(),
-            margin_bottom: outcome.margin_bottom(),
-            collapses_through: outcome.collapses_through,
-            is_invisible_for_line_clamp: outcome.is_invisible_for_line_clamp,
-            collapsed_margin_after_clearance: outcome.collapsed_margin_after_clearance,
-        }
-    }
-}
-
 impl ChildrenSummary {
-    // Sizing reads the last line before placement takes the lines from the summary.
-    fn last_line(&self) -> Option<&line_box::LineBoxData> {
-        self.lines.as_ref()?.line_boxes.last()
-    }
-
     fn has_in_flow_content_edge(&self) -> bool {
-        self.last_line().is_some() || self.last_in_flow_child.is_some()
+        self.lines.last_line().is_some() || self.last_in_flow_child.is_some()
     }
 
     fn has_unbreakable_lines(&self) -> bool {
-        self.lines_are_unbreakable && self.last_line().is_some()
+        self.lines_are_unbreakable && self.lines.last_line().is_some()
     }
 
     /// The block end of the content of the container: of its last line, or of the lowest child placed in it.
     fn block_end_of_content(&self) -> CssPixels {
-        match self.last_line() {
+        match self.lines.last_line() {
             Some(last_line) => last_line.physical_vertical_end(),
             None => self.block_end_of_placed_children.unwrap_or_default(),
         }
@@ -638,6 +607,14 @@ impl CollapsedMargins {
 
     fn collapsed_margin(self) -> CssPixels {
         self.largest_positive.max(self.largest_quirky) + self.most_negative
+    }
+
+    /// How much further up from its box, at most, a read of floats after these margins starts after the margins `now`
+    /// instead. The margins of the box itself, which join them below that read, can only make it less.
+    pub(super) fn rise_of_reads_above_box(self, now: Self) -> CssPixels {
+        let positive = |margins: Self| margins.largest_positive.max(margins.largest_quirky);
+        (positive(self) - positive(now)).max(CssPixels::default())
+            + (self.most_negative - now.most_negative).max(CssPixels::default())
     }
 
     /// The collapsed margin of these margins, leaving out the quirky ones.
@@ -1070,11 +1047,12 @@ pub(super) struct KeptLayout {
 }
 
 /// A child of a walk with a kept layout, which the walk places instead of laying it out where that layout stands.
-struct CleanFlowChild {
-    memo: in_flow_block_cache::FlowMemo,
+struct CleanFlowChild<'a> {
+    memo: &'a in_flow_block_cache::FlowMemo,
     /// The fragment and the placement the box committed it with, or none where no box committed it yet: a layout made
     /// ahead of the walk, or kept by a column from the pass that measured the contents of its multicol container.
-    committed: Option<(std::sync::Arc<fragment_tree::Fragment>, fragment_tree::LinkPlacement)>,
+    committed: Option<&'a fragment_tree::FragmentLink>,
+    inline_size_if_laid_out_ahead: Option<CssPixels>,
     sizes: BlockAxisSizes,
 }
 
@@ -1138,7 +1116,6 @@ struct ChildFold {
 
 /// Where placing a clean child again put it: what the walk folds in, and what a check compares with laying the child out.
 struct PlacementOfCleanChild {
-    memo: in_flow_block_cache::FlowMemo,
     /// The fragment placed anew, where no box committed it yet.
     placed: Option<fragment_tree::PlacedFragment>,
     content_offset: FfiCssPixelPoint,
@@ -1161,6 +1138,7 @@ struct FlowState {
 /// A clean child the walk placed from its kept layout and then lays out and places again, and what the placement left
 /// of the flow and the run, which the check compares with what laying the child out leaves.
 struct CleanChildToCheck {
+    memo: in_flow_block_cache::FlowMemo,
     placed: PlacementOfCleanChild,
     link: Option<fragment_tree::PendingLink>,
     after: FlowState,
@@ -1174,6 +1152,7 @@ struct CleanChildToCheck {
 
 /// What laying out a child ahead of the walk over its siblings leaves of the child, which that walk places.
 struct OutcomeOfChildLaidOutAhead {
+    float_count_before_box: usize,
     geometry: fragment_tree::FragmentGeometry,
     cells: used_values::RootInputCells,
     content_offset: FfiCssPixelPoint,
@@ -1194,6 +1173,7 @@ struct InFlowSiblings {
 
 struct InFlowChildJob {
     child: Node,
+    margins_before_box: CollapsedMargins,
     input: LayoutInput,
     key: in_flow_block_cache::InFlowBlockKey,
     validity: fc_run_cache::FcRunCacheValidity,
@@ -1240,6 +1220,52 @@ enum ChildJobAhead {
 }
 
 impl ChildJobAhead {
+    /// An in-flow job does not start further in-flow jobs. If one large subtree
+    /// leaves too little other work for a fork, look for parallelism inside it.
+    fn should_fork_inside_child(pass: &LayoutPass<'_>, jobs: &[Self]) -> bool {
+        const MINIMUM_SIBLING_WORK: usize = parallel_layout::MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS;
+        const LARGE_SUBTREE: usize = 8 * MINIMUM_SIBLING_WORK;
+
+        if jobs.len() < 2 || jobs.len() > MINIMUM_SIBLING_WORK || parallel_layout::forces_forks(pass) {
+            return false;
+        }
+        let mut found_large_child = false;
+        let mut sibling_work = 0;
+        for job in jobs {
+            let could_be_large_child = !found_large_child && matches!(job, Self::InFlow(_));
+            let limit = if could_be_large_child {
+                LARGE_SUBTREE
+            } else {
+                MINIMUM_SIBLING_WORK
+            };
+            let work = parallel_layout::work_in_subtree_up_to(pass.arena(), job.child(), limit);
+            if work == LARGE_SUBTREE {
+                found_large_child = true;
+            } else {
+                sibling_work += work;
+                if sibling_work >= MINIMUM_SIBLING_WORK {
+                    return false;
+                }
+            }
+        }
+        found_large_child
+    }
+
+    /// Only overlap placement with a run large enough to keep a worker busy
+    /// after the other jobs finish, with enough earlier siblings to place.
+    fn sibling_to_overlap_with_placement(pass: &LayoutPass<'_>, jobs: &[Self]) -> Option<usize> {
+        const MINIMUM_EARLIER_JOBS: usize = 16;
+        const MINIMUM_WORK: usize = 2048;
+
+        let forced = parallel_layout::forces_forks(pass);
+        let earlier = if forced { 1 } else { MINIMUM_EARLIER_JOBS };
+        jobs.iter().enumerate().skip(earlier).find_map(|(index, job)| {
+            let Self::Run(shape) = job else { return None };
+            (forced || parallel_layout::work_in_subtree_up_to(pass.arena(), shape.node, MINIMUM_WORK) == MINIMUM_WORK)
+                .then_some(index)
+        })
+    }
+
     fn child(&self) -> Node {
         match self {
             Self::Run(shape) => shape.node,
@@ -1274,6 +1300,7 @@ fn lay_out_in_flow_child_ahead(
     } = *siblings;
     let InFlowChildJob {
         child,
+        margins_before_box,
         input,
         key,
         validity,
@@ -1305,6 +1332,7 @@ fn lay_out_in_flow_child_ahead(
                 x: containing_block_inline_position_in_root,
                 y: CssPixels::default(),
             };
+            flow.margin_state_mut().margins_since_reset = margins_before_box;
             let outcome = flow.lay_out_child_ahead_of_its_walk(
                 &run,
                 child,
@@ -1316,16 +1344,20 @@ fn lay_out_in_flow_child_ahead(
                 "a child is laid out ahead of the walk over its siblings only where that walk builds fragments",
             );
             // NB: The walk reuses this layout as a box whose margins do not collapse through it.
-            if outcome.cells.border_box_block_size(false) == CssPixels::default()
-                || !fragments.hands_everything_to_the_placement_of_its_root(&run.pass)
-            {
+            if outcome.cells.border_box_block_size(false) == CssPixels::default() {
+                return None;
+            }
+            // OPTIMIZATION: The child has its final sizes and box sides here, so the absolutely positioned boxes it contains
+            //               are laid out with it, rather than one after the other in the walk that places it.
+            formatting_context::lay_out_abspos_contained_by_run_root(&run, outcome.cells, run.pass.frame);
+            if !fragments.hands_everything_to_the_placement_of_its_root(&run.pass) {
                 return None;
             }
             let float_reads = flow.float_reads.get();
             let (read_start_from_border_box, floats_in_reach) = flow.floats_in_reach_of_contents_laid_out_here(
                 child,
                 float_reads,
-                0,
+                outcome.float_count_before_box,
                 &outcome.cells,
                 outcome.content_offset,
                 containing_block_position_in_root,
@@ -1349,14 +1381,14 @@ fn lay_out_in_flow_child_ahead(
                 ),
                 margins_left_by_contents: Some(outcome.margins_left_by_contents),
                 floats_read_by_contents: in_flow_block_cache::FloatsReadByContents {
-                    margins_before_box: CollapsedMargins::default(),
+                    margins_before_box,
                     stored_in_open_top_margin_group: false,
                     read_before_top_margins_settled: float_reads.before_top_margins_settled,
                     read_start_from_border_box,
                     floats_in_reach,
                 },
                 floats_placed_by_contents: flow.floats_placed_by_contents_since(
-                    0,
+                    outcome.float_count_before_box,
                     outcome.content_offset,
                     containing_block_position_in_root,
                 ),
@@ -1394,6 +1426,15 @@ impl FloatReads {
             },
             before_top_margins_settled: self.before_top_margins_settled || other.before_top_margins_settled,
         }
+    }
+
+    /// Whether these reads notice every float that `other` does. They may start further up.
+    fn covers(self, other: Self) -> bool {
+        self.before_top_margins_settled == other.before_top_margins_settled
+            && match (self.block_start_in_root, other.block_start_in_root) {
+                (Some(own), Some(other)) => own <= other,
+                (own, other) => own == other,
+            }
     }
 }
 
@@ -1481,6 +1522,9 @@ pub(crate) struct FloatBand {
 }
 
 type FloatBands = SmallVec<[FloatBand; 4]>;
+
+/// The block containers whose pending block-start margins move their descendants, with how far.
+type PendingBlockStartMargins = SmallVec<[(Node, CssPixels); 2]>;
 
 impl FloatBand {
     /// The first band of a flow, which starts above every position in the flow and which no float touches until one is
@@ -1591,6 +1635,9 @@ pub(crate) struct BlockFormattingContext<'pass> {
     bands: RefCell<FloatBands>,
     /// The bands of the floats without a shape-outside, beside which line boxes go as beside the floats in `bands`.
     line_bands: RefCell<FloatBands>,
+    /// The pending ancestor block-start margins that every float in the bands was placed with, or None where the bands
+    /// don't hold every float, or hold them placed with different margins.
+    pending_margins_of_bands: RefCell<Option<PendingBlockStartMargins>>,
     /// The indices in `floats` of the floats with a shape-outside that take up space, whose float areas line boxes wrap
     /// around.
     shaped_floats: RefCell<SmallVec<[usize; 2]>>,
@@ -1611,9 +1658,10 @@ pub(crate) struct BlockFormattingContext<'pass> {
     /// they laid them out again.
     clean_children_to_check: RefCell<Vec<(Node, Box<CleanChildToCheck>)>>,
     derived_baselines_of_root_box: Cell<DerivedBaselines>,
-    /// The collapsed margin that the run's in-flow children leave at its end, and the last of them that margins don't
-    /// collapse through, where there's one.
-    trailing_collapsed_margin: Cell<Option<(Option<usize>, CssPixels)>>,
+    /// The last visible in-flow child of the root whose margins do not collapse through it.
+    last_in_flow_child_of_root: Cell<Option<LastInFlowChild>>,
+    /// The collapsed margin that the run's in-flow children leave at its end.
+    trailing_collapsed_margin: Cell<Option<CssPixels>>,
     table_box_in_wrapper_border_box_inline_size: Cell<Option<CssPixels>>,
     table_box_in_wrapper_border_box_block_size: Cell<Option<CssPixels>>,
     /// The inline layout of the table box inside a table wrapper child, as sizing the wrapper last found it, which the
@@ -1633,8 +1681,6 @@ pub(crate) struct BlockFormattingContext<'pass> {
     column_box_layouts: OnceCell<std::rc::Rc<fragmentation::ColumnBoxLayouts>>,
     /// The lowest block end in the root, among the contents laid out so far, that a column tests against its own end.
     lowest_column_content_block_end_in_root: Cell<Option<CssPixels>>,
-    /// The children of the run's root that its flow laid out, in tree order.
-    root_flow_children: RefCell<Vec<RootFlowChild>>,
     /// The lines laid out in the run's root, which the run finishes once it has sized the root.
     root_lines: RefCell<used_values::LineDataState>,
     column_early_breaks: RefCell<ColumnEarlyBreaks>,
@@ -1824,10 +1870,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         let facts = NodeFacts::new(&run.pass, run.box_);
         let style = facts.style();
         let is_line_clamp_container = is_line_clamp_container(&facts);
-        // AD-HOC: Content after a -webkit-legacy clamp point stays scrollable overflow, matching other engines. Sites
-        //         detect clamped text by comparing scrollHeight with clientHeight.
-        let clamped_content_is_scrollable_overflow =
-            is_line_clamp_container && style.continue_() == continue_value::_WEBKIT_LEGACY;
+        // AD-HOC: Content after the clamp point of a vertical -webkit-box stays scrollable overflow, matching other
+        //         engines. Sites detect clamped text by comparing scrollHeight with clientHeight.
+        let clamped_content_is_scrollable_overflow = is_line_clamp_container && is_vertical_webkit_box(*style);
         Self {
             fieldset_subgrid_parent: None,
             run: run.clone(),
@@ -1849,6 +1894,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             deferred_float_sides: Cell::new(0),
             bands: RefCell::new(smallvec![FloatBand::above_every_float()]),
             line_bands: RefCell::new(smallvec![FloatBand::above_every_float()]),
+            pending_margins_of_bands: RefCell::new(None),
             shaped_floats: RefCell::new(SmallVec::new()),
             lowest_left_margin_edge: Cell::new(None),
             lowest_right_margin_edge: Cell::new(None),
@@ -1856,9 +1902,12 @@ impl<'pass> BlockFormattingContext<'pass> {
             laid_out_block_size_of_box_avoiding_floats: Cell::new(None),
             float_reads: Cell::new(FloatReads::default()),
             can_start_in_flow_jobs: Cell::new(true),
-            verifies_reused_layouts: cfg!(debug_assertions) || run.pass.arena().verifies_reused_layouts(),
+            // NB: A kept layout holds the skipped contents a script had laid out, which a fresh one leaves out.
+            verifies_reused_layouts: (cfg!(debug_assertions) || run.pass.arena().verifies_reused_layouts())
+                && !run.pass.arena().keeps_layout_of_skipped_contents(),
             clean_children_to_check: RefCell::new(Vec::new()),
             derived_baselines_of_root_box: Cell::new(DerivedBaselines::default()),
+            last_in_flow_child_of_root: Cell::new(None),
             trailing_collapsed_margin: Cell::new(None),
             table_box_in_wrapper_border_box_inline_size: Cell::new(None),
             table_box_in_wrapper_border_box_block_size: Cell::new(None),
@@ -1885,7 +1934,6 @@ impl<'pass> BlockFormattingContext<'pass> {
             column_inline_items: OnceCell::new(),
             column_box_layouts: OnceCell::new(),
             lowest_column_content_block_end_in_root: Cell::new(None),
-            root_flow_children: RefCell::new(Vec::new()),
             root_lines: RefCell::new(used_values::LineDataState::Empty),
             column_early_breaks: RefCell::new(ColumnEarlyBreaks::default()),
             multicol_automatic_content_block_size: Cell::new(None),
@@ -2072,13 +2120,18 @@ impl<'pass> BlockFormattingContext<'pass> {
             self.block_offset_of_current_block_container
                 .set(Some(border_box_block_end));
         }
-        self.margin_state_mut().collapse_margins_after_block_level_box(
+        let group_before = self.margin_state().top_margin_group;
+        let margin = self.margin_state_mut().collapse_margins_after_block_level_box(
             margins_left_by_contents,
             collapses_through,
             continues_in_next_fragment,
             margin_bottom,
             margin_bottom_is_quirky,
-        )
+        );
+        if self.has_floating_boxes() && self.margin_state().top_margin_group != group_before {
+            self.update_float_bands();
+        }
+        margin
     }
 
     /// Takes out the top margin group of the innermost margin state, whose margins collapse into the block-start margin
@@ -2183,16 +2236,6 @@ impl<'pass> BlockFormattingContext<'pass> {
         let Some(fold) = fold else {
             return;
         };
-        if block_container == self.run.box_ {
-            self.root_flow_children.borrow_mut().push(RootFlowChild {
-                node: child,
-                border_box_block_end: fold.border_box_block_end,
-                margin_bottom: fold.margin_bottom,
-                collapses_through: fold.collapses_through,
-                is_invisible_for_line_clamp: fold.is_invisible_for_line_clamp,
-                collapsed_margin_after_clearance: fold.collapsed_margin_after_clearance,
-            });
-        }
         if fold.gives_container_baselines {
             summary
                 .baselines
@@ -2257,6 +2300,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             ),
             (FlowMemoFlags::CLEARS_LEFT_FLOATS, cleared_sides.left),
             (FlowMemoFlags::CLEARS_RIGHT_FLOATS, cleared_sides.right),
+            (FlowMemoFlags::RELATIVELY_POSITIONED, facts.is_relatively_positioned()),
             (
                 FlowMemoFlags::GIVES_CONTAINER_BASELINES,
                 formatting_context::child_gives_container_baselines(&self.run.pass, self.containing_block(node), node),
@@ -2852,6 +2896,14 @@ impl<'pass> BlockFormattingContext<'pass> {
                     zero_out_auto_margin(margin_right, margin_right_is_auto);
                     debug_assert!(matches!(available_space.inline_size, AvailableSize::Definite(_)));
                     inline_size = Some(underflow.max(CssPixels::default()));
+                    // NB: A width that cannot shrink past zero leaves the box over-constrained, and in a right-to-left
+                    //     containing block the line-left margin takes up the difference, as with a specified width.
+                    if underflow < CssPixels::default()
+                        && containing_block_direction == direction::RTL
+                        && !is_table_box_in_wrapper
+                    {
+                        *margin_left += underflow;
+                    }
                 } else if !*margin_left_is_auto && !*margin_right_is_auto {
                     if containing_block_direction == direction::RTL && !is_table_box_in_wrapper {
                         *margin_left += underflow;
@@ -3227,6 +3279,30 @@ impl<'pass> BlockFormattingContext<'pass> {
         });
     }
 
+    /// Whether the space beside floats is independent of line height from this block offset onwards.
+    pub(crate) fn line_space_is_independent_of_height_from(&self, block_offset_in_root: CssPixels) -> bool {
+        if self.has_shaped_floats() {
+            return false;
+        }
+        // Committing the pending margins on the first line must leave its position in the flow unchanged.
+        let margins = self.margin_state();
+        if margins.pending_margin_for_next_box() != CssPixels::default()
+            || margins
+                .top_margin_group
+                .is_some_and(|group| group.open && group.margins != margins.margins_since_reset)
+        {
+            return false;
+        }
+        // merged_band_of takes the maximum intrusion on each side over the line's height.
+        // If neither increases, both maxima occur at the top of the line.
+        let bands = self.bands.borrow();
+        bands[FloatBand::index_at(&bands, block_offset_in_root)..]
+            .windows(2)
+            .all(|pair| {
+                pair[1].left_intrusion <= pair[0].left_intrusion && pair[1].right_intrusion <= pair[0].right_intrusion
+            })
+    }
+
     pub(crate) fn next_float_band_block_start_after(&self, block_offset_in_root: CssPixels) -> Option<CssPixels> {
         self.note_float_read_from(block_offset_in_root);
         let bands = self.bands.borrow();
@@ -3491,6 +3567,36 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
     }
 
+    fn pending_block_start_margins(&self) -> PendingBlockStartMargins {
+        let mut margins = PendingBlockStartMargins::new();
+        self.for_each_pending_ancestor_block_start_margin(None, |block_container, adjustment| {
+            margins.push((block_container, adjustment));
+        });
+        margins
+    }
+
+    fn float_bands_are_current(&self) -> bool {
+        self.pending_margins_of_bands
+            .borrow()
+            .as_ref()
+            .is_some_and(|margins| *margins == self.pending_block_start_margins())
+    }
+
+    /// Rebuilds the float bands if the pending block-start margins changed since they were built.
+    // OPTIMIZATION: This runs for most block-level boxes beside floats, and a rebuild visits every float.
+    fn update_float_bands(&self) {
+        if !self.float_bands_are_current() {
+            self.rebuild_float_bands();
+            return;
+        }
+        if cfg!(debug_assertions) {
+            let bands = self.bands.borrow().clone();
+            let line_bands = self.line_bands.borrow().clone();
+            self.rebuild_float_bands();
+            debug_assert!(bands == *self.bands.borrow() && line_bands == *self.line_bands.borrow());
+        }
+    }
+
     fn rebuild_float_bands(&self) {
         for bands in [&self.bands, &self.line_bands] {
             let mut bands = bands.borrow_mut();
@@ -3504,6 +3610,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         for (index, &floating_box) in floats.iter().enumerate() {
             self.add_float_to_bands(index, floating_box);
         }
+        *self.pending_margins_of_bands.borrow_mut() = Some(self.pending_block_start_margins());
     }
 
     fn update_lowest_floating_descendant_bottom_margin_edge(&self) {
@@ -3813,6 +3920,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         style: StyleValues<'_>,
         available: CssPixels,
         content_block_offset: CssPixels,
+        containing_block_is_right_to_left: bool,
     ) -> InFlowBoxPlacement {
         use fragment_tree::SizeHeld;
         let mut metrics = cells.get();
@@ -3824,7 +3932,13 @@ impl<'pass> BlockFormattingContext<'pass> {
             + metrics.padding_left
             + metrics.padding_right
             + metrics.margin_right;
-        let content_inline_size = (available - total).max(CssPixels::default());
+        let underflow = available - total;
+        let content_inline_size = underflow.max(CssPixels::default());
+        // NB: A width that cannot shrink past zero leaves the box over-constrained, and in a right-to-left containing
+        //     block the line-left margin takes up the difference.
+        if containing_block_is_right_to_left && underflow < CssPixels::default() {
+            metrics.margin_left += underflow;
+        }
         let content_inline_offset = metrics.margin_left + metrics.border_box_left(false);
         metrics.set_content_inline_size(content_inline_size);
         metrics.note_size_follows_layout_input(SizeHeld::INLINE.with(SizeHeld::INLINE_BESIDE_FLOATS), true);
@@ -4012,6 +4126,10 @@ impl<'pass> BlockFormattingContext<'pass> {
                 x: containing_block_rect_in_root.x,
                 y: containing_block_rect_in_root.y + content_block_offset,
             };
+            // A saturated content offset can leave the border edge in the same band, even if the local offset grew.
+            if position.y - metrics.border_box_top(false) <= border_box_block_offset_in_root {
+                break;
+            }
             // Deliberately re-run inline sizing after every band descent,
             // without committing: only the winning candidate is committed.
             let opportunity = self.float_reduced_inline_opportunity(sized_child, available_space, position, true);
@@ -4044,10 +4162,29 @@ impl<'pass> BlockFormattingContext<'pass> {
     fn block_offset_adjustment_from_pending_ancestor_block_start_margins_where_innermost_group_holds(
         &self,
         node: Node,
-        mut margins_of_innermost_group: Option<CollapsedMargins>,
+        margins_of_innermost_group: Option<CollapsedMargins>,
     ) -> CssPixels {
-        let states = self.margin_states.borrow();
         let mut adjustment = CssPixels::default();
+        self.for_each_pending_ancestor_block_start_margin(
+            margins_of_innermost_group,
+            |block_container, adjustment_of_group| {
+                if self.is_inclusive_ancestor_of(block_container, node) {
+                    adjustment += adjustment_of_group;
+                }
+            },
+        );
+        adjustment
+    }
+
+    /// Calls `callback` with each block container whose pending block-start margins move its descendants, and how far
+    /// they move them, from the innermost out. `margins_of_innermost_group` is as in
+    /// [`Self::block_offset_adjustment_from_pending_ancestor_block_start_margins_where_innermost_group_holds`].
+    fn for_each_pending_ancestor_block_start_margin(
+        &self,
+        mut margins_of_innermost_group: Option<CollapsedMargins>,
+        mut callback: impl FnMut(Node, CssPixels),
+    ) {
+        let states = self.margin_states.borrow();
         // NB: Contents that join the top margin group of their enclosing margin state hold their margins until they are
         //     laid out, so the group they join collapses theirs too.
         let mut margins_joining_enclosing_group = CollapsedMargins::default();
@@ -4078,15 +4215,16 @@ impl<'pass> BlockFormattingContext<'pass> {
                     .collapsed_margin()
                     - margins_before_block_container.collapsed_margin();
                 // NB: Most groups hold no margin, and the walk up the ancestors costs much more than this sum.
-                if adjustment_of_group != CssPixels::default()
-                    && self.is_inclusive_ancestor_of(state.block_container, node)
-                {
-                    adjustment += adjustment_of_group;
+                if adjustment_of_group != CssPixels::default() {
+                    callback(state.block_container, adjustment_of_group);
                 }
             }
             margins_joining_enclosing_group = CollapsedMargins::default();
         }
-        adjustment
+    }
+
+    pub(super) fn pending_margin_before_inline_content(&self) -> CssPixels {
+        self.margin_state().pending_margin_for_next_box()
     }
 
     pub(crate) fn commit_pending_margin_before_inline_content(&self) -> CssPixels {
@@ -4120,13 +4258,24 @@ impl<'pass> BlockFormattingContext<'pass> {
         floating_boxes
     }
 
-    pub(crate) fn append_floating_boxes(&self, floating_boxes: Vec<FloatingBox>) {
-        if floating_boxes.is_empty() {
+    pub(crate) fn append_floating_boxes(
+        &self,
+        floating_boxes: impl IntoIterator<Item = FloatingBox, IntoIter: ExactSizeIterator>,
+    ) {
+        let floating_boxes = floating_boxes.into_iter();
+        if floating_boxes.len() == 0 {
             return;
         }
+        let first = self.floating_box_count();
         self.floats.borrow_mut().extend(floating_boxes);
         self.update_lowest_floating_descendant_bottom_margin_edge();
-        self.rebuild_float_bands();
+        if self.float_bands_are_current() {
+            for (index, &floating_box) in self.floats.borrow().iter().enumerate().skip(first) {
+                self.add_float_to_bands(index, floating_box);
+            }
+        } else {
+            self.rebuild_float_bands();
+        }
     }
 
     /// Notes what clearing floats reads of them for `node`, a block-level box at `flow_position`, or a line where none.
@@ -5109,6 +5258,16 @@ impl<'pass> BlockFormattingContext<'pass> {
             containing_block_position_in_root,
             interrupted_inline_content,
         )?;
+        Some(self.block_level_box_outcome(node, block_container, containing_block_position_in_root, laid_out))
+    }
+
+    fn block_level_box_outcome(
+        &self,
+        node: Node,
+        block_container: BlockContainer,
+        containing_block_position_in_root: FfiCssPixelPoint,
+        laid_out: LaidOutBlockLevelBox,
+    ) -> BlockLevelBoxOutcome {
         let content_offset = laid_out.content_offset.unwrap_or_default();
         let laid_out_box = laid_out.laid_out_box;
         let cells = laid_out_box.cells;
@@ -5142,7 +5301,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                     + outcome.border_box_bottom(),
             );
         }
-        Some(outcome)
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5302,13 +5461,15 @@ impl<'pass> BlockFormattingContext<'pass> {
                 .as_ref()
                 .filter(|column| !column.keeps_box_layouts)
             {
-                if let Some(placed_child) = self.place_column_layout_if_it_stands(
-                    column,
-                    node,
-                    block_container,
-                    containing_block_position_in_root,
-                    fragment_facts,
-                ) {
+                if let Some(layout) = column.box_layouts.layout_of(node)
+                    && let Some(placed_child) = self.place_column_layout_if_it_stands(
+                        &layout,
+                        node,
+                        block_container,
+                        containing_block_position_in_root,
+                        fragment_facts,
+                    )
+                {
                     return Some(placed_child);
                 }
             } else {
@@ -5641,7 +5802,7 @@ impl<'pass> BlockFormattingContext<'pass> {
 
         // Earlier sibling placement may have invalidated cached float bands.
         if self.has_floating_boxes() {
-            self.rebuild_float_bands();
+            self.update_float_bands();
         }
 
         let content_block_offset_before_floats =
@@ -5670,6 +5831,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 style,
                 available,
                 content_block_offset_before_floats,
+                self.style(block_container.node).direction() == direction::RTL,
             )
         } else {
             self.place_in_flow_box_past_floats(
@@ -6109,7 +6271,8 @@ impl<'pass> BlockFormattingContext<'pass> {
 
         let lines_laid_out_in_this_flow = summary_of_children_laid_out_in_this_flow
             .as_mut()
-            .and_then(|summary| summary.lines.take());
+            .map(|summary| std::mem::take(&mut summary.lines))
+            .unwrap_or_default();
         let child_to_place = child_handed_back_by_its_run
             .unwrap_or_else(|| {
                 formatting_context::PlacedChild::laid_out_here(
@@ -6294,8 +6457,69 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
     }
 
+    /// A paragraph laid out ahead of its siblings normally sees no floats. If it wrapped around a
+    /// rectangular float last time, try the same exclusion at the new width. The placement walk
+    /// checks the actual floats against the ones the lines read in floats_read_by_contents_still_stand().
+    fn predict_float_beside_paragraph(
+        &self,
+        node: Node,
+        container: BlockContainer,
+        container_inline_start: CssPixels,
+    ) -> Option<FloatingBox> {
+        let pass = &self.run.pass;
+        let store = pass.in_flow_block_cache_store()?;
+        let (previous, inline_offset) = pass
+            .arena()
+            .with_current_committed_fragment_link(node, |link| {
+                store.with_memo_shown_by(
+                    node.slot_index(),
+                    link.fragment.identity,
+                    |_| true,
+                    |memo| {
+                        let [float] = memo.floats_in_reach() else { return None };
+                        Some((*float, memo.content_inline_offset))
+                    },
+                )
+            })
+            .flatten()?;
+        let width = container.cells.content_inline_size;
+        if previous.has_shape
+            || pass.frame.writing_mode() != writing_mode::HORIZONTAL_TB
+            || !self.prepared_inline_content(node, width)?.can_resolve_text_directly
+        {
+            return None;
+        }
+        let mut inline_start = container_inline_start + inline_offset;
+        if previous.side == FloatSide::Right {
+            inline_start += width - fragment_tree::committed_content_size_of(pass, container.node).width;
+        }
+        let rect = previous
+            .margin_box_rect_from_box
+            .translated(inline_start, self.margin_state().pending_margin_for_next_box());
+        let root_width = self.root_cells.content_inline_size;
+        // NB: Only the margin box matters to these lines. Anchor it to the container so it
+        //     stays outside the paragraph's margin group. It is an input to this job and must
+        //     never be returned as a float the paragraph placed.
+        Some(FloatingBox {
+            box_: container.node,
+            side: previous.side,
+            offset_from_edge: if previous.side == FloatSide::Left {
+                rect.x
+            } else {
+                root_width - rect.x
+            },
+            left_margin_edge_to_content_edge: CssPixels::default(),
+            left_content_edge_to_right_margin_edge: rect.width,
+            bottom_margin_edge: rect.bottom(),
+            margin_box_rect_in_root_coordinate_space: rect,
+            containing_block_inline_extent_in_root: (CssPixels::default(), root_width),
+            percentage_basis_inline_size: None,
+            has_shape: false,
+        })
+    }
+
     /// Lays out `node`, an in-flow block container and the first box of this flow, for the walk over its siblings to
-    /// place. That walk also works out what `node` clears, as no float is placed here to clear.
+    /// place. That walk also works out what `node` clears.
     fn lay_out_child_ahead_of_its_walk(
         &self,
         run: &FormattingContextRun<'pass>,
@@ -6322,6 +6546,16 @@ impl<'pass> BlockFormattingContext<'pass> {
             facts.has_quirky_block_start_margin(),
         );
         self.margin_state_mut().update_open_top_margin_group();
+        if facts.children_are_inline()
+            && !facts.is_list_item_box()
+            && facts.style().clear() == clear::NONE
+            && let Some(float) =
+                self.predict_float_beside_paragraph(node, block_container, containing_block_position_in_root.x)
+        {
+            self.floats.borrow_mut().push(float);
+            *self.pending_margins_of_bands.borrow_mut() = None;
+        }
+        let float_count_before_box = self.floating_box_count();
         if !sizing.sizes_to_contents {
             self.resolve_block_size_known_ahead_of_contents(sized_child, &input);
         }
@@ -6337,6 +6571,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             },
         );
         OutcomeOfChildLaidOutAhead {
+            float_count_before_box,
             geometry: unplaced.child_to_place.geometry,
             cells: self.metrics_of(sized_child),
             content_offset: unplaced
@@ -6470,21 +6705,22 @@ impl<'pass> BlockFormattingContext<'pass> {
         })
     }
 
-    /// The kept layout of `child` for which `stands` holds and whose layout its box shows, with the link the box
-    /// committed.
-    fn committed_kept_layout_of(
+    /// Borrow the memo that produced the committed fragment. The lookahead only needs to know
+    /// whether the two match. Release the borrow before laying out the child again, since that
+    /// can replace the memo.
+    fn with_committed_kept_layout_of<R>(
         &self,
         child: Node,
-        stands: impl Fn(&in_flow_block_cache::FlowMemo) -> bool,
-    ) -> Option<CleanFlowChild> {
+        block_container: Node,
+        read: impl FnOnce(&in_flow_block_cache::FlowMemo, &fragment_tree::FragmentLink) -> Option<R>,
+    ) -> Option<R> {
         let pass = &self.run.pass;
+        let stands = self.memo_stands_here(child, block_container)?;
         let store = pass.in_flow_block_cache_store()?;
         pass.arena()
             .with_current_committed_fragment_link(child, |link| {
-                Some(CleanFlowChild {
-                    memo: store.memo_shown_by(child.slot_index(), link.fragment.identity, stands)?,
-                    committed: Some((link.fragment.clone(), link.placement.clone())),
-                    sizes: BlockAxisSizes::of_link(link, pass.frame),
+                store.with_memo_shown_by(child.slot_index(), link.fragment.identity, stands, |memo| {
+                    read(memo, link)
                 })
             })
             .flatten()
@@ -6508,10 +6744,10 @@ impl<'pass> BlockFormattingContext<'pass> {
     fn kept_layout_stands(
         &self,
         child: Node,
-        clean: &CleanFlowChild,
+        clean: &CleanFlowChild<'_>,
         containing_block_position_in_root: FfiCssPixelPoint,
     ) -> bool {
-        let memo = &clean.memo;
+        let memo = clean.memo;
         // NB: A box that may get clearance from the floats placed is laid out again.
         !self.has_float_on(FloatSides {
             left: memo.holds(FlowMemoFlags::CLEARS_LEFT_FLOATS),
@@ -6524,45 +6760,57 @@ impl<'pass> BlockFormattingContext<'pass> {
             && self.floats_read_by_contents_still_stand(child, clean, containing_block_position_in_root)
     }
 
-    /// `child`, the next child of the walk over the children of `block_container`, as a clean child the walk places
-    /// from its kept layout and the link its box committed, where that layout stands at the child's place in the flow.
-    fn clean_child_of_walk(
+    /// Place the child if its committed layout still fits here. During verification, undo the
+    /// placement so the caller can lay the child out again and compare the results.
+    fn place_clean_child_of_walk(
         &self,
         child: Node,
         block_container: Node,
         containing_block_position_in_root: FfiCssPixelPoint,
-    ) -> Option<CleanFlowChild> {
+    ) -> Option<ChildFold> {
         // NB: Placing a box notes it as an anchor by what the document anchors now, which a change of that need not
         //     mark the box for.
-        // A kept layout must be the one shown by the child's committed
-        // fragment. Skip the key and validity checks for new boxes.
         if self.run.fragmentainer.is_some()
             || !self.run.pass.has_committed_fragment_link(child)
             || self.facts(child).is_anchor_candidate()
         {
             return None;
         }
-        let clean = self.committed_kept_layout_of(child, self.memo_stands_here(child, block_container)?)?;
-        self.kept_layout_stands(child, &clean, containing_block_position_in_root)
-            .then_some(clean)
+        self.with_committed_kept_layout_of(child, block_container, |memo, link| {
+            let clean = CleanFlowChild {
+                memo,
+                committed: Some(link),
+                inline_size_if_laid_out_ahead: None,
+                sizes: BlockAxisSizes::of_link(link, self.run.pass.frame),
+            };
+            if !self.kept_layout_stands(child, &clean, containing_block_position_in_root) {
+                return None;
+            }
+            let before = self.verifies_reused_layouts.then(|| self.flow_state());
+            let placement = self.place_clean_child(child, clean, containing_block_position_in_root, None);
+            let fold = placement.fold;
+            if let Some(before) = before {
+                self.take_back_placement_to_check(child, block_container, before, placement, memo.clone());
+            }
+            Some(fold)
+        })
     }
 
-    /// The margin state once the block-start margin of `clean`, the kept layout of `child`, collapsed with the margins
-    /// before it, what its contents left of theirs, and what separates its border box from the flow position.
+    /// Collapse the child's block-start margin and return the adjoining margins left by its contents
+    /// and the distance from the flow position to its border box.
     fn block_start_of_clean_child(
-        &self,
+        margin_state: &mut BlockMarginState,
         child: Node,
-        clean: &CleanFlowChild,
-    ) -> (BlockMarginState, Option<BlockMarginState>, CssPixels) {
-        let mut margin_state = self.margin_state().clone();
+        clean: &CleanFlowChild<'_>,
+    ) -> (Option<BlockMarginState>, CssPixels) {
         let mut margins_left_by_contents = clean.memo.adjoining_margins(child);
         let block_start_margin = collapse_block_start_margin_of_reused_child(
-            &mut margin_state,
+            margin_state,
             &clean.sizes,
             clean.memo.holds(FlowMemoFlags::HAS_QUIRKY_BLOCK_START_MARGIN),
             margins_left_by_contents.as_mut(),
         );
-        (margin_state, margins_left_by_contents, block_start_margin)
+        (margins_left_by_contents, block_start_margin)
     }
 
     /// Places `clean`, the kept layout of `child`, a clean child of this flow, at the next position in the flow with
@@ -6571,24 +6819,29 @@ impl<'pass> BlockFormattingContext<'pass> {
     fn place_clean_child(
         &self,
         child: Node,
-        mut clean: CleanFlowChild,
+        clean: CleanFlowChild<'_>,
         containing_block_position_in_root: FfiCssPixelPoint,
         placed_anew: Option<(ChildSizedHere<'_>, BlockContainer, fragment_tree::RunRootFragment)>,
     ) -> PlacementOfCleanChild {
         self.run.pass.layout_trace().reused_in_flow_subtree(child);
-        let memo = &clean.memo;
+        let memo = clean.memo;
         let sizes = &clean.sizes;
         let clears = memo.holds(FlowMemoFlags::CLEARS_LEFT_FLOATS) || memo.holds(FlowMemoFlags::CLEARS_RIGHT_FLOATS);
         if clears {
             self.note_float_read_to_clear(child, Some(self.flow_position()), containing_block_position_in_root);
         }
-        let was_in_open_top_margin_group = self.margin_state().has_open_top_margin_group();
-        let (mut margin_state, margins_left_by_contents, block_start_margin) =
-            self.block_start_of_clean_child(child, &clean);
-        let content_offset = FfiCssPixelPoint {
-            x: memo.content_inline_offset,
-            y: self.flow_position() + block_start_margin + sizes.border_box_top(),
-        };
+        // The float check for a new placement needs the pending ancestor margins from before this child.
+        let adjustment_for_floats = (placed_anew.is_some() && !self.floats.borrow().is_empty())
+            .then(|| self.block_offset_adjustment_from_pending_ancestor_block_start_margins(child));
+        let mut states = self.margin_states.borrow_mut();
+        let margin_state = &mut states.innermost;
+        let block_container = margin_state.block_container;
+        let previous_top_margin_group = margin_state.top_margin_group;
+        let was_in_open_top_margin_group = margin_state.has_open_top_margin_group();
+        let float_read_start_from_border_box =
+            memo.float_read_start_after_margins(margin_state.margins_since_reset, was_in_open_top_margin_group);
+        let (margins_left_by_contents, block_start_margin) =
+            Self::block_start_of_clean_child(margin_state, child, &clean);
         let collapses_through = memo.holds(FlowMemoFlags::COLLAPSES_THROUGH_WITHOUT_CLEARANCE);
         let block_end_margin_collapsed_in_flow = margin_state.collapse_margins_after_block_level_box(
             margins_left_by_contents.as_ref(),
@@ -6597,36 +6850,54 @@ impl<'pass> BlockFormattingContext<'pass> {
             sizes.margin_bottom,
             memo.holds(FlowMemoFlags::HAS_QUIRKY_BLOCK_END_MARGIN),
         );
+        // Only the top margin group of the innermost state contributes to the adjustment.
+        // Once it closes, the margins between siblings can change without affecting it.
+        if was_in_open_top_margin_group {
+            self.last_margin_adjustment.set(None);
+        } else {
+            debug_assert_eq!(previous_top_margin_group, margin_state.top_margin_group);
+        }
+        drop(states);
+
+        let content_offset = FfiCssPixelPoint {
+            x: memo.content_inline_offset,
+            y: self.flow_position() + block_start_margin + sizes.border_box_top(),
+        };
         let border_box_block_end = content_offset.y + sizes.content_block_size + sizes.border_box_bottom;
+        // Relative insets can depend on the containing block's height even when the box's size does not.
+        let relatively_positioned = memo.holds(FlowMemoFlags::RELATIVELY_POSITIONED);
         let depends_on_percentage_block_size = memo.holds(FlowMemoFlags::DEPENDS_ON_PERCENTAGE_BLOCK_SIZE);
-        formatting_context::propagate_percentage_block_size_dependency_to_containing_block(
-            self.run.state,
-            &self.run.pass,
-            child,
-            depends_on_percentage_block_size,
-        );
+        if depends_on_percentage_block_size || relatively_positioned {
+            formatting_context::propagate_percentage_block_size_dependency_to_containing_block(
+                self.run.state,
+                &self.run.pass,
+                child,
+                depends_on_percentage_block_size,
+            );
+        }
         let pass = &self.run.pass;
         // NB: The placement the box committed holds what placing it again would decide, as the child and what its
         //     container hands it are the same, apart from the margin the flow leaves past its block end.
-        if let Some((fragment, mut placement)) = clean.committed.take() {
+        if let Some(link) = clean.committed {
+            let mut placement = link.placement.clone();
             placement.set_block_end_margin_collapsed_in_flow(block_end_margin_collapsed_in_flow);
-            let insets = placement.insets().in_frame(geometry::Frame::PHYSICAL, pass.frame);
-            let used_insets = run_state::UsedInsets {
-                left: insets.left,
-                top: insets.top,
-                ..Default::default()
+            let offset = if relatively_positioned {
+                let insets = placement.insets().in_frame(geometry::Frame::PHYSICAL, pass.frame);
+                let used_insets = run_state::UsedInsets {
+                    left: insets.left,
+                    top: insets.top,
+                    ..Default::default()
+                };
+                let delta = formatting_context::committed_offset_delta_at_placement(
+                    &NodeFacts::new(pass, child),
+                    used_insets,
+                    FfiCssPixelPoint::default(),
+                );
+                formatting_context::point_add(content_offset, delta)
+            } else {
+                content_offset
             };
-            let delta = formatting_context::committed_offset_delta_at_placement(
-                &NodeFacts::new(pass, child),
-                used_insets,
-                FfiCssPixelPoint::default(),
-            );
-            let link = fragment_tree::PendingLink::new(
-                fragment,
-                formatting_context::point_add(content_offset, delta),
-                pass.frame,
-                placement,
-            );
+            let link = fragment_tree::PendingLink::new(link.fragment.clone(), offset, pass.frame, placement);
             self.run
                 .fragments
                 .expect("a walk that places clean children builds fragments")
@@ -6649,12 +6920,8 @@ impl<'pass> BlockFormattingContext<'pass> {
                     &metrics,
                     !collapses_through,
                     depends_on_percentage_block_size,
-                    // OPTIMIZATION: As where a box is placed for the first time, only a float asks for this.
-                    (!self.floats.borrow().is_empty()).then(|| {
-                        containing_block_position_in_root.y
-                            + self.block_offset_adjustment_from_pending_ancestor_block_start_margins(child)
-                            + content_offset.y
-                            - sizes.border_box_top()
+                    adjustment_for_floats.map(|adjustment| {
+                        containing_block_position_in_root.y + adjustment + content_offset.y - sizes.border_box_top()
                     }),
                 )),
                 content_offset,
@@ -6666,16 +6933,6 @@ impl<'pass> BlockFormattingContext<'pass> {
         if !collapses_through {
             self.block_offset_of_current_block_container
                 .set(Some(border_box_block_end));
-        }
-        // Only the top margin group of the innermost state contributes to the adjustment.
-        // Once it closes, the margins between siblings can change without affecting it.
-        let block_container = margin_state.block_container;
-        if was_in_open_top_margin_group {
-            *self.margin_state_mut() = margin_state;
-        } else {
-            let mut states = self.margin_states.borrow_mut();
-            debug_assert_eq!(states.innermost.top_margin_group, margin_state.top_margin_group);
-            states.innermost = margin_state;
         }
         // NB: Clearing reads floats from where the border box goes, which a margin can take up beside floats the flow
         //     is already past, as laying the box out notes.
@@ -6690,29 +6947,23 @@ impl<'pass> BlockFormattingContext<'pass> {
         // NB: A band holds the place of a float with the block-start margins that were pending above it when the band
         //     was made. The margins the contents of this child left only count from here on, so the bands of the
         //     floats it brought back are made again.
-        // NB: A float area does not move with its float, so the floats bring theirs back as they are.
-        for placed_float in memo.floats_placed_by_contents() {
+        self.append_floating_boxes(memo.floats_placed_by_contents().iter().map(|placed_float| {
+            // NB: The shape is relative to the float and needs no translation.
             if let Some(shape) = &placed_float.shape {
                 self.float_shapes
                     .borrow_mut()
                     .insert(placed_float.floating_box.box_, shape.clone());
             }
-        }
-        self.append_floating_boxes(
-            memo.floats_placed_by_contents()
-                .iter()
-                .map(|placed_float| {
-                    placed_float.floating_box.translated(
-                        containing_block_position_in_root.x + content_offset.x,
-                        containing_block_position_in_root.y + content_offset.y,
-                    )
-                })
-                .collect(),
-        );
+            placed_float.floating_box.translated(
+                containing_block_position_in_root.x + content_offset.x,
+                containing_block_position_in_root.y + content_offset.y,
+            )
+        }));
         // The margin stack ends at the container, so its children share the adjustment.
         self.note_floats_read_by_reused_contents(
             block_container,
             &clean,
+            float_read_start_from_border_box,
             content_offset,
             containing_block_position_in_root,
             was_in_open_top_margin_group,
@@ -6734,7 +6985,6 @@ impl<'pass> BlockFormattingContext<'pass> {
                 gives_container_baselines: memo.holds(FlowMemoFlags::GIVES_CONTAINER_BASELINES),
                 baselines_in_containing_block: baselines,
             },
-            memo: clean.memo,
         }
     }
 
@@ -6768,12 +7018,24 @@ impl<'pass> BlockFormattingContext<'pass> {
         block_container: Node,
         before: FlowState,
         placed: PlacementOfCleanChild,
+        memo: in_flow_block_cache::FlowMemo,
     ) {
+        // Check the restored shapes before the next layout of the child replaces them.
+        for placed_float in memo.floats_placed_by_contents() {
+            if let Some(shape) = &placed_float.shape {
+                assert_eq!(
+                    self.float_shapes.borrow().get(&placed_float.floating_box.box_),
+                    Some(shape),
+                    "placing {child:?} again did not restore its float shape"
+                );
+            }
+        }
         let link = self
             .run
             .fragments
             .and_then(|fragments| fragments.detach_last_link_attached_for(child, block_container));
         let check = Box::new(CleanChildToCheck {
+            memo,
             memos_left: self
                 .run
                 .pass
@@ -6826,6 +7088,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         content_offset: Option<FfiCssPixelPoint>,
     ) {
         let CleanChildToCheck {
+            memo,
             placed,
             link,
             after,
@@ -6875,10 +7138,11 @@ impl<'pass> BlockFormattingContext<'pass> {
             floats_placed[..],
             "placing {child:?} again brings back other floats than laying it out places"
         );
-        assert_eq!(
-            self.float_reads.get(),
-            after.float_reads,
-            "placing {child:?} again notes other reads of floats than laying it out does"
+        let float_reads = self.float_reads.get();
+        assert!(
+            after.float_reads.covers(float_reads),
+            "placing {child:?} again notes {:?}, which misses reads of floats that laying it out does: {float_reads:?}",
+            after.float_reads
         );
         // NB: A child placed from a layout made elsewhere is placed while its own dependency is tracked.
         let of_boxes_around = |dependencies: &run_state::PercentageBlockSizeDependenciesSoFar| {
@@ -6896,7 +7160,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let store = self.run.pass.in_flow_block_cache_store();
         match store.and_then(|store| store.kept_memos(child.slot_index())[0].take()) {
             Some(stored) => {
-                let differs = stored.differences_from(&placed.memo, child);
+                let differs = stored.differences_from(&memo, child);
                 assert!(
                     differs.is_empty(),
                     "laying out {child:?} again keeps another layout than the one placing it again takes: {differs:?}"
@@ -6937,21 +7201,68 @@ impl<'pass> BlockFormattingContext<'pass> {
         })
     }
 
-    /// Places a child from the layout the column kept while measuring the contents of the multicol container.
+    /// Try a measurement made on another thread only where we would suppress unforced breaks inside the child.
+    /// Keep it for subsequent columns only once it has been placed in the measurement walk.
+    fn place_column_child_laid_out_ahead(
+        &self,
+        column: &fragmentation::Fragmentainer<'_>,
+        ahead: &mut ChildrenLaidOutAhead,
+        node: Node,
+        block_container: BlockContainer,
+        containing_block_position_in_root: FfiCssPixelPoint,
+    ) -> Option<BlockLevelBoxOutcome> {
+        let layout = ahead.take_layout_for(node)?;
+        // NB: The positions of out-of-flow children travel with the lines. Keep them
+        //     relative to this box until the column places the paragraph.
+        let payloads = layout.root.payloads_past_run();
+        if !self.fragmentainer_has_content.get()
+            || layout.host_findings.is_some()
+            || !payloads.anchor_candidates.is_empty()
+            || !payloads.inline_containing_block_rects.is_empty()
+            || !payloads.abspos_containing_block_info.is_empty()
+        {
+            return None;
+        }
+        // A later column must be able to fit all the lines, even in a box with a specified height.
+        let last_line = layout.root.fragment.line_data.as_ref()?.lines.last()?;
+        if last_line.block_end > layout.kept.cells.content_block_size {
+            return None;
+        }
+        let layout = fragmentation::ColumnBoxLayout {
+            block_size_that_stays_unbroken: layout.kept.cells.border_box_block_size(false),
+            kept: layout.kept,
+            root: layout.root,
+        };
+        let _percentage_block_size_dependency_tracking = self
+            .run
+            .state
+            .track_percentage_block_size_dependency_while_laying_out(node);
+        let placed = self.place_column_layout_if_it_stands(
+            &layout,
+            node,
+            block_container,
+            containing_block_position_in_root,
+            Default::default(),
+        )?;
+        self.forget_memo(node);
+        column.box_layouts.keep(node, layout);
+        Some(self.block_level_box_outcome(node, block_container, containing_block_position_in_root, placed))
+    }
+
+    /// Places a child from a measurement of its unbroken contents.
     fn place_column_layout_if_it_stands(
         &self,
-        fragmentainer: &fragmentation::Fragmentainer<'_>,
+        layout: &fragmentation::ColumnBoxLayout,
         node: Node,
         block_container: BlockContainer,
         containing_block_position_in_root: FfiCssPixelPoint,
         fragment_facts: run_state::FragmentFactsDecidedByParent,
     ) -> Option<LaidOutBlockLevelBox> {
-        let layout = fragmentainer.box_layouts.layout_of(node)?;
         let (content_offset, fold) = self.place_uncommitted_layout_if_it_stands(
             UncommittedChildLayout {
                 node,
                 kept: layout.kept.clone(),
-                root: fragment_tree::RunRootFragment::propagating_nothing(layout.fragment.clone()),
+                root: layout.root.clone(),
                 host_findings: None,
             },
             block_container,
@@ -7016,13 +7327,14 @@ impl<'pass> BlockFormattingContext<'pass> {
         } = layout;
         let fragmentainer = self.run.fragmentainer.as_ref();
         let clean = CleanFlowChild {
-            memo: kept.memo,
+            memo: &kept.memo,
             committed: None,
+            inline_size_if_laid_out_ahead: fragmentainer.is_none().then_some(kept.cells.content_inline_size),
             sizes: BlockAxisSizes::of_cells(&kept.cells),
         };
         if !self
             .memo_stands_here(node, block_container.node)
-            .is_some_and(|stands| stands(&clean.memo))
+            .is_some_and(|stands| stands(clean.memo))
             || !self.kept_layout_stands(node, &clean, containing_block_position_in_root)
         {
             return None;
@@ -7063,7 +7375,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             content_offset, fold, ..
         } = placement;
         if let Some(before) = before {
-            self.take_back_placement_to_check(node, block_container.node, before, placement);
+            self.take_back_placement_to_check(node, block_container.node, before, placement, kept.memo);
             return None;
         }
         if fragmentainer.is_none() {
@@ -7073,8 +7385,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             {
                 Some(placed) => self.keep_memo(
                     node,
-                    placement
-                        .memo
+                    kept.memo
                         .placed_again(placed.fragment.identity, margins_before_box, in_open_top_margin_group),
                 ),
                 None => self.forget_memo(node),
@@ -7097,13 +7408,40 @@ impl<'pass> BlockFormattingContext<'pass> {
         ));
     }
 
+    /// A paragraph of text and plain inline boxes can't contribute a
+    /// collapsing block margin. Its first line can read floats while the
+    /// top margin group is still open, but the group won't move the line
+    /// relative to the paragraph. Use the actual collapsed margin when
+    /// checking how far the floats reach at the new position.
+    fn float_reads_move_with_paragraph(&self, node: Node, clean: &CleanFlowChild<'_>) -> bool {
+        let Some(inline_size) = clean.inline_size_if_laid_out_ahead else {
+            return false;
+        };
+        let facts = self.facts(node);
+        if !facts.children_are_inline() || facts.is_list_item_box() {
+            return false;
+        }
+        self.prepared_inline_content(node, inline_size)
+            .is_some_and(|prepared| prepared.can_resolve_text_directly)
+    }
+
+    fn prepared_inline_content(
+        &self,
+        node: Node,
+        inline_size: CssPixels,
+    ) -> Option<std::sync::Arc<prepared_inline_content::PreparedInlineContent>> {
+        let pass = &self.run.pass;
+        pass.prepared_inline_content_memos()?
+            .kept(node, fc_run_cache::run_root_validity(pass, node), inline_size)
+    }
+
     fn floats_read_by_contents_still_stand(
         &self,
         node: Node,
-        clean: &CleanFlowChild,
+        clean: &CleanFlowChild<'_>,
         containing_block_position_in_root: FfiCssPixelPoint,
     ) -> bool {
-        let memo = &clean.memo;
+        let memo = clean.memo;
         if memo.holds(FlowMemoFlags::INDEPENDENT_BLOCK) {
             // An independent block checks for floats before closing the top margin group.
             // Moving it into or out of an open group changes which float reads the parent records.
@@ -7121,7 +7459,8 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
         if memo.holds(FlowMemoFlags::READ_BEFORE_TOP_MARGINS_SETTLED)
             && (memo.holds(FlowMemoFlags::STORED_IN_OPEN_TOP_MARGIN_GROUP)
-                || memo.margins_before_box() != self.margin_state().margins_since_reset)
+                || (memo.margins_before_box() != self.margin_state().margins_since_reset
+                    && !self.float_reads_move_with_paragraph(node, clean)))
         {
             return false;
         }
@@ -7150,12 +7489,13 @@ impl<'pass> BlockFormattingContext<'pass> {
     fn note_floats_read_by_reused_contents(
         &self,
         block_container: Node,
-        clean: &CleanFlowChild,
+        clean: &CleanFlowChild<'_>,
+        read_start_from_border_box: Option<CssPixels>,
         content_offset: FfiCssPixelPoint,
         containing_block_position_in_root: FfiCssPixelPoint,
         was_in_open_top_margin_group: bool,
     ) {
-        let Some(read_start_from_border_box) = clean.memo.float_read_start_from_border_box() else {
+        let Some(read_start_from_border_box) = read_start_from_border_box else {
             return;
         };
         self.note_float_read_from(
@@ -7402,7 +7742,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 node,
                 fragmentation::ColumnBoxLayout {
                     kept: KeptLayout { memo, cells, baselines },
-                    fragment: placed.fragment,
+                    root: fragment_tree::RunRootFragment::propagating_nothing(placed.fragment),
                     block_size_that_stays_unbroken,
                 },
             );
@@ -7459,7 +7799,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         if !self.has_floating_boxes() {
             return false;
         }
-        self.rebuild_float_bands();
+        self.update_float_bands();
         let block_position_in_root = containing_block_position_in_root.y
             + self.block_offset_adjustment_from_pending_ancestor_block_start_margins(block_container)
             + block_offset;
@@ -7532,11 +7872,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             false,
             block_container.percentage_block_insets_have_definite_basis,
         );
-        Some(formatting_context::ChildRunShape {
-            node: child,
-            key: fc_run_cache::LayoutRequest::new(&self.run.pass, plan.fc_type, plan.input, cells.get()),
-            root_containing_block: plan.root_containing_block,
-        })
+        Some(plan.into_shape(&self.run.pass, child, cells.get()))
     }
 
     /// Whether the layout `child` keeps, as one laid out ahead, is a memo under the stamp of the walk over its
@@ -7570,15 +7906,32 @@ impl<'pass> BlockFormattingContext<'pass> {
             };
             if pass.has_committed_fragment_link(child)
                 && self
-                    .memo_stands_here(child, block_container.node)
-                    .and_then(|stands| self.committed_kept_layout_of(child, stands))
+                    .with_committed_kept_layout_of(child, block_container.node, |_, _| Some(()))
                     .is_some()
             {
                 return ChildAheadPlan::ReusesStoredLayout;
             }
             let validity = fc_run_cache::run_root_validity(pass, child);
+            // OPTIMIZATION: If a descendant reads floats before the top margins settle, a different
+            //               incoming margin can make the walk lay out the whole subtree again. Try the
+            //               previous sibling's last collapsed margin. The walk checks this guess like
+            //               any other float input before using the result.
+            let mut margins_before_box = CollapsedMargins::default();
+            let previous = pass.previous_sibling(child);
+            if !self.facts(child).children_are_inline()
+                && !previous.is_invalid()
+                && let Some(margin) = pass
+                    .arena()
+                    .with_current_committed_fragment_link(previous, |link| {
+                        link.placement.block_end_margin_collapsed_in_flow()
+                    })
+                    .flatten()
+            {
+                margins_before_box = margins_before_box.with_margin(margin);
+            }
             return ChildAheadPlan::Job(ChildJobAhead::InFlow(InFlowChildJob {
                 child,
+                margins_before_box,
                 input,
                 key: key.clone(),
                 validity,
@@ -7596,6 +7949,22 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
     }
 
+    /// A column measures these lines without breaking them. A paragraph of text, static
+    /// inline boxes and out-of-flow markers has no forced breaks or floats inside it.
+    fn can_measure_ahead_in_column(&self, child: Node, child_space: ChildSpace) -> bool {
+        let facts = self.facts(child);
+        self.keeps_memo_ahead(child)
+            && facts.children_are_inline()
+            && !facts.node_has_size_containment()
+            // A job outside a column would balance these lines, unlike the measurement inside it.
+            && facts.style().text_wrap_style() != text_wrap_style::BALANCE
+            && fragmentation::avoids_column_break_inside(facts.style().break_inside())
+            && !facts.insets_use_anchor_functions()
+            && !crate::painting::style_queries::references_svg_resource(facts.style().mask())
+            && self.prepared_inline_content(child, child_space.constraints.inline_basis())
+                .is_some_and(|prepared| prepared.can_measure_as_unbroken_text(&self.run.pass))
+    }
+
     /// Lays out `first_child` and the siblings after it that a block container can lay out on other threads, which the
     /// walk over them then takes.
     fn lay_out_children_ahead_from(
@@ -7604,6 +7973,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         block_container: BlockContainer,
         child_space: ChildSpace,
         containing_block_position_in_root: FfiCssPixelPoint,
+        place_before: impl FnOnce(&mut ChildrenLaidOutAhead, Node),
     ) -> ChildrenLaidOutAhead {
         let pass = self.run.pass;
         // Avoid probing clean children and collecting the siblings when we cannot fork them.
@@ -7616,11 +7986,13 @@ impl<'pass> BlockFormattingContext<'pass> {
         // NB: Sizing a child ahead reads floats only to be repeated when the child is laid out in this flow.
         let float_reads = self.float_reads.get();
         // The container's constraints and the position in the flow are the same for every
-        // sibling we plan here. Placement in the parent starts only after the jobs finish.
+        // sibling we plan here. A sibling takes its place only after its own job finishes.
         let table_cell_basis = self.table_cell_basis_of_children_of(&block_container);
         // Each in-flow job starts at the top of the run's root. The root can ignore
         // quirky margins that the placement walk here keeps.
-        let in_flow_key = if self.can_start_in_flow_jobs.get() && self.run.fragmentainer.is_none() {
+        let measuring_column = self.keeps_column_box_layouts() && self.allows_unforced_breaks();
+        let in_flow_key = if self.can_start_in_flow_jobs.get() && (self.run.fragmentainer.is_none() || measuring_column)
+        {
             self.in_flow_block_key_of(
                 block_container.node,
                 self.facts(self.run.box_).ignores_quirky_margins_at_its_edges(),
@@ -7642,15 +8014,24 @@ impl<'pass> BlockFormattingContext<'pass> {
         //               the container inputs are unchanged for the other clean siblings of that kind.
         //               Check memoized layouts separately because stored runs can outlive the walk's stamp.
         // NB: Newly built boxes have no committed fragment even when they aren't marked for layout.
+        let store = pass.in_flow_block_cache_store();
         let mut kept_by_kind: [Option<bool>; 2] = [None, None];
         let siblings = pass.siblings_from(first_child, Node::INVALID).filter(|&child| {
+            if measuring_column {
+                return self.can_measure_ahead_in_column(child, child_space);
+            }
             let data = pass.node_data(child);
             if node_facts::has_flag(data, NodeFlag::NeedsLayoutUpdate)
                 || !node_facts::has_flag(data, NodeFlag::HasCommittedFragmentLink)
             {
                 return true;
             }
-            let kept = &mut kept_by_kind[usize::from(self.keeps_memo_ahead(child))];
+            let in_parent_flow = store
+                .and_then(|store| {
+                    store.laid_out_in_parent_flow(child.slot_index(), fc_run_cache::run_root_validity(&pass, child))
+                })
+                .unwrap_or_else(|| self.keeps_memo_ahead(child));
+            let kept = &mut kept_by_kind[usize::from(in_parent_flow)];
             if let Some(kept) = *kept {
                 return !kept;
             }
@@ -7663,7 +8044,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             *kept = Some(reuses);
             !reuses
         });
-        let jobs: Vec<_> = parallel_layout::fork_candidates(&pass, siblings, |child| child)
+        let mut jobs: Vec<_> = parallel_layout::fork_candidates(&pass, siblings, |child| child)
             .into_iter()
             .filter_map(|child| match plan(child) {
                 ChildAheadPlan::Job(job) => Some(job),
@@ -7671,6 +8052,9 @@ impl<'pass> BlockFormattingContext<'pass> {
             })
             .collect();
         self.float_reads.set(float_reads);
+        if ChildJobAhead::should_fork_inside_child(&pass, &jobs) {
+            return ChildrenLaidOutAhead::default();
+        }
         let has_in_flow_jobs = jobs.iter().any(|job| matches!(job, ChildJobAhead::InFlow(_)));
         let siblings = InFlowSiblings {
             run_root: self.run.box_,
@@ -7681,23 +8065,48 @@ impl<'pass> BlockFormattingContext<'pass> {
                 .run
                 .treat_block_axis_percentage_insets_as_auto_beyond_root,
         };
-        let Ok(mut tasks) =
-            parallel_layout::lay_out_speculatively_in_parallel(&pass, jobs, ChildJobAhead::child, |pass, job| {
-                job.lay_out(pass, &siblings)
-            })
-        else {
-            return ChildrenLaidOutAhead::default();
+        let lay_out = |jobs: Vec<ChildJobAhead>| {
+            let Ok(mut tasks) =
+                parallel_layout::lay_out_speculatively_in_parallel(&pass, jobs, ChildJobAhead::child, |pass, job| {
+                    job.lay_out(pass, &siblings)
+                })
+            else {
+                return ChildrenLaidOutAhead::default();
+            };
+            // The walk will retry any child it cannot place. Keep those retries in order too.
+            // Children with independent formatting contexts can still run in parallel.
+            if !has_in_flow_jobs {
+                return ChildrenLaidOutAhead::default();
+            }
+            if !measuring_column {
+                self.can_start_in_flow_jobs.set(false);
+            }
+            tasks.retain(Option::is_some);
+            ChildrenLaidOutAhead {
+                tasks: tasks.into_iter(),
+            }
         };
-        // The walk will retry any child it cannot place. Keep those retries in order too.
-        // Children with independent formatting contexts can still run in parallel.
-        if !has_in_flow_jobs {
-            return ChildrenLaidOutAhead::default();
+        // OPTIMIZATION: Leave a large independent formatting context on the pool
+        //               while we place earlier siblings, including any that have
+        //               to wrap around floats. An independent run only supplies a
+        //               cache entry, so the in-flow results stay in sibling order.
+        if has_in_flow_jobs
+            && self.run.fragmentainer.is_none()
+            && jobs.len() > 1
+            && let Some(pool) = parallel_layout::pool_for_sibling_during_placement(&pass)
+            && let Some(index) = ChildJobAhead::sibling_to_overlap_with_placement(&pass, &jobs)
+        {
+            let ChildJobAhead::Run(shape) = jobs.remove(index) else {
+                unreachable!()
+            };
+            let stop = shape.node;
+            return parallel_layout::while_laying_out_sibling(&pool, pass, first_child, shape, || {
+                let mut ahead = lay_out(jobs);
+                place_before(&mut ahead, stop);
+                ahead
+            });
         }
-        self.can_start_in_flow_jobs.set(false);
-        tasks.retain(Option::is_some);
-        ChildrenLaidOutAhead {
-            tasks: tasks.into_iter(),
-        }
+        lay_out(jobs)
     }
 
     /// Where the border box of `child` starts in the root, placed with its kept layout `clean` at the next position in
@@ -7706,10 +8115,10 @@ impl<'pass> BlockFormattingContext<'pass> {
         &self,
         adjusted_for: Node,
         child: Node,
-        clean: &CleanFlowChild,
+        clean: &CleanFlowChild<'_>,
         containing_block_position_in_root: FfiCssPixelPoint,
     ) -> CssPixels {
-        let (_, _, block_start_margin) = self.block_start_of_clean_child(child, clean);
+        let (_, block_start_margin) = Self::block_start_of_clean_child(&mut self.margin_state().clone(), child, clean);
         containing_block_position_in_root.y
             + self.block_offset_adjustment_from_pending_ancestor_block_start_margins(adjusted_for)
             + self.flow_position()
@@ -7754,11 +8163,10 @@ impl<'pass> BlockFormattingContext<'pass> {
             .as_ref()
             .and_then(|state| state.resume.as_ref()?.resume_child())
             .unwrap_or(first_child);
-        if block_container.node == self.run.box_ {
-            self.root_flow_children.borrow_mut().clear();
-        }
-        let mut lays_out_children_ahead = fragmentainer.is_none();
-        let mut ahead = ChildrenLaidOutAhead::default();
+        let mut lays_out_children_ahead = fragmentainer.is_none()
+            || (self.keeps_column_box_layouts()
+                && self.allows_unforced_breaks()
+                && fragmentainer.is_some_and(|column| column.incoming.is_none()));
         let mut summary = ChildrenSummary::default();
         let mut deferred_floats = Vec::new();
         if let Some(state) = fragmentation_state.as_mut() {
@@ -7793,105 +8201,140 @@ impl<'pass> BlockFormattingContext<'pass> {
             )
             .place_leading_static_position_markers(first_child);
         }
-        for child in self
-            .run
-            .pass
-            .siblings_from(first_child, Node::INVALID)
-            .filter(|&child| self.facts(child).is_box())
-        {
-            if let (Some(fragmentainer), Some(state)) = (fragmentainer.as_ref(), fragmentation_state.as_mut()) {
-                match self.fragmentation_step_before_child(fragmentainer, state, &block_container, child) {
-                    FragmentationStep::Stop => break,
-                    FragmentationStep::LayOut => {}
+        // Pause where we can first start jobs. On resuming there, skip the
+        // fragmentation and clean-child checks we already made for that child.
+        let mut already_probed = Node::INVALID;
+        let mut walk = |from: Node, stop: Node, ahead: &mut ChildrenLaidOutAhead| {
+            for child in self
+                .run
+                .pass
+                .siblings_from(from, Node::INVALID)
+                .take_while(|&child| child != stop)
+                .filter(|&child| self.facts(child).is_box())
+            {
+                if child != already_probed {
+                    if let (Some(fragmentainer), Some(state)) = (fragmentainer.as_ref(), fragmentation_state.as_mut()) {
+                        match self.fragmentation_step_before_child(fragmentainer, state, &block_container, child) {
+                            FragmentationStep::Stop => break,
+                            FragmentationStep::LayOut => {}
+                        }
+                    }
+                    let mut checks_clean_child = false;
+                    if !ahead.has_layout_for(child)
+                        && let Some(fold) = self.place_clean_child_of_walk(
+                            child,
+                            block_container.node,
+                            containing_block_position_in_root,
+                        )
+                    {
+                        if !self.verifies_reused_layouts {
+                            self.fold_in(&mut summary, block_container.node, child, Some(fold));
+                            continue;
+                        }
+                        // NB: The placement was taken back. Lay the child out and check what that leaves against it.
+                        checks_clean_child = true;
+                    }
+                    // NB: Children reached while a float hangs below the flow or a marker waits for its line would be
+                    //     laid out again, so they go one by one until neither holds. A clean child laid out to check
+                    //     its placement does not start them, as the walk places it without.
+                    if lays_out_children_ahead
+                        && !checks_clean_child
+                        && self.outside_marker_line.get().is_none()
+                        && !self.float_reaches_below(
+                            block_container.node,
+                            self.flow_position(),
+                            containing_block_position_in_root,
+                        )
+                    {
+                        lays_out_children_ahead = false;
+                        already_probed = child;
+                        return Some(child);
+                    }
+                }
+                let measured = if let Some(column) = fragmentainer.as_ref() {
+                    self.place_column_child_laid_out_ahead(
+                        column,
+                        ahead,
+                        child,
+                        block_container,
+                        containing_block_position_in_root,
+                    )
+                } else {
+                    if let Some(fold) = self.place_child_laid_out_ahead(
+                        ahead,
+                        child,
+                        block_container,
+                        containing_block_position_in_root,
+                    ) {
+                        self.fold_in(&mut summary, block_container.node, child, Some(fold));
+                        continue;
+                    }
+                    None
+                };
+                let invisible = self.line_clamp_reached() && !self.facts(child).is_absolutely_positioned();
+                if invisible {
+                    self.laying_out_invisible_line_clamp_content.set(true);
+                }
+                let outcome = measured.or_else(|| {
+                    self.layout_block_level_box(
+                        run,
+                        child,
+                        block_container,
+                        child_space.layout_input(),
+                        containing_block_position_in_root,
+                        None,
+                    )
+                });
+                if invisible {
+                    self.laying_out_invisible_line_clamp_content.set(false);
+                }
+                let fold = outcome
+                    .as_ref()
+                    .map(|outcome| self.fold_of_laid_out_child(block_container.node, child, outcome));
+                if let Some(check) = self.clean_child_to_check(child) {
+                    self.check_clean_child(
+                        child,
+                        block_container.node,
+                        check,
+                        fold,
+                        outcome.as_ref().map(|outcome| outcome.content_offset),
+                    );
+                }
+                self.fold_in(&mut summary, block_container.node, child, fold);
+                if fragmentainer.is_some()
+                    && self.facts(child).is_floating()
+                    && outcome.as_ref().is_some_and(|outcome| !outcome.is_placed)
+                {
+                    deferred_floats.push(child);
+                }
+                if let (Some(fragmentainer), Some(state)) = (fragmentainer.as_ref(), fragmentation_state.as_mut())
+                    && self.fragmentation_step_after_child(
+                        fragmentainer,
+                        state,
+                        block_container.node,
+                        child,
+                        outcome.as_ref(),
+                    ) == FragmentationStep::Stop
+                {
+                    break;
                 }
             }
-            let mut checks_clean_child = false;
-            if !ahead.has_layout_for(child)
-                && let Some(clean) =
-                    self.clean_child_of_walk(child, block_container.node, containing_block_position_in_root)
-            {
-                let before = self.verifies_reused_layouts.then(|| self.flow_state());
-                let placement = self.place_clean_child(child, clean, containing_block_position_in_root, None);
-                let Some(before) = before else {
-                    self.fold_in(&mut summary, block_container.node, child, Some(placement.fold));
-                    continue;
-                };
-                // NB: The placement is taken back, and the child laid out and placed again. What that gives is checked
-                //     against what the placement gave, and against the memo, which that layout keeps again.
-                self.take_back_placement_to_check(child, block_container.node, before, placement);
-                checks_clean_child = true;
-            }
-            // NB: Children reached while a float hangs below the flow or a marker waits for its line would be laid out
-            //     again, so they go one by one until neither holds. A clean child laid out to check its placement does
-            //     not start them, as the walk places it without.
-            if lays_out_children_ahead
-                && !checks_clean_child
-                && self.outside_marker_line.get().is_none()
-                && !self.float_reaches_below(
-                    block_container.node,
-                    self.flow_position(),
-                    containing_block_position_in_root,
-                )
-            {
-                lays_out_children_ahead = false;
-                ahead = self.lay_out_children_ahead_from(
-                    child,
-                    block_container,
-                    child_space,
-                    containing_block_position_in_root,
-                );
-            }
-            if let Some(fold) =
-                self.place_child_laid_out_ahead(&mut ahead, child, block_container, containing_block_position_in_root)
-            {
-                self.fold_in(&mut summary, block_container.node, child, Some(fold));
-                continue;
-            }
-            let invisible = self.line_clamp_reached() && !self.facts(child).is_absolutely_positioned();
-            if invisible {
-                self.laying_out_invisible_line_clamp_content.set(true);
-            }
-            let outcome = self.layout_block_level_box(
-                run,
-                child,
+            None
+        };
+        // If a later run can overlap placement, stop the walk just before it.
+        // Otherwise the second walk reaches the end of the siblings.
+        if let Some(mut first) = walk(first_child, Node::INVALID, &mut ChildrenLaidOutAhead::default()) {
+            let mut ahead = self.lay_out_children_ahead_from(
+                first,
                 block_container,
-                child_space.layout_input(),
+                child_space,
                 containing_block_position_in_root,
-                None,
+                |ahead, stop| {
+                    walk(first, stop, ahead);
+                    first = stop;
+                },
             );
-            if invisible {
-                self.laying_out_invisible_line_clamp_content.set(false);
-            }
-            let fold = outcome
-                .as_ref()
-                .map(|outcome| self.fold_of_laid_out_child(block_container.node, child, outcome));
-            if let Some(check) = self.clean_child_to_check(child) {
-                self.check_clean_child(
-                    child,
-                    block_container.node,
-                    check,
-                    fold,
-                    outcome.as_ref().map(|outcome| outcome.content_offset),
-                );
-            }
-            self.fold_in(&mut summary, block_container.node, child, fold);
-            if fragmentainer.is_some()
-                && self.facts(child).is_floating()
-                && outcome.as_ref().is_some_and(|outcome| !outcome.is_placed)
-            {
-                deferred_floats.push(child);
-            }
-            if let (Some(fragmentainer), Some(state)) = (fragmentainer.as_ref(), fragmentation_state.as_mut())
-                && self.fragmentation_step_after_child(
-                    fragmentainer,
-                    state,
-                    block_container.node,
-                    child,
-                    outcome.as_ref(),
-                ) == FragmentationStep::Stop
-            {
-                break;
-            }
+            walk(first, Node::INVALID, &mut ahead);
         }
         if let (Some(fragmentainer), Some(state)) = (fragmentainer.as_ref(), fragmentation_state.as_mut())
             && !deferred_floats.is_empty()
@@ -9043,7 +9486,6 @@ impl<'pass> BlockFormattingContext<'pass> {
         let saved = self
             .block_offset_of_current_block_container
             .replace(Some(CssPixels::default()));
-        self.root_flow_children.borrow_mut().clear();
         let mut summary = ChildrenSummary::default();
         for child in table_wrapper_flow_children(self.run.pass, wrapper) {
             let child_input = if self.style(child).display().is_table_inside() {
@@ -9127,22 +9569,43 @@ impl<'pass> BlockFormattingContext<'pass> {
         let legend_cells = legend_outcome.cells;
         let extra_top = effective_border - self.style(fieldset).border_top_width();
 
+        // The element is expected to be positioned in the block-flow direction such that its border box is centered over
+        // the border on the block-start side of the fieldset element.
+        // FIXME: Take writing modes into consideration.
+        let legend_border_box_centering_offset = (effective_border - legend_cells.border_box_block_size(false)) / 2;
+        let fieldset_border_box_block_start_in_content =
+            -(fieldset_block_container.cells.border_top + fieldset_block_container.cells.padding_top);
+        let legend_content_block_offset = fieldset_border_box_block_start_in_content
+            + legend_border_box_centering_offset
+            + legend_cells.border_box_top(false);
+
         // Lay out non-legend children below the legend accommodation.
         self.margin_state_mut().reset();
         let mut summary = ChildrenSummary::default();
         let fieldset_is_root = fieldset == self.run.box_;
-        if fieldset_is_root {
-            self.root_flow_children.borrow_mut().clear();
-        }
-        let mut index_of_legend_in_root_flow_children = None;
         {
             let saved = self.block_offset_of_current_block_container.replace(Some(extra_top));
             for child in self.children(fieldset) {
-                // NB: The legend keeps its place among the root's children, and its offset once it is placed.
-                if child == legend && fieldset_is_root {
-                    let mut root_flow_children = self.root_flow_children.borrow_mut();
-                    index_of_legend_in_root_flow_children = Some(root_flow_children.len());
-                    root_flow_children.push(RootFlowChild::of(legend, &legend_outcome));
+                // A root fieldset counts the legend at its final position in tree order.
+                if child == legend
+                    && fieldset_is_root
+                    && self.facts(legend).is_flow_layout_participant()
+                    && !self.facts(legend).is_floating()
+                    && !legend_outcome.is_invisible_for_line_clamp
+                    && !legend_outcome.collapses_through
+                {
+                    let border_box_block_end = if legend_outcome.deferred_legend.is_some() {
+                        legend_content_block_offset
+                            + legend_outcome.content_block_size()
+                            + legend_outcome.border_box_bottom()
+                    } else {
+                        legend_outcome.border_box_block_end()
+                    };
+                    summary.last_in_flow_child = Some(LastInFlowChild {
+                        border_box_block_end,
+                        margin_bottom: legend_outcome.margin_bottom(),
+                        collapsed_margin_after_clearance: legend_outcome.collapsed_margin_after_clearance,
+                    });
                 }
                 if child != legend {
                     let invisible = self.line_clamp_reached() && !self.facts(child).is_absolutely_positioned();
@@ -9166,15 +9629,6 @@ impl<'pass> BlockFormattingContext<'pass> {
             self.block_offset_of_current_block_container.set(saved);
         }
 
-        // The element is expected to be positioned in the block-flow direction such that its border box is centered over
-        // the border on the block-start side of the fieldset element.
-        // FIXME: Take writing modes into consideration.
-        let legend_border_box_centering_offset = (effective_border - legend_cells.border_box_block_size(false)) / 2;
-        let fieldset_border_box_block_start_in_content =
-            -(fieldset_block_container.cells.border_top + fieldset_block_container.cells.padding_top);
-        let legend_content_block_offset = fieldset_border_box_block_start_in_content
-            + legend_border_box_centering_offset
-            + legend_cells.border_box_top(false);
         if let Some(DeferredLegend {
             flow_position: legend_flow_position,
             placed_child: placed_legend,
@@ -9195,11 +9649,6 @@ impl<'pass> BlockFormattingContext<'pass> {
                 None,
                 legend_fragment_arrival,
             );
-            if let Some(index) = index_of_legend_in_root_flow_children {
-                self.root_flow_children.borrow_mut()[index].border_box_block_end = legend_content_block_offset
-                    + legend_outcome.content_block_size()
-                    + legend_outcome.border_box_bottom();
-            }
             self.translate_floats_in_subtree(
                 legend,
                 FfiCssPixelPoint {
@@ -9257,10 +9706,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         let root_input = input;
         let root_facts = self.facts(self.run.box_);
         if root_facts.is_fieldset_box() && !root_facts.rendered_legend().is_invalid() {
-            let baselines = self
-                .layout_fieldset_with_rendered_legend(run, self.root_block_container(), root_input)
-                .baselines;
-            self.record_derived_baselines_of_root_box(baselines);
+            let summary = self.layout_fieldset_with_rendered_legend(run, self.root_block_container(), root_input);
+            self.last_in_flow_child_of_root.set(summary.last_in_flow_child);
+            self.record_derived_baselines_of_root_box(summary.baselines);
             return;
         }
         // NB: A fieldset places no outside marker.
@@ -9289,8 +9737,14 @@ impl<'pass> BlockFormattingContext<'pass> {
                 available_space,
             )
         };
-        if let Some(lines) = children_summary.lines.take() {
-            *self.root_lines.borrow_mut() = used_values::LineDataState::Building(Box::new(lines));
+        self.last_in_flow_child_of_root.set(children_summary.last_in_flow_child);
+        let is_empty_editing_host = root_facts.is_editing_host()
+            && self.run.fragmentainer.is_none()
+            && !root_facts.node_has_size_containment()
+            && !children_summary.has_in_flow_content_edge()
+            && self.margin_state().collapsed_margin_at_block_end_of(&root_facts) == CssPixels::default();
+        if !matches!(children_summary.lines, used_values::LineDataState::Empty) {
+            *self.root_lines.borrow_mut() = std::mem::take(&mut children_summary.lines);
         }
         if let Some(outside_marker) = &outside_marker_laid_out_before_contents {
             self.finish_contents_of_list_item(self.run.box_, outside_marker, &mut children_summary);
@@ -9300,11 +9754,17 @@ impl<'pass> BlockFormattingContext<'pass> {
         let mut baselines = children_summary.baselines;
         // NB: The box that holds the editable text of a text input has no text in it before the input has a value. It
         //     has the baselines of the one empty line that text would make, which the input takes its own from.
-        if baselines.first.is_none() && root_facts.produces_line_box_fragment_when_empty() {
+        if baselines.first.is_none() && (root_facts.produces_line_box_fragment_when_empty() || is_empty_editing_host) {
             let style = self.style(self.run.box_);
             let line_height = style.line_height();
             let baseline = line_builder::LineBuilder::baseline_for_style(style, line_height)
                 - formatting_context::distance_from_alphabetic_to_dominant_baseline(style);
+            let (baseline, line_height) = outside_marker_laid_out_before_contents
+                .as_ref()
+                .and_then(|(marker, _)| marker.as_ref()?.line())
+                .map_or((baseline, line_height), |marker_line| {
+                    self.line_box_created_by_outside_marker(self.run.box_, marker_line)
+                });
             // NB: That line is mirrored within itself in vertical-lr, as derive_baselines_from_lines describes.
             let mirror_shift = if style.writing_mode() == writing_mode::VERTICAL_LR {
                 line_height - baseline - baseline
@@ -9334,14 +9794,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let collapsed_margin = self.margin_state().collapsed_margin_at_block_end_of(&root_facts);
         // NB: Only the automatic block size of a root with block-level children reads the trailing collapsed margin.
         if !root_facts.children_are_inline() {
-            let index_of_last_child_margins_do_not_collapse_through =
-                self.root_flow_children.borrow().iter().rposition(|child| {
-                    !self.facts(child.node).is_floating_or_absolutely_positioned() && !child.collapses_through
-                });
-            self.trailing_collapsed_margin.set(Some((
-                index_of_last_child_margins_do_not_collapse_through,
-                collapsed_margin,
-            )));
+            self.trailing_collapsed_margin.set(Some(collapsed_margin));
         }
 
         if let Some((Some(outside_marker), _)) = outside_marker_laid_out_before_contents {
@@ -9897,6 +10350,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             return;
         }
         self.floats.borrow_mut().truncate(state.float_count);
+        *self.pending_margins_of_bands.borrow_mut() = None;
         *self.bands.borrow_mut() = state.bands;
         *self.line_bands.borrow_mut() = state.line_bands;
         *self.shaped_floats.borrow_mut() = state.shaped_floats;
@@ -10007,6 +10461,10 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
         margin_box_rect.x = floating_box.margin_box_left_in_root_coordinate_space();
         floating_box.margin_box_rect_in_root_coordinate_space = margin_box_rect;
+        // NB: The bands keep the floats in them where they were, until the next update finds that their margins changed.
+        if !self.float_bands_are_current() {
+            *self.pending_margins_of_bands.borrow_mut() = None;
+        }
         self.floats.borrow_mut().push(floating_box);
         self.add_float_to_bands(self.floating_box_count() - 1, floating_box);
         (floating_box, content_block_offset)
@@ -10123,7 +10581,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         // The element's block size is the distance from its block-start content edge to the first applicable edge below.
         // 1. the bottom edge of the last line box, if the box establishes a inline formatting context with one or more lines
         if facts.children_are_inline()
-            && let Some(last_line) = children.and_then(ChildrenSummary::last_line)
+            && let Some(last_line) = children.and_then(|children| children.lines.last_line())
         {
             let mut block_size = last_line.physical_vertical_end();
             if last_line.has_block_level_box {
@@ -10258,8 +10716,9 @@ impl<'pass> BlockFormattingContext<'pass> {
             self.root_lines.borrow().last_line(),
             self.run.pass,
             self.run.box_,
-            &self.root_flow_children.borrow(),
+            self.last_in_flow_child_of_root.get(),
             honors_size_containment,
+            self.run.fragmentainer.is_none(),
             (!line_clamp_reached)
                 .then_some(self.lowest_floating_descendant_bottom_margin_edge.get())
                 .flatten(),
@@ -10321,6 +10780,11 @@ impl<'pass> BlockFormattingContext<'pass> {
     }
 }
 
+pub(crate) fn is_vertical_webkit_box(style: ComputedValuesView<'_>) -> bool {
+    style.display_before_box_type_transformation().is_webkit_box_inside()
+        && style.webkit_box_orient() == webkit_box_orient::VERTICAL
+}
+
 pub(crate) fn is_line_clamp_container(facts: &NodeFacts<'_>) -> bool {
     let style = facts.style();
     let computed_continue = style.continue_();
@@ -10332,9 +10796,7 @@ pub(crate) fn is_line_clamp_container(facts: &NodeFacts<'_>) -> bool {
     // value of the display property is -webkit-box or -webkit-inline-box and the value of the -webkit-box-orient
     // property is vertical.
     (computed_continue == continue_value::COLLAPSE
-        || (computed_continue == continue_value::_WEBKIT_LEGACY
-            && style.display_before_box_type_transformation().is_webkit_box_inside()
-            && style.webkit_box_orient() == webkit_box_orient::VERTICAL))
+        || (computed_continue == continue_value::_WEBKIT_LEGACY && is_vertical_webkit_box(*style)))
         && !facts.lays_out_in_columns()
 }
 
@@ -10451,14 +10913,16 @@ pub(crate) fn margins_can_collapse_through_box_itself(
 }
 
 // https://www.w3.org/TR/CSS22/visudet.html#root-height
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn automatic_block_size_for_bfc_root(
     root_last_line: Option<inline_content::LineRecord>,
     pass: LayoutPass<'_>,
     root: Node,
-    flow_children: &[RootFlowChild],
+    last_in_flow_child: Option<LastInFlowChild>,
     honors_size_containment: bool,
+    applies_editing_host_floor: bool,
     lowest_floating_descendant_bottom_margin_edge: Option<CssPixels>,
-    trailing_collapsed_margin: Option<(Option<usize>, CssPixels)>,
+    trailing_collapsed_margin: Option<CssPixels>,
 ) -> CssPixels {
     let facts = NodeFacts::new(&pass, root);
     // https://drafts.csswg.org/css-contain-2/#containment-size
@@ -10485,10 +10949,6 @@ pub(crate) fn automatic_block_size_for_bfc_root(
         // NOTE: The top margin edge of the topmost block-level child box is the same as the top content edge of the root box.
         // NB: Captions flow in a table wrapper's formatting context while remaining tree children of the table box, so
         //     the flow children of a wrapper are its captions and its table box.
-        let participates = |child: &RootFlowChild| {
-            let child_facts = NodeFacts::new(&pass, child.node);
-            child_facts.is_flow_layout_participant() && !child_facts.is_floating()
-        };
         // AD-HOC: The spec ends the root at "the bottom margin-edge of the bottommost block-level child box". The
         //         root ends at the bottom margin edge of its last in-flow child instead, which is where its flow
         //         ends — and what pages are written to: A negative margin that pulls the last child up, over the
@@ -10497,27 +10957,24 @@ pub(crate) fn automatic_block_size_for_bfc_root(
         // NB: The margins of a box that margins collapse through collapse with those of the boxes around it, so the
         //     box reaches no further than the collapsed margin they all end with, which the box before it accounts
         //     for, or the run's start where there's no such box.
-        let last_child =
-            flow_children.iter().enumerate().rev().find(|(_, child)| {
-                participates(child) && !child.is_invisible_for_line_clamp && !child.collapses_through
-            });
-        if let Some((index, child)) = last_child {
+        if let Some(child) = last_in_flow_child {
             // Margins cannot collapse out of a BFC root: below the last real in-flow
             // child, the run's trailing collapsed margin (which folds in any trailing
             // collapse-through siblings) replaces that child's own bottom margin.
-            let margin_bottom = match trailing_collapsed_margin {
-                Some((Some(index_of_last_real_child), aggregate)) if index_of_last_real_child == index => aggregate,
-                _ => child.margin_bottom,
-            };
+            let margin_bottom = trailing_collapsed_margin.unwrap_or(child.margin_bottom);
             // NB: The margins that collapse through a box with clearance start before the box, past the clearance.
             bottom = Some(
                 child.border_box_block_end - child.collapsed_margin_after_clearance.unwrap_or_default() + margin_bottom,
             );
+        } else {
+            // Where margins collapse through every in-flow child, their collapsed margin starts at the top content edge.
+            bottom = trailing_collapsed_margin.filter(|margin| *margin != CssPixels::default());
         }
-        // Where margins collapse through every in-flow child, their collapsed margin starts at the top content edge.
-        if let Some((None, aggregate)) = trailing_collapsed_margin {
-            bottom = Some(bottom.map_or(aggregate, |value| value.max(aggregate)));
-        }
+    }
+    // AD-HOC: An empty editing host is as tall as a line.
+    //         Relevant issue: https://github.com/w3c/editing/issues/70
+    if bottom.is_none() && facts.is_editing_host() && applies_editing_host_floor && !facts.node_has_size_containment() {
+        bottom = Some(facts.style().line_height());
     }
     // In addition, if the element has any floating descendants
     // whose bottom margin edge is below the element's bottom content edge,
@@ -10657,6 +11114,10 @@ mod tests {
         let restored = moved.clone().placed_again(3, CollapsedMargins::default(), true);
         assert!(restored.holds(FlowMemoFlags::STORED_IN_OPEN_TOP_MARGIN_GROUP));
         assert_eq!(restored.margins_before_box(), CollapsedMargins::default());
+        assert_eq!(
+            restored.float_read_start_from_border_box(),
+            Some(start - CssPixels::from_raw(300))
+        );
         assert_eq!(moved.margins_before_box(), margin);
     }
 

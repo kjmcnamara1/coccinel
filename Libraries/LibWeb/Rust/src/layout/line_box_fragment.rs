@@ -396,7 +396,12 @@ impl LineBoxFragmentData {
     }
 
     pub(super) fn is_bidi_inline_edge(&self) -> bool {
-        self.bidi_position.is_some() && self.length_in_code_units() == 0 && !self.is_atomic_inline
+        self.bidi_position.is_some() && self.has_no_content()
+    }
+
+    /// Whether the fragment only stands for the edges of an inline box or for the caret of an empty text node.
+    pub(super) fn has_no_content(&self) -> bool {
+        self.length_in_code_units() == 0 && !self.is_atomic_inline
     }
 
     pub(crate) fn is_justifiable_whitespace(&self) -> bool {
@@ -503,16 +508,9 @@ impl LineBoxFragmentData {
             return;
         }
         let existing = &mut glyph_data.glyphs;
-        existing.reserve(run.glyphs.len());
         match run_direction {
             direction::LTR => {
-                for placed in run.glyphs.placed() {
-                    existing.push_placed(libgfx_rust::text_layout::PlacedGlyph {
-                        x: placed.x + inline_offset,
-                        cluster_start: placed.cluster_start + text_offset,
-                        ..placed
-                    });
-                }
+                existing.append_placed(&run.glyphs, inline_offset, text_offset);
             }
             direction::RTL => {
                 let run_offset = run_inline_size.to_double() as f32;
@@ -521,13 +519,7 @@ impl LineBoxFragmentData {
                         *x += run_offset;
                     }
                 });
-                for placed in run.glyphs.placed() {
-                    existing.push_placed(libgfx_rust::text_layout::PlacedGlyph {
-                        x: placed.x + insert_position,
-                        cluster_start: placed.cluster_start + text_offset,
-                        ..placed
-                    });
-                }
+                existing.append_placed(&run.glyphs, insert_position, text_offset);
             }
             _ => unreachable!(),
         }
@@ -551,7 +543,6 @@ impl LineBoxFragmentData {
             .as_mut()
             .expect("merged fragment must have a glyph run")
             .glyphs;
-        existing.reserve(run.glyphs.len());
         match run_direction {
             direction::LTR => {
                 existing.update_positions(|_, x, _| {
@@ -559,24 +550,13 @@ impl LineBoxFragmentData {
                         *x += run_offset;
                     }
                 });
-                for placed in run.glyphs.placed() {
-                    existing.push_placed(libgfx_rust::text_layout::PlacedGlyph {
-                        x: placed.x + insert_position,
-                        cluster_start: placed.cluster_start + text_offset,
-                        ..placed
-                    });
-                }
+                existing.append_placed(&run.glyphs, insert_position, text_offset);
             }
             direction::RTL => {
                 if run.text_type != GLYPH_TEXT_TYPE_END_PADDING {
                     existing.update_positions(|_, x, _| *x += run_offset);
                 }
-                for placed in run.glyphs.placed() {
-                    existing.push_placed(libgfx_rust::text_layout::PlacedGlyph {
-                        cluster_start: placed.cluster_start + text_offset,
-                        ..placed
-                    });
-                }
+                existing.append_placed(&run.glyphs, 0.0, text_offset);
             }
             _ => unreachable!(),
         }

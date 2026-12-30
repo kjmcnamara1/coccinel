@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::css_tokenizer::{TokenizerInput, filter_code_points};
 use super::ffi_support::ascii_lowercase;
-use super::parser::component_value::ComponentValue;
+use super::parser::component_value::{ComponentValue, component_values_source_text};
 use super::parser::rows::{Cv, Name, Rows, Values};
 use super::selector::{
     AnPlusBPattern, AttributeCaseType, AttributeMatchType, Combinator, Direction, NamespaceType,
@@ -74,6 +74,7 @@ fn pseudo_class_selector(pseudo_class: PseudoClassType) -> PseudoClassSelector {
         identifier_identity: StyleAtomID::NONE,
         levels: Box::new([]),
         is_forgiving: false,
+        is_negated: false,
     }
 }
 
@@ -207,6 +208,9 @@ fn parse_an_plus_b(stream: &mut Values<'_>) -> Option<AnPlusBPattern> {
         }
         if ascii_eq(&unit, "n-") {
             stream.skip();
+            stream.discard_whitespace();
+            // INTEROP: Chromium, Firefox and WebKit clamp the unsigned number token
+            //          before applying the minus, so 2n- 2147483648 serializes as 2n-2147483647.
             if let Some((offset, false)) = stream.peek().and_then(integer) {
                 stream.skip();
                 return Some(AnPlusBPattern {
@@ -314,13 +318,22 @@ impl NameCache {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CompoundPseudoElement {
+    kind: PseudoElementType,
+    is_alias: bool,
+}
+
 struct SelectorParser<'a> {
     is_ua_style_sheet: bool,
+    is_content_blocker: bool,
+    has_text_count: usize,
     declared_namespaces: Option<&'a [TokenizerInput<'a>]>,
     name_cache: Option<&'a std::cell::RefCell<NameCache>>,
     pseudo_class_context: Vec<PseudoClassType>,
     nesting_limit_exceeded: bool,
-    compound_pseudo_element: Option<PseudoElementType>,
+    compound_pseudo_element: Option<CompoundPseudoElement>,
+    in_compound_selector_argument: bool,
     bare_current_allowed: bool,
     /// A reference to each name the parse interned, which keeps its atom live until the selector
     /// naming it leases it.
@@ -331,11 +344,14 @@ impl<'a> SelectorParser<'a> {
     fn new(declared_namespaces: Option<&'a [TokenizerInput<'a>]>) -> Self {
         Self {
             is_ua_style_sheet: false,
+            is_content_blocker: false,
+            has_text_count: 0,
             declared_namespaces,
             name_cache: None,
             pseudo_class_context: Vec::new(),
             nesting_limit_exceeded: false,
             compound_pseudo_element: None,
+            in_compound_selector_argument: false,
             bare_current_allowed: false,
             names: std::cell::RefCell::default(),
         }
@@ -398,13 +414,15 @@ impl<'a> SelectorParser<'a> {
         let mut is_first = true;
         while let Some(selector_values) = rest.split_at_comma(is_first) {
             is_first = false;
+            let has_text_count = self.has_text_count;
             let selector = self.parse_complex_selector::<COMPOUNDS>(selector_values, selector_type);
             if self.nesting_limit_exceeded {
                 return Err(());
             }
             match selector {
                 Ok(selector) => selectors.push(selector),
-                Err(()) if parsing_mode == SelectorParsingMode::Forgiving => {
+                // Dropping an invalid text selector under :not() would make the rule match more, so it drops the rule.
+                Err(()) if parsing_mode == SelectorParsingMode::Forgiving && self.has_text_count == has_text_count => {
                     let source = selector_values.source_text(selector_values.source_range());
                     selectors.push(CompiledSelector::from_compounds::<1>(smallvec::smallvec![
                         CompoundSelector {
@@ -433,6 +451,7 @@ impl<'a> SelectorParser<'a> {
         selector_type: SelectorType,
     ) -> Result<CompiledSelector, ()> {
         let mut stream = values;
+        let initial_text_count = self.has_text_count;
         let mut first_combinator = self.parse_combinator(&mut stream);
         match selector_type {
             SelectorType::Standalone => {
@@ -466,6 +485,26 @@ impl<'a> SelectorParser<'a> {
                 }
                 break;
             }
+            // https://drafts.csswg.org/selectors-4/#pseudo-element-structure
+            // NB: A logical combination cannot use a combinator to leave these pseudo-elements.
+            if self
+                .compound_pseudo_element
+                .is_some_and(|element| element.kind.only_allows_logical_pseudo_classes())
+            {
+                return Err(());
+            }
+            // https://drafts.csswg.org/selectors-4/#logical-combination
+            // INTEROP: Chromium and Firefox require the arguments of :is(), :where() and :not() to be
+            //          compound selectors inside :host() and ::slotted().
+            if self.in_compound_selector_argument
+                && matches!(
+                    self.pseudo_class_context.last(),
+                    Some(PseudoClassType::Is | PseudoClassType::Where | PseudoClassType::Not)
+                )
+                && !self.pseudo_class_context.contains(&PseudoClassType::HostContext)
+            {
+                return Err(());
+            }
             compound.combinator = combinator;
             compounds.push(compound);
         }
@@ -473,6 +512,14 @@ impl<'a> SelectorParser<'a> {
             return Err(());
         }
 
+        if self.has_text_count != initial_text_count
+            && selector_type == SelectorType::Relative
+            && compounds.len() > 1
+            && compounds[0].combinator == Combinator::Descendant
+            && matches!(compounds[0].simple_selectors.as_slice(), [SimpleSelector::PseudoClass(pc)] if pc.pseudo_class == PseudoClassType::Scope)
+        {
+            compounds.remove(0);
+        }
         Self::compile_complex_selector(compounds)
     }
 
@@ -508,10 +555,18 @@ impl<'a> SelectorParser<'a> {
                 && pseudo_elements[1] != PseudoElementType::Part)
             && !(pseudo_element_count == 2
                 && pseudo_elements[0] == PseudoElementType::Slotted
-                && matches!(
-                    pseudo_elements[1],
-                    PseudoElementType::Before | PseudoElementType::After | PseudoElementType::Marker
-                ))
+                && match pseudo_elements[1] {
+                    PseudoElementType::Before
+                    | PseudoElementType::After
+                    | PseudoElementType::Marker
+                    | PseudoElementType::DetailsContent
+                    | PseudoElementType::FileSelectorButton => true,
+                    // INTEROP: Chromium and Firefox reject user action pseudo-classes on a slotted placeholder.
+                    PseudoElementType::Placeholder => compounds
+                        .last()
+                        .is_some_and(|compound| compound.simple_selectors.len() == 1),
+                    _ => false,
+                })
         {
             return Err(());
         }
@@ -531,23 +586,6 @@ impl<'a> SelectorParser<'a> {
             let Some(SimpleSelector::PseudoElement(pseudo_element)) = compound.simple_selectors.first() else {
                 continue;
             };
-            // https://drafts.csswg.org/css-shadow-1/#slotted-pseudo
-            // INTEROP: Selectors 4 permits logical and user action pseudo-classes after pseudo-elements, but
-            //          browsers require these tests inside the ::slotted() argument.
-            if pseudo_element.pseudo_element == PseudoElementType::Slotted && compound.simple_selectors.len() > 1 {
-                return Err(());
-            }
-            // https://drafts.csswg.org/css-pseudo-4/#highlight-selectors
-            // INTEROP: Selectors 4 allows logical combination and user action pseudo-classes after any
-            //          pseudo-element, but browsers reject every simple selector after a highlight pseudo-element.
-            //          ::search-text is checked above, as it allows :current.
-            if matches!(
-                pseudo_element.pseudo_element,
-                PseudoElementType::Highlight | PseudoElementType::Selection | PseudoElementType::SpellingError
-            ) && compound.simple_selectors.len() > 1
-            {
-                return Err(());
-            }
             // https://drafts.csswg.org/css-view-transitions-1/#pseudo-root
             // If a descendant pseudo of a pseudo-element root has no other siblings, then :only-child matches that
             // pseudo.
@@ -807,22 +845,28 @@ impl<'a> SelectorParser<'a> {
         })))
     }
 
+    fn follows_search_text(&self) -> bool {
+        self.compound_pseudo_element
+            .is_some_and(|element| element.kind == PseudoElementType::SearchText)
+    }
+
     fn parse_pseudo_class(&mut self, stream: &mut Values<'_>) -> Result<SimpleSelector, ()> {
         if !stream.next().is_some_and(|value| value.is_colon()) {
             return Err(());
         }
         let (pseudo_class, function_values) = Self::pseudo_class_named(stream.next().ok_or(())?)?;
-        if pseudo_class == PseudoClassType::LibwebHtmlDocument && !self.is_ua_style_sheet {
+        if matches!(
+            pseudo_class,
+            PseudoClassType::LibwebHtmlDocument | PseudoClassType::LibwebListBox
+        ) && !self.is_ua_style_sheet
+        {
             return Err(());
         }
         let Some(function_values) = function_values else {
             if !pseudo_class.metadata().is_valid_as_identifier {
                 return Err(());
             }
-            if pseudo_class == PseudoClassType::Current
-                && self.compound_pseudo_element != Some(PseudoElementType::SearchText)
-                && !self.bare_current_allowed
-            {
+            if pseudo_class == PseudoClassType::Current && !self.follows_search_text() && !self.bare_current_allowed {
                 return Err(());
             }
             return Ok(SimpleSelector::PseudoClass(Box::new(pseudo_class_selector(
@@ -832,6 +876,20 @@ impl<'a> SelectorParser<'a> {
         let metadata = pseudo_class.metadata();
         if !metadata.is_valid_as_function {
             return Err(());
+        }
+        if pseudo_class == PseudoClassType::HasText {
+            if !self.is_content_blocker {
+                return Err(());
+            }
+            self.has_text_count += 1;
+            // A search can run out of steps, and a count of matching siblings has no safe answer for that.
+            if self
+                .pseudo_class_context
+                .iter()
+                .any(|outer| matches!(outer, PseudoClassType::NthChild | PseudoClassType::NthLastChild))
+            {
+                return Err(());
+            }
         }
         if function_values.is_empty() && metadata.parameter_type != PseudoClassParameterType::ForgivingSelectorList {
             return Err(());
@@ -844,10 +902,8 @@ impl<'a> SelectorParser<'a> {
             return Err(());
         }
 
-        let bare_current_allowed = std::mem::replace(
-            &mut self.bare_current_allowed,
-            pseudo_class == PseudoClassType::Not && self.compound_pseudo_element == Some(PseudoElementType::SearchText),
-        );
+        let bare_current_allowed = self.bare_current_allowed;
+        self.bare_current_allowed = pseudo_class == PseudoClassType::Not && self.follows_search_text();
         self.pseudo_class_context.push(pseudo_class);
         let result = self.parse_pseudo_class_function(pseudo_class, metadata.parameter_type, function_values);
         self.pseudo_class_context.pop();
@@ -882,21 +938,15 @@ impl<'a> SelectorParser<'a> {
                     self.parse_selector_list(stream, SelectorType::Standalone, SelectorParsingMode::Standard)?;
             }
             PseudoClassParameterType::CompoundSelector => {
-                let mut stream = values;
-                let mut compound = self.parse_compound_selector(&mut stream)?;
-                stream.discard_whitespace();
-                if !stream.is_empty() || compound.simple_selectors.is_empty() {
-                    return Err(());
-                }
-                compound.combinator = Combinator::None;
-                selector.argument_selector_list = Box::new([CompiledSelector::new(Box::new([compound]))]);
+                selector.argument_selector_list = Box::new([self.parse_compound_selector_argument(values)?]);
             }
             PseudoClassParameterType::ForgivingSelectorList => {
                 selector.argument_selector_list =
                     self.parse_selector_list(values, SelectorType::Standalone, SelectorParsingMode::Forgiving)?;
                 selector.is_forgiving = true;
             }
-            PseudoClassParameterType::Ident
+            PseudoClassParameterType::String
+            | PseudoClassParameterType::Ident
             | PseudoClassParameterType::LanguageRanges
             | PseudoClassParameterType::LevelList => {
                 self.parse_pseudo_class_arguments(&mut selector, parameter_type, values)?;
@@ -910,7 +960,10 @@ impl<'a> SelectorParser<'a> {
                 selector.argument_selector_list =
                     self.parse_selector_list(values, selector_type, SelectorParsingMode::Standard)?;
                 if parameter_type == PseudoClassParameterType::SelectorList
-                    && selector.argument_selector_list.iter().any(contains_pseudo_element)
+                    && selector
+                        .argument_selector_list
+                        .iter()
+                        .any(CompiledSelector::contains_pseudo_element)
                 {
                     return Err(());
                 }
@@ -929,6 +982,22 @@ impl<'a> SelectorParser<'a> {
         values: Values<'_>,
     ) -> Result<(), ()> {
         match parameter_type {
+            PseudoClassParameterType::String => {
+                let mut stream = values;
+                stream.discard_whitespace();
+                let text = stream.next().and_then(|value| value.string()).ok_or(())?;
+                stream.discard_whitespace();
+                if !stream.is_empty() || text.is_empty() {
+                    return Err(());
+                }
+                selector.identifier_identity = self.name(&text);
+                selector.identifier = Some(text.as_slice().into());
+                let negations = self
+                    .pseudo_class_context
+                    .iter()
+                    .filter(|&&outer| outer == PseudoClassType::Not);
+                selector.is_negated = negations.count() % 2 == 1;
+            }
             PseudoClassParameterType::Ident => {
                 let mut stream = values;
                 stream.discard_whitespace();
@@ -998,10 +1067,12 @@ impl<'a> SelectorParser<'a> {
         // https://drafts.csswg.org/selectors-4/#logical-combination
         // Pseudo-elements are not valid within :is(), :where(), :not() or :has(). In the forgiving lists of :is() and
         // :where() that makes the selector an invalid item, which matches nothing and adds no specificity.
-        if matches!(
-            self.pseudo_class_context.last(),
-            Some(PseudoClassType::Is | PseudoClassType::Where | PseudoClassType::Not | PseudoClassType::Has)
-        ) {
+        if self.in_compound_selector_argument
+            || matches!(
+                self.pseudo_class_context.last(),
+                Some(PseudoClassType::Is | PseudoClassType::Where | PseudoClassType::Not | PseudoClassType::Has)
+            )
+        {
             return Err(());
         }
         if !stream.next().is_some_and(|value| value.is_colon()) {
@@ -1071,8 +1142,8 @@ impl<'a> SelectorParser<'a> {
                     .collect(),
                 PseudoElementValue::TransitionName(argument) => {
                     let name = match &argument.name {
-                        Some(TransitionNameSelector::Name(name)) => Some(name),
-                        _ => None,
+                        TransitionNameSelector::Name(name) => Some(name),
+                        TransitionNameSelector::Universal => None,
                     };
                     name.into_iter()
                         .chain(&argument.classes)
@@ -1103,17 +1174,9 @@ impl<'a> SelectorParser<'a> {
                 }
                 Ok(PseudoElementValue::None)
             }
-            PseudoElementParameterType::CompoundSelector => {
-                let mut compound = self.parse_compound_selector(&mut stream)?;
-                stream.discard_whitespace();
-                if !stream.is_empty() || compound.simple_selectors.is_empty() {
-                    return Err(());
-                }
-                compound.combinator = Combinator::None;
-                Ok(PseudoElementValue::CompoundSelector(Arc::new(CompiledSelector::new(
-                    Box::new([compound]),
-                ))))
-            }
+            PseudoElementParameterType::CompoundSelector => Ok(PseudoElementValue::CompoundSelector(Arc::new(
+                self.parse_compound_selector_argument(stream)?,
+            ))),
             // https://drafts.csswg.org/css-pseudo-4/#typedef-highlight-name-selector
             // <highlight-name-selector> = '*' | <custom-ident>
             PseudoElementParameterType::HighlightNameSelector => {
@@ -1121,10 +1184,8 @@ impl<'a> SelectorParser<'a> {
                 let value = if argument.is_delim(b'*') {
                     PseudoElementValue::Universal
                 } else {
+                    // INTEROP: All major browsers accept any identifier here, including CSS-wide keywords and default.
                     let name = argument.ident().ok_or(())?;
-                    if is_css_wide_keyword(&name) || ascii_eq(&name, "default") {
-                        return Err(());
-                    }
                     PseudoElementValue::Identifiers(Box::new([name.as_slice().into()]))
                 };
                 stream.discard_whitespace();
@@ -1168,13 +1229,14 @@ impl<'a> SelectorParser<'a> {
 
                 // https://drafts.csswg.org/css-view-transitions-1/#typedef-pt-name-selector
                 // <pt-name-selector> = '*' | <custom-ident>
+                // INTEROP: When only classes are given, browsers serialize an explicit universal name.
                 let name = if stream.peek().is_some_and(|value| value.is_delim(b'*')) {
                     stream.skip();
-                    Some(TransitionNameSelector::Universal)
-                } else if stream.peek().is_some_and(|value| value.is_ident()) {
-                    Some(TransitionNameSelector::Name(custom_ident(stream.next())?))
+                    TransitionNameSelector::Universal
+                } else if stream.peek().is_some_and(|value| value.is_delim(b'.')) {
+                    TransitionNameSelector::Universal
                 } else {
-                    None
+                    TransitionNameSelector::Name(custom_ident(stream.next())?)
                 };
 
                 let mut classes = Vec::new();
@@ -1182,10 +1244,6 @@ impl<'a> SelectorParser<'a> {
                     stream.skip();
                     classes.push(custom_ident(stream.next())?);
                 }
-                if name.is_none() && classes.is_empty() {
-                    return Err(());
-                }
-
                 stream.discard_whitespace();
                 if !stream.is_empty() {
                     return Err(());
@@ -1200,8 +1258,98 @@ impl<'a> SelectorParser<'a> {
         }
     }
 
+    // https://drafts.csswg.org/selectors-4/#pseudo-element-states
+    fn allows_selector_after_pseudo_element(pseudo_element: CompoundPseudoElement, selector: &SimpleSelector) -> bool {
+        let pseudo_class = match selector {
+            SimpleSelector::PseudoClass(selector) => Some(selector.pseudo_class),
+            _ => None,
+        };
+        if matches!(
+            pseudo_class,
+            Some(PseudoClassType::Is | PseudoClassType::Where | PseudoClassType::Not)
+        ) {
+            return true;
+        }
+
+        match pseudo_element.kind {
+            kind if kind.only_allows_logical_pseudo_classes() => false,
+            // INTEROP: Only user action pseudo-classes can directly follow these form control pseudo-elements.
+            PseudoElementType::FileSelectorButton
+            | PseudoElementType::Placeholder
+            | PseudoElementType::SliderThumb
+            | PseudoElementType::SliderTrack
+            | PseudoElementType::SliderFill
+            | PseudoElementType::ColorSwatch
+            | PseudoElementType::WebkitColorSwatchWrapper
+            | PseudoElementType::WebkitSearchCancelButton => match pseudo_class {
+                Some(PseudoClassType::Hover | PseudoClassType::Active | PseudoClassType::Focus) => true,
+                Some(PseudoClassType::FocusVisible | PseudoClassType::FocusWithin) => {
+                    // INTEROP: Chromium and WebKit allow both states after ::-webkit-input-placeholder.
+                    pseudo_element.kind != PseudoElementType::Placeholder || pseudo_element.is_alias
+                }
+                _ => false,
+            },
+            // https://drafts.csswg.org/css-pseudo-4/#element-like
+            // INTEROP: Reject selectors that depend on the position of the element in the shadow tree.
+            // NB: Ladybird supports testing a part's children with :empty and :has().
+            PseudoElementType::DetailsContent
+                if matches!(pseudo_class, Some(PseudoClassType::Empty | PseudoClassType::Has)) =>
+            {
+                false
+            }
+            PseudoElementType::DetailsContent | PseudoElementType::Part => !matches!(
+                pseudo_class,
+                None | Some(
+                    PseudoClassType::Root
+                        | PseudoClassType::FirstChild
+                        | PseudoClassType::FirstOfType
+                        | PseudoClassType::LastChild
+                        | PseudoClassType::LastOfType
+                        | PseudoClassType::OnlyChild
+                        | PseudoClassType::OnlyOfType
+                        | PseudoClassType::NthChild
+                        | PseudoClassType::NthLastChild
+                        | PseudoClassType::NthLastOfType
+                        | PseudoClassType::NthOfType
+                        | PseudoClassType::Scope
+                        | PseudoClassType::Host
+                        | PseudoClassType::HostContext
+                )
+            ),
+            _ => true,
+        }
+    }
+
+    // https://drafts.csswg.org/selectors-4/#typedef-compound-selector
+    // <compound-selector> = [ <type-selector>? <subclass-selector>* ]!
+    fn parse_compound_selector_argument(&mut self, mut stream: Values<'_>) -> Result<CompiledSelector, ()> {
+        stream.discard_whitespace();
+        let was_in_compound_selector_argument = std::mem::replace(&mut self.in_compound_selector_argument, true);
+        let compound = self.parse_compound_selector(&mut stream);
+        self.in_compound_selector_argument = was_in_compound_selector_argument;
+        let compound = compound?;
+        stream.discard_whitespace();
+        if !stream.is_empty() || compound.simple_selectors.is_empty() {
+            return Err(());
+        }
+        Ok(CompiledSelector::new(Box::new([compound])))
+    }
+
     fn parse_compound_selector(&mut self, stream: &mut Values<'_>) -> Result<CompoundSelector, ()> {
-        let outer_pseudo_element = self.compound_pseudo_element.take();
+        let outer_pseudo_element = self.compound_pseudo_element;
+        // Note: The logical combination pseudo-classes pass any restrictions on validity of selectors at their
+        //       position to their arguments.
+        let inherit_restrictions = match self.pseudo_class_context.last() {
+            Some(PseudoClassType::Not) => true,
+            // NB: Ladybird allows forgiving selector lists on ::part() to match the exposed element itself.
+            Some(PseudoClassType::Is | PseudoClassType::Where) => {
+                outer_pseudo_element.is_none_or(|element| element.kind != PseudoElementType::Part)
+            }
+            _ => false,
+        };
+        if !inherit_restrictions {
+            self.compound_pseudo_element = None;
+        }
         let simple_selectors = self.parse_compound_simple_selectors(stream);
         self.compound_pseudo_element = outer_pseudo_element;
         Ok(CompoundSelector {
@@ -1225,7 +1373,15 @@ impl<'a> SelectorParser<'a> {
                 return Err(());
             }
             if let SimpleSelector::PseudoElement(pseudo_element) = &simple_selector {
-                self.compound_pseudo_element = Some(pseudo_element.pseudo_element);
+                self.compound_pseudo_element = Some(CompoundPseudoElement {
+                    kind: pseudo_element.pseudo_element,
+                    is_alias: pseudo_element.serialized_name.is_some()
+                        && pseudo_element.pseudo_element != PseudoElementType::UnknownWebKit,
+                });
+            } else if let Some(pseudo_element) = self.compound_pseudo_element
+                && !Self::allows_selector_after_pseudo_element(pseudo_element, &simple_selector)
+            {
+                return Err(());
             }
             simple_selectors.push(simple_selector);
         }
@@ -1262,15 +1418,6 @@ impl<'a> SelectorParser<'a> {
         }
         combinator
     }
-}
-
-fn contains_pseudo_element(selector: &CompiledSelector) -> bool {
-    selector.compound_selectors().iter().any(|compound| {
-        compound
-            .simple_selectors
-            .iter()
-            .any(|simple| matches!(simple, SimpleSelector::PseudoElement(_)))
-    })
 }
 
 fn normalize_pseudo_element_transitions<const COMPOUNDS: usize>(
@@ -1344,6 +1491,7 @@ pub fn parse_selector_list<'a>(
         selector_type,
         parsing_mode,
         false,
+        false,
     )
 }
 
@@ -1354,11 +1502,16 @@ fn parse_selector_list_with_mode(
     selector_type: SelectorType,
     parsing_mode: SelectorParsingMode,
     is_ua_style_sheet: bool,
+    is_content_blocker: bool,
 ) -> Result<ParsedSelectorTree, ()> {
     let mut parser = SelectorParser::new(Some(declared_namespaces));
     parser.is_ua_style_sheet = is_ua_style_sheet;
+    parser.is_content_blocker = is_content_blocker;
     parser.name_cache = name_cache;
     let selectors = parser.parse_selectors(values, selector_type, parsing_mode)?;
+    if parser.has_text_count != 0 && selectors.len() != 1 {
+        return Err(());
+    }
     Ok(ParsedSelectorTree {
         selectors,
         _names: parser.names.into_inner(),
@@ -1371,10 +1524,7 @@ pub(crate) fn parse_selector_list_from_component_values(
     declared_namespaces: &[TokenizerInput<'_>],
     selector_type: SelectorType,
 ) -> Result<ParsedSelectorTree, ()> {
-    let source = values
-        .iter()
-        .flat_map(|value| value.original_source_text.iter())
-        .collect::<Vec<_>>();
+    let source = component_values_source_text(values);
     parse_selector_list(
         TokenizerInput::Utf16(&source),
         declared_namespaces,
@@ -1392,6 +1542,7 @@ pub(crate) fn parse_selector_list_of_rows(
     declared_namespaces: &[TokenizerInput<'_>],
     selector_type: SelectorType,
     is_ua_style_sheet: bool,
+    is_content_blocker: bool,
 ) -> Result<ParsedSelectorTree, ()> {
     // NB: The whitespace before a rule is not part of its prelude.
     parse_selector_list_with_mode(
@@ -1401,6 +1552,7 @@ pub(crate) fn parse_selector_list_of_rows(
         selector_type,
         SelectorParsingMode::Standard,
         is_ua_style_sheet,
+        is_content_blocker,
     )
 }
 
@@ -1440,9 +1592,7 @@ impl ParsedSelectorTree {
     }
 
     pub(crate) fn contains_pseudo_element(&self) -> bool {
-        self.selectors
-            .iter()
-            .any(|selector| super::selector_tree::target_pseudo_element(selector).is_some())
+        self.selectors.iter().any(CompiledSelector::contains_pseudo_element)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1512,7 +1662,14 @@ pub fn parse_pseudo_element_selector(
     // NB: Computed style lookup identifies one pseudo-element, so a view-transition argument must name it exactly.
     if for_computed_style
         && let PseudoElementValue::TransitionName(argument) = &pseudo_element.value
-        && (!matches!(argument.name, Some(TransitionNameSelector::Name(_))) || !argument.classes.is_empty())
+        && (!matches!(argument.name, TransitionNameSelector::Name(_)) || !argument.classes.is_empty())
+    {
+        return Err(());
+    }
+    // INTEROP: Firefox and WebKit return an empty style for ::-webkit-file-upload-button.
+    if for_computed_style
+        && pseudo_element.pseudo_element == PseudoElementType::FileSelectorButton
+        && pseudo_element.serialized_name.is_some()
     {
         return Err(());
     }

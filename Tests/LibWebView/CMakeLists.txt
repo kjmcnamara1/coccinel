@@ -9,6 +9,7 @@ if (BUILD_TESTING AND NOT WIN32)
         ladybird_python_test(test-console-previews.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-console-output-escapes-control-characters.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-terminal-control-characters.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-headless-page-info.py ARGS $<TARGET_FILE:ladybird> TIMEOUT 180)
         ladybird_python_test(test-hub-launcher-exit.py ARGS $<TARGET_FILE:Hub>)
         ladybird_python_test(test-message-port-collection.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-shared-stylesheet-memory.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
@@ -39,6 +40,7 @@ if (BUILD_TESTING AND NOT WIN32)
     # AppKit view, which only the Cocoa platform makes.
     if (LINUX)
         ladybird_python_test(test-webdriver-bookmarks-page.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-discarded-tab.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-graphical-picture-in-picture.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-graphical-pointer-actions.py ARGS $<TARGET_FILE:WebDriver>)
     endif()
@@ -46,6 +48,7 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-bidi.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-click-count-across-commands.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-command-privileges.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-content-blocker-list-hsts.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-content-blockers.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
     ladybird_python_test(test-webdriver-default-browser.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-delete-session.py ARGS $<TARGET_FILE:WebDriver>)
@@ -56,6 +59,8 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-element-screenshot.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-element-send-keys-files.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-error-keep-alive.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-extension-new-tab-page.py ARGS $<TARGET_FILE:WebDriver> $<TARGET_FILE:ladybird>)
+    ladybird_python_test(test-webdriver-extension-shortcuts.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-force-dark.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-network-error-pages.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-new-window-from-sandboxed-page.py ARGS $<TARGET_FILE:WebDriver>)
@@ -71,6 +76,7 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-settings-changes.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-settings-save-failure.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-site-zoom.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-user-scripts.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
     ladybird_python_test(test-webdriver-web-ui-pages-share-a-process.py ARGS $<TARGET_FILE:WebDriver>)
 
     ladybird_python_test(test-webdriver-session-history.py
@@ -94,22 +100,15 @@ add_dependencies(TestLibWebView Compositor ImageDecoder RequestServer SystemProb
 set(TEST_SOURCES
     TestAccessibilityTreeManager.cpp
     TestAudioServerActivity.cpp
-    TestAuthenticationStore.cpp
     TestAutocompleteMuxer.cpp
     TestAutocompleteRanker.cpp
-    TestBackgroundNetworking.cpp
     TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
-    TestCrashReportDiagnostics.cpp
-    TestDNSSettings.cpp
-    TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
     TestExtension.cpp
     TestExtensionNewTab.cpp
     TestExternalURLHandler.cpp
     TestFaviconStore.cpp
-    TestFilePickerSettings.cpp
-    TestForceDarkSettings.cpp
     TestHelperProcessEnvironment.cpp
     TestHelperProcessPaths.cpp
     TestHistoryStore.cpp
@@ -123,25 +122,22 @@ set(TEST_SOURCES
     TestNotificationFreedesktopArguments.cpp
     TestNowPlayingInfo.cpp
     TestOmnibox.cpp
-    TestPermissionManager.cpp
     TestPictureInPictureWindow.cpp
     TestPlatformFeatures.cpp
     TestProfile.cpp
     TestRecentLossCounter.cpp
-    TestScrollbarSettings.cpp
     TestServiceWorkerCacheStorage.cpp
     TestServiceWorkerStore.cpp
     TestSessionHistory.cpp
     TestSessionHistoryTraversalQueue.cpp
+    TestSettings.cpp
     TestSiteCompatibilityDataLoading.cpp
     TestSleepInhibitionReason.cpp
-    TestStartupSettings.cpp
     TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
     TestSystemDescription.cpp
     TestTabIndicators.cpp
     TestTabPerformanceStats.cpp
-    TestTabSettings.cpp
     TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
 )
@@ -196,14 +192,20 @@ if (NOT WIN32)
         TestApplicationDestruction.cpp
         TestAutocomplete.cpp
         TestBeforeUnload.cpp
+        TestBlockedResources.cpp
         TestBrowserHistoryTraversal.cpp
+        TestBrowserPageNavigation.cpp
         TestChildFrameReports.cpp
+        TestColorPicker.cpp
         TestCompositorRelaunchFailure.cpp
         TestCompositorStartup.cpp
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
         TestExtensionCommands.cpp
         TestExtensionIdentity.cpp
+        TestExtensionMessagesAtStart.cpp
+        TestExtensionToolbarIcons.cpp
+        TestExtensionWebRequests.cpp
         TestExternalURLNavigation.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
@@ -215,6 +217,8 @@ if (NOT WIN32)
         TestGamepadExposure.cpp
         TestHTTPAuthentication.cpp
         TestHeadlessTestEnvironment.cpp
+        TestHistoryResourceAccess.cpp
+        TestHistoryTraversalPolicies.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
         TestInspectDOMTree.cpp
@@ -249,6 +253,7 @@ if (NOT WIN32)
         TestShadowTreeTooltipsAndLinks.cpp
         TestSharedWorkerHost.cpp
         TestSpareWebContentProcess.cpp
+        TestSystemTimeZone.cpp
         TestTabOpenFailure.cpp
         TestTitleElementChanges.cpp
         TestUserActivation.cpp

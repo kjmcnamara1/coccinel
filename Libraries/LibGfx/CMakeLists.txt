@@ -1,16 +1,11 @@
 set(SOURCES
     Bitmap.cpp
-    BitmapSequence.cpp
-    CMYKBitmap.cpp
     Color.cpp
     ColorSpace.cpp
     Cursor.cpp
-    Font/Font.cpp
+    EmojiPresentation.cpp
     Font/FontDatabase.cpp
     Font/FontService.cpp
-    Font/FontVariationSettings.cpp
-    Font/Typeface.cpp
-    FontCascadeList.cpp
     GainMap.cpp
     DrmRenderNode.cpp
     GpuDeviceIdentity.cpp
@@ -22,7 +17,9 @@ set(SOURCES
     Palette.cpp
     PathData.cpp
     Point.cpp
+    RasterizerData.cpp
     Rect.cpp
+    RustFFIAssertions.cpp
     SharedImage.cpp
     SharedImageBuffer.cpp
     ShareableBitmap.cpp
@@ -87,7 +84,7 @@ if (HAS_FONTCONFIG)
 endif()
 
 if (APPLE)
-    target_link_libraries(LibGfx PRIVATE "-framework Metal" "-framework Accelerate" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreText")
+    target_link_libraries(LibGfx PRIVATE "-framework Metal" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreText")
     # VideoSurfaceImage.mm reads the limits of video frames from LibMediaCodecs/VocabularyRustFFI.h.
     add_dependencies(LibGfx libmedia_vocabulary_headers-ffi-headers)
 endif()
@@ -98,8 +95,9 @@ if (HAS_DIRECTX)
 endif()
 
 if (WIN32)
-    target_link_libraries(LibGfx PRIVATE dwrite)
-    ladybird_delay_load(LibGfx dwrite.dll)
+    target_link_libraries(LibGfx PRIVATE dwrite user32)
+    # NB: The sandbox of WebContent keeps user32.dll from loading. Only the font service, outside of it, calls user32.dll.
+    ladybird_delay_load(LibGfx dwrite.dll user32.dll)
 endif()
 
 if (HAS_VULKAN)

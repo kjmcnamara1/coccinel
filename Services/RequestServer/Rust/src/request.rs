@@ -469,6 +469,13 @@ pub struct Request {
     /// The file holding the body of a cached response, which the client reads directly.
     transferred_body_file: Option<CacheEntryBodyFile>,
     request_start_time: UnixDateTime,
+    /// What the timing information of the request is measured from.
+    received_at: Instant,
+    /// When the last lookup of the host started, and ended.
+    host_lookup_started_at: Option<Instant>,
+    host_lookup_ended_at: Option<Instant>,
+    /// When curl was given the last transfer of the request.
+    transfer_started_at: Option<Instant>,
 
     export: Option<Export>,
     import: Option<Import>,
@@ -934,12 +941,18 @@ unsafe extern "C" fn on_data_received(buffer: *mut c_char, size: usize, count: u
         // the client of the new response headers and data.
         // NB: This comes before the cookies of the response are stored, as the response is one like any other from here
         //     on, which the webRequest listeners of extensions see first.
+        let still_cached = request
+            .cache_entry_reader
+            .as_ref()
+            .is_some_and(CacheEntryReader::has_response);
         if request.revalidation_failed().is_err() {
             return CURL_WRITEFUNC_ERROR;
         }
 
-        // NB: The request had the entry to itself while it revalidated it, so nothing else has it open.
-        request.cache_entry_writer = request.create_disk_cache_entry().ok().flatten();
+        // Don't put the response back in the cache if it was cleared during revalidation.
+        if still_cached {
+            request.cache_entry_writer = request.create_disk_cache_entry().ok().flatten();
+        }
     }
 
     // libcurl delivers the same data again once the transfer is unpaused.
@@ -1097,6 +1110,10 @@ impl Request {
                 started_waiting_for_cache_at: None,
                 transferred_body_file: None,
                 request_start_time: UnixDateTime::now(),
+                received_at: Instant::now(),
+                host_lookup_started_at: None,
+                host_lookup_ended_at: None,
+                transfer_started_at: None,
                 export: None,
                 import: None,
                 performance_origin: parameters.originating_page_id.map(|page_id| (client.id, page_id)),
@@ -1523,6 +1540,7 @@ impl Request {
         url: Url,
         wire_url: URL_URL,
         cache_level: RequestServer_CacheLevel,
+        include_credentials: HTTP_Cookie_IncludeCredentials,
     ) -> RequestRef {
         let parameters = FetchParameters {
             request_id,
@@ -1533,7 +1551,7 @@ impl Request {
             request_body: Vec::new(),
             cache_mode: CacheMode::Default,
             network_isolation_key: None,
-            include_credentials: HTTP_Cookie_IncludeCredentials::Yes,
+            include_credentials,
             same_site_context: CROSS_SITE_CONTEXT,
             transfer_lease: None,
             address_selection_hint: None,
@@ -2060,13 +2078,24 @@ impl Request {
     }
 
     /// Takes the result of the transfer, once libcurl is done with it.
-    pub fn notify_fetch_complete(&mut self, result_code: c_int) {
+    pub fn notify_fetch_complete(&mut self, mut result_code: c_int) {
         // NB: A request that failed inside one of libcurl's callbacks has already told its client so. libcurl still
         //     reports the transfer that the callback aborted, which there is nothing left to do with.
         if self.is_complete() {
             return;
         }
         self.mark_lifecycle_event(LifecycleEvent::CompleteObserved);
+
+        // NB: Through an HTTPS proxy, the alert that tells the site of the refusal is itself sent over TLS. This clears
+        //     OpenSSL's errors, from which libcurl would tell a refused certificate from other failures.
+        if result_code == CURLE_SSL_CONNECT_ERROR
+            && self
+                .aia_collector
+                .as_ref()
+                .is_some_and(|aia_collector| aia_collector.has_failed_handshake.get())
+        {
+            result_code = CURLE_PEER_FAILED_VERIFICATION;
+        }
         self.handle_fetch_complete(result_code);
     }
 
@@ -2110,6 +2139,16 @@ impl Request {
 
         if result_code == CURLE_OK {
             self.update_alternative_services();
+
+            // NB: A preconnect gets no response that would tell the HTTP version.
+            if self.kind == RequestType::Connect
+                && self
+                    .easy
+                    .as_ref()
+                    .is_some_and(|easy| easy.long_info(CURLINFO_HTTP_VERSION) == Some(CURL_HTTP_VERSION_2_0))
+            {
+                self.note_http2_connection();
+            }
         }
 
         // https://www.rfc-editor.org/rfc/rfc7838#section-2.4
@@ -3263,7 +3302,10 @@ impl Request {
         }
         self.server
             .post_to_control(request_server_control_client::messages::WebRequestFinished {
-                client_id: self.client.id,
+                // A renderer can adopt a navigation's response while its body is still arriving.
+                // The Hub looks up the initiating frame and document by the original client,
+                // which we keep alive for the transfer.
+                client_id: self.network_connection_keep_alive.as_ref().unwrap_or(&self.client).id,
                 page_id: self.performance_origin.map(|(_, page_id)| page_id),
                 extension_request_id: self.web_request_extension_id,
                 url: self.wire_url.clone(),
@@ -3499,6 +3541,8 @@ impl Request {
         let host = self.connect_host().to_owned();
         let (this, resolver, options) = (self.this.clone(), self.resolver.clone(), self.server.lookup_options());
         self.mark_lifecycle_event(LifecycleEvent::DnsStarted);
+        self.host_lookup_started_at = Some(Instant::now());
+        self.host_lookup_ended_at = None;
         tokio::task::spawn_local(async move {
             let result = resolver.lookup(&host, options).await;
             let Some(this) = this.upgrade() else {
@@ -3506,6 +3550,7 @@ impl Request {
             };
             let mut request = this.borrow_mut();
             request.mark_lifecycle_event(LifecycleEvent::DnsCompleted);
+            request.host_lookup_ended_at = Some(Instant::now());
             if request.state != State::DnsLookup {
                 return;
             }
@@ -3656,6 +3701,7 @@ impl Request {
         self.server
             .register_transfer(easy.as_ptr(), Transfer::Request(self.this.clone()));
         self.mark_lifecycle_event(LifecycleEvent::CurlAdded);
+        self.transfer_started_at = Some(Instant::now());
         self.multi.add(&easy);
         self.easy_is_in_multi = true;
     }
@@ -3684,18 +3730,49 @@ impl Request {
         self.set_string_option(CURLOPT_PROXY, &self.proxy_url());
     }
 
-    fn handle_connect_state(&mut self) {
-        if !self.create_easy_handle() || !self.configure_certificate_verification() {
-            return;
+    /// Sets the options that decide which connections the easy handle can use. Returns false if the request failed over
+    /// it.
+    ///
+    /// NB: curl only lets a request use the connection of a preconnect if these are the same for both.
+    fn set_connection_options(&mut self) -> bool {
+        if let Some(certificate_path) = &self.server.options.certificate_path
+            && let Some(easy) = &self.easy
+            && tls::trust_root_certificates_in(easy, certificate_path) != CURLE_OK
+        {
+            ak::warnln!("Request: Failed to set the trusted root certificates");
+        }
+
+        if !self.configure_certificate_verification() {
+            return false;
         }
 
         self.set_url_options();
-        self.set_long_option(CURLOPT_CONNECT_ONLY, 1);
 
-        // Pre-populate the multi's hostcache so libcurl skips its threaded resolver entirely.
-        let url_host = self.url.serialized_host().unwrap_or_default().to_owned();
-        self.set_curl_resolve_list(self.resolve_list_entry(&url_host, port_or_default(&self.url)));
+        // A burst of requests to a new origin would otherwise each open a connection, even if they could all multiplex
+        // over one. The TLS handshake tells curl if a connection can multiplex. A plain HTTP connection only tells curl
+        // through the response, and that response may be waiting for this very request. An unpatched curl leaves the
+        // requests waiting in the same way over TLS, so builds with a system curl go without this.
+        if self.server.options.curl_wakes_all_pending_transfers && self.url.scheme() == "https" {
+            self.set_long_option(CURLOPT_PIPEWAIT, 1);
+        }
+        true
+    }
 
+    fn handle_connect_state(&mut self) {
+        if !self.create_easy_handle() || !self.set_connection_options() {
+            return;
+        }
+        self.set_long_option(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+
+        // NB: A curl without our patch never gives the connection to another request, but connecting still resolves
+        //     the host ahead of time.
+        if let Some(easy) = &self.easy
+            && easy.set_long(CURLOPT_CONNECT_ONLY, CURL_CONNECT_ONLY_REUSABLE) != CURLE_OK
+        {
+            self.set_long_option(CURLOPT_CONNECT_ONLY, 1);
+        }
+
+        self.set_connection_target();
         self.add_easy_handle_to_multi();
     }
 
@@ -3722,31 +3799,11 @@ impl Request {
             return;
         }
 
-        if let Some(certificate_path) = &self.server.options.certificate_path {
-            self.set_string_option(CURLOPT_CAINFO, certificate_path.to_bytes());
-        }
-
-        // Without explicitly using the OS Native CA cert store on Windows, https requests timeout with
-        // CURLE_PEER_FAILED_VERIFICATION
-        #[cfg(windows)]
-        self.set_long_option(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
-
-        if !self.configure_certificate_verification() {
+        if !self.set_connection_options() {
             return;
         }
 
-        // Empty string lets curl define the accepted encodings.
-        self.set_string_option(CURLOPT_ACCEPT_ENCODING, b"");
-
-        self.set_url_options();
-
-        // A burst of requests to a new origin would otherwise each open a connection, even if they could all multiplex
-        // over one. The TLS handshake tells curl if a connection can multiplex. A plain HTTP connection only tells curl
-        // through the response, and that response may be waiting for this very request. An unpatched curl leaves the
-        // requests waiting in the same way over TLS, so builds with a system curl go without this.
-        if self.server.options.curl_wakes_all_pending_transfers && self.url.scheme() == "https" {
-            self.set_long_option(CURLOPT_PIPEWAIT, 1);
-        }
+        self.set_string_option(CURLOPT_ACCEPT_ENCODING, curl::accept_encoding().as_bytes());
 
         // Nobody waits on a background revalidation, so nothing else would ever notice one whose connection silently
         // died. While it lives, it holds its cache entry open and every request for the same URL waits on it, so give
@@ -4027,6 +4084,11 @@ impl Request {
         let mut network_error = curl_code_to_network_error(curl_result_code);
 
         if network_error == Requests_NetworkError::SSLVerificationFailed
+            && let Some(aia_collector) = &self.aia_collector
+            && aia_collector.is_connecting_to_proxy.get()
+        {
+            network_error = Requests_NetworkError::ProxyCertificateInvalid;
+        } else if network_error == Requests_NetworkError::SSLVerificationFailed
             && let Some(aia_collector) = &self.aia_collector
         {
             explain_system_verifier_refusal(aia_collector);
@@ -4383,7 +4445,11 @@ impl Request {
         client: &Rc<Client>,
         request_id: u64,
         transfer_lease: Option<TransferLeaseKey>,
+        body_only: bool,
     ) -> Result<(), &'static str> {
+        if body_only && !self.sent_response_headers_to_client {
+            return Err("Cannot transfer a body before its response headers");
+        }
         if self.kind == RequestType::BackgroundRevalidation {
             return Err("Cannot transfer background revalidation requests");
         }
@@ -4438,7 +4504,7 @@ impl Request {
             });
         }
 
-        if self.sent_response_headers_to_client {
+        if self.sent_response_headers_to_client && !body_only {
             self.send_headers_to_client();
         }
 
@@ -4790,19 +4856,43 @@ impl Request {
             return Requests_RequestTimingInfo::default();
         };
 
-        let get_timing_info = |info| easy.offset_info(info).unwrap_or(0);
+        let microseconds_until = |time: Option<Instant>| {
+            time.map_or(0, |time| {
+                i64::try_from(time.saturating_duration_since(self.received_at).as_micros()).unwrap_or(i64::MAX)
+            })
+        };
 
-        // Every value is measured from the start of this transfer, so they are offsets along one timeline rather than
+        // Curl measures from the start of the transfer, but the client from that of its request. In between, we look up
+        // the host, which curl does not do itself, and ask for the cookies.
+        let transfer_start_time = microseconds_until(self.transfer_started_at);
+        let get_timing_info = |info| match easy.offset_info(info).unwrap_or(0) {
+            0 => 0,
+            offset => transfer_start_time + offset,
+        };
+
+        // Every value is measured from the start of this request, so they are offsets along one timeline rather than
         // durations to add up.
-        let queue_end_time = get_timing_info(CURLINFO_QUEUE_TIME_T);
-        let domain_lookup_end_time = get_timing_info(CURLINFO_NAMELOOKUP_TIME_T);
-        let connect_end_time = get_timing_info(CURLINFO_CONNECT_TIME_T);
+        // NB: A phase that the transfer skipped is 0, like the connect on a reused connection, and the queue is
+        //     measured from a moment earlier than the rest. So no phase ends before the one that it follows.
+        // NB: Without a lookup of ours, a proxy resolves the host.
+        let queue_end_time = get_timing_info(CURLINFO_QUEUE_TIME_T).max(transfer_start_time);
+        let (domain_lookup_start_time, domain_lookup_end_time) = match self.host_lookup_ended_at {
+            Some(_) => (
+                microseconds_until(self.host_lookup_started_at),
+                microseconds_until(self.host_lookup_ended_at),
+            ),
+            None => (queue_end_time, queue_end_time),
+        };
+        let connect_start_time = get_timing_info(CURLINFO_NAMELOOKUP_TIME_T).max(queue_end_time);
+        let connect_end_time = get_timing_info(CURLINFO_CONNECT_TIME_T).max(connect_start_time);
         let secure_connect_end_time = get_timing_info(CURLINFO_APPCONNECT_TIME_T);
-        let request_start_time = get_timing_info(CURLINFO_PRETRANSFER_TIME_T);
-        let request_end_time = get_timing_info(CURLINFO_POSTTRANSFER_TIME_T);
-        let response_start_time = get_timing_info(CURLINFO_STARTTRANSFER_TIME_T);
-        let response_end_time = get_timing_info(CURLINFO_TOTAL_TIME_T);
-        let encoded_body_size = get_timing_info(CURLINFO_SIZE_DOWNLOAD_T);
+        // APPCONNECT is 0 without a TLS handshake, in which case the connection is established once TCP connects.
+        let connection_end_time = secure_connect_end_time.max(connect_end_time);
+        let request_start_time = get_timing_info(CURLINFO_PRETRANSFER_TIME_T).max(connection_end_time);
+        let request_end_time = get_timing_info(CURLINFO_POSTTRANSFER_TIME_T).max(request_start_time);
+        let response_start_time = get_timing_info(CURLINFO_STARTTRANSFER_TIME_T).max(request_end_time);
+        let response_end_time = get_timing_info(CURLINFO_TOTAL_TIME_T).max(response_start_time);
+        let encoded_body_size = easy.offset_info(CURLINFO_SIZE_DOWNLOAD_T).unwrap_or(0);
 
         let http_version = easy.long_info(CURLINFO_HTTP_VERSION).unwrap_or(0);
 
@@ -4814,19 +4904,16 @@ impl Request {
             _ => Requests_ALPNHttpVersion::None,
         };
 
-        // APPCONNECT is 0 without a TLS handshake, in which case the connection is established once TCP connects.
-        let used_tls = secure_connect_end_time != 0;
-
         Requests_RequestTimingInfo {
-            domain_lookup_start_microseconds: queue_end_time,
+            domain_lookup_start_microseconds: domain_lookup_start_time,
             domain_lookup_end_microseconds: domain_lookup_end_time,
-            connect_start_microseconds: domain_lookup_end_time,
-            connect_end_microseconds: if used_tls {
-                secure_connect_end_time
-            } else {
+            connect_start_microseconds: connect_start_time,
+            connect_end_microseconds: connection_end_time,
+            secure_connect_start_microseconds: if secure_connect_end_time != 0 {
                 connect_end_time
+            } else {
+                0
             },
-            secure_connect_start_microseconds: if used_tls { connect_end_time } else { 0 },
             request_start_microseconds: request_start_time,
             request_end_microseconds: request_end_time,
             response_start_microseconds: response_start_time,

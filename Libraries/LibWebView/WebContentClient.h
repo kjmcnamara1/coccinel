@@ -114,6 +114,7 @@ public:
     virtual void close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) override;
     virtual void did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token) override;
     virtual Messages::WebContentClient::DidRequestBlobUrlEntryResponse did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) override;
+    virtual Messages::WebContentClient::DidRequestBlobUrlEntryOriginResponse did_request_blob_url_entry_origin(Utf16String url) override;
 
     WebContentClient(NonnullOwnPtr<IPC::Transport>, BrowsingSession&, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
     ~WebContentClient();
@@ -124,6 +125,7 @@ public:
     RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
     RequestServerSiteBindings const& request_server_site_bindings() const { return m_request_server_site_bindings; }
     void remove_blob_url_entries();
+    bool hosts_the_top_level_document_created_at(Utf16String const& url);
 
     ErrorOr<void> connect_test_endpoint();
     // Null outside test mode: the test endpoint is only connected when the UI process runs tests.
@@ -158,6 +160,8 @@ public:
     void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
     // A tab that a page of this process belongs to was shown or hidden.
     void did_change_visibility_of_a_tab();
+    // Something the user may notice, or that other processes may wait for, started or stopped in this process.
+    void did_change_activity();
     enum class HTTPCookieAccess : u8 {
         Allowed,
         // A WebDriver cookie command runs, but for another document, which the renderer may not have heard of yet.
@@ -207,13 +211,18 @@ public:
     // other origins. The user may let the tabs of all origins of a site share processes, which then go by site.
     void note_hosted_document(CanonicalDocument const&);
     bool has_hosted_only_tabs_like(CanonicalDocument const&) const;
-    bool has_hosted_only_tabs_unlike(CanonicalDocument const&) const;
+    // Whether it has hosted a document already, other than tabs like this one and about:blank documents.
+    bool has_hosted_documents_unlike(CanonicalDocument const&) const;
     void register_embedded_page(Web::PageId page_id, CanonicalTraversable&);
     void unregister_embedded_page(Web::PageId page_id);
     Optional<Web::PageId> page_id_for_traversable(CanonicalTraversable const&) const;
     bool holds_part_of_a_tab_in_the_group_of(CanonicalTraversable const&);
     void release_unneeded_representing_pages();
     bool hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const&);
+
+    // Whether the process may have the blob URL entries of `origin`, which decides every use of an entry it names.
+    bool may_have_blob_url_entries_of(URL::Origin const&);
+    void rebind_named_blob_url_entry(URL::URL&);
     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id);
 
     WebContentPage* page(Web::PageId page_id) const;
@@ -232,7 +241,8 @@ public:
     Vector<u64> performance_owners() const;
     Optional<u64> exclusive_performance_owner() const;
 
-    void did_lose_process();
+    void process_did_exit(Badge<Application>);
+    void wait_for_exit(Function<void(bool exited)>);
     void did_save_crash_report(ByteString const& report_name);
     ErrorOr<void> reconnect_to_compositor_process(Badge<Application>);
     ErrorOr<void> recreate_compositor_contexts(Badge<Application>);
@@ -288,6 +298,7 @@ public:
     Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
     bool has_requested_close() const { return m_requested_close; }
     void close_server_if_unused();
+    void render_svg_icon(Core::AnonymousBuffer const&, Gfx::IntSize, Web::CSS::PreferredColorScheme, IPC::ReplyCallback<Optional<Gfx::ShareableBitmap>>);
 
     pid_t pid() const { return m_child_identity.pid; }
     u64 child_id() const { return m_child_identity.child_id; }
@@ -301,6 +312,8 @@ private:
     virtual WebContentClientPageStub* page_stub(Web::PageId const& page_id) override { return page(page_id); }
 
     virtual void die() override;
+    void did_lose_process();
+    void finish_waiting_for_exit(bool exited);
 
     virtual Messages::WebContentClient::AllocateCompositorContextIdResponse allocate_compositor_context_id(Web::PageId page_id, Web::PagePresentationRegistration) override;
     virtual void did_destroy_compositor_context(Web::CompositorContextId) override;
@@ -310,12 +323,14 @@ private:
     virtual Messages::WebContentClient::DidRequestNamedCookieResponse did_request_named_cookie(URL::URL, String) override;
     virtual Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse did_request_notifications_state_for_testing(Web::PageId) override;
     virtual void did_request_open_extension_popup_for_testing(Web::PageId, String extension_id, IPC::Reply<String>) override;
+    virtual Messages::WebContentClient::DidRequestExtensionFrameInfoResponse did_request_extension_frame_info(Web::PageId, Web::HTML::CrossProcessId) override;
     virtual Messages::WebContentClient::DidRequestExtensionPopupStateForTestingResponse did_request_extension_popup_state_for_testing(Web::PageId) override;
     virtual void did_request_extension_popup_state_change_for_testing(Web::PageId, String state, IPC::Reply<String>) override;
     virtual void did_request_extension_change_for_testing(Web::PageId, String action, String argument, IPC::Reply<String>) override;
     virtual Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvailableResponse did_request_is_user_verifying_platform_authenticator_available(Web::PageId) override;
     virtual Messages::WebContentClient::DidRequestVirtualAuthenticatorCommandForTestingResponse did_request_virtual_authenticator_command_for_testing(Web::PageId, String command, String parameters) override;
     virtual Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Web::PageId page_id, Optional<Web::HTML::EnvironmentId>, URL::URL, HTTP::Cookie::Source) override;
+    virtual void did_cancel_screenshot(Compositing::ScreenshotRequestId) override;
     virtual void did_close_browsing_context(Web::PageId page_id) override;
     virtual Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
     virtual Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
@@ -427,7 +442,7 @@ private:
 
     ErrorOr<void> connect_audio_server_client(IPC::ChannelEnd<AudioServerEndpoint> client);
     ErrorOr<void> ensure_audio_server_controller();
-    ErrorOr<void> initialize_audio_server_controller();
+    void initialize_audio_server_controller();
     ErrorOr<void> tell_audio_server_of_capture_permission();
     ErrorOr<void> tell_audio_server_of_playback_authorization(Audio::PlaybackGroupId);
     void did_change_audio_playback_audibility(Audio::PlaybackGroupId, Audio::Audibility);
@@ -485,10 +500,17 @@ private:
     // what it captures, and it rules on nothing itself.
     RefPtr<ScreenCaptureServerControlClient> m_screen_capture_server_client;
     RefPtr<Core::Timer> m_detached_page_close_timer;
+    RefPtr<Core::Timer> m_exit_wait_timer;
+    Vector<Function<void(bool exited)>> m_exit_waiters;
 
     bool all_tabs_are_hidden() const;
     void release_memory_of_hidden_tabs();
     RefPtr<Core::Timer> m_release_memory_of_hidden_tabs_timer;
+
+    bool may_run_in_background() const;
+    void run_in_background_if_possible();
+    RefPtr<Core::Timer> m_run_in_background_timer;
+    bool m_runs_in_background { false };
 
     // When this process last got a WebRTCClient, so that it can't make us spawn them in a loop.
     Vector<MonotonicTime> m_webrtc_client_launch_times;

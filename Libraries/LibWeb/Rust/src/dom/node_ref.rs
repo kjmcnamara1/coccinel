@@ -32,6 +32,7 @@
 //! nor Sync, so it stays on the main thread, which owns the DOM.
 
 use core::cell::Cell;
+use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use super::attr::AttrCore;
@@ -159,7 +160,7 @@ impl NodeRef {
     ///
     /// `member` must be a field of a live cell that keeps the node it names alive.
     #[inline(always)]
-    pub(crate) unsafe fn from_member(member: &NodeMember) -> Option<NodeRef> {
+    pub unsafe fn from_member(member: &NodeMember) -> Option<NodeRef> {
         // SAFETY: Guaranteed by the caller.
         member.get().map(|pointer| unsafe { Self::decode(pointer) })
     }
@@ -250,6 +251,10 @@ impl NodeRef {
     pub fn class_id(self) -> NodeClassId {
         // SAFETY: The node is a live event target for as long as the reference is held.
         unsafe { NodeClassId::of_cell(self.pinned_cell()) }
+    }
+
+    pub(crate) fn as_host_pointer(self) -> NonNull<c_void> {
+        self.cell.cast()
     }
 
     /// https://dom.spec.whatwg.org/#concept-element
@@ -401,14 +406,19 @@ impl NodeRef {
     /// call into C++, or none for a node that is no element or holds no animation yet.
     #[inline(always)]
     pub(crate) fn element_animations(&self) -> Option<&ElementAnimations> {
+        // SAFETY: The slot holds null or lists animations_element_animations_create() handed out.
+        self.element_animations_pointer()
+            .map(|animations| unsafe { &*animations.as_ptr() })
+    }
+
+    pub(crate) fn element_animations_pointer(self) -> Option<NonNull<ElementAnimations>> {
         if !self.is_element() {
             return None;
         }
         // SAFETY: Every element starts with an ElementPrefix, which Element.cpp asserts, and C++ changes the slot only as
         //         it creates or destroys the lists.
         let [address] = unsafe { prefix_of::<ElementPrefix, _>(self.pinned_cell()).animations.read() };
-        // SAFETY: The slot holds null or lists animations_element_animations_create() handed out.
-        unsafe { core::ptr::with_exposed_provenance::<ElementAnimations>(address as usize).as_ref() }
+        NonNull::new(core::ptr::with_exposed_provenance_mut(address as usize))
     }
 
     /// The Attr node's core, read for as long as the reference is borrowed, during which nothing may call into C++, or
@@ -507,7 +517,7 @@ impl NodeRef {
     }
 
     /// Whether the style engine tracks the node, which it does for every connected node of a document whose tree it
-    /// tracks, as DOM::Node::is_tracked_by_style_engine() says.
+    /// tracks.
     #[inline(always)]
     pub(crate) fn is_tracked_by_style_engine(self) -> bool {
         self.is_connected() && self.document_core().style_engine_host().is_some()

@@ -29,7 +29,6 @@ use super::dispatch::EVENT_INIT_COMPOSED;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST;
 use super::hooks;
-use super::hooks::FullscreenNode;
 use super::hooks::FullscreenStep;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
@@ -43,10 +42,13 @@ use super::top_layer;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::dom::document::is_fully_active;
 use crate::dom::node_class::NodeClassId;
 use crate::html::dialog;
 use crate::html::iframe;
+use crate::html::navigable_container::{container_of_node_navigable, top_level_document};
 use crate::html::popover;
+use crate::page;
 use crate::stage::MainThread;
 
 /// How fullscreen was requested, laid out as C++'s Fullscreen::RequestType.
@@ -234,7 +236,7 @@ fn fullscreen_an_element(main_thread: &mut MainThread<'_>, element: NodeRef, req
             popover::FocusPreviousElement::No,
             popover::FireEvents::No,
             popover::ThrowExceptions::No,
-            popover::IgnoreDomState::No,
+            popover::IgnorePopoverAttribute::No,
             None,
         );
     }
@@ -363,8 +365,7 @@ fn collect_documents_to_unfullscreen(
         // 4. Let container be lastDoc’s node navigable’s container.
         // NB: The spec doesn't first check if `node navigable` is null.
         // 5. If container is null, then break.
-        let Some(container) = hooks::fullscreen_node(main_thread, last_doc, FullscreenNode::ContainerOfNodeNavigable)
-        else {
+        let Some(container) = container_of_node_navigable(last_doc) else {
             break;
         };
 
@@ -387,7 +388,7 @@ fn collect_documents_to_unfullscreen(
 fn run_exit_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<(NodeRef, bool)> {
     // 2. If doc is not fully active or doc’s fullscreen element is null, then reject promise with a TypeError exception
     //    and return promise.
-    if !hooks::is_fully_active(main_thread, document) || fullscreen_element(document).is_none() {
+    if !is_fully_active(document) || fullscreen_element(document).is_none() {
         return None;
     }
 
@@ -398,7 +399,7 @@ fn run_exit_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef
     // 5. Let topLevelDoc be doc’s node navigable’s top-level traversable’s active document.
     // NB: Another process can hold the top-level traversable, and its document is not among the ones collected here.
     //     The steps that need it run there, once this exit reaches it through the containers above this document.
-    let top_level_doc = hooks::fullscreen_node(main_thread, document, FullscreenNode::TopLevelDocument);
+    let top_level_doc = top_level_document(document);
 
     // 6. If topLevelDoc is in docs, and it is a simple fullscreen document, then set doc to topLevelDoc and resize to
     //    true.
@@ -440,7 +441,7 @@ fn run_exit_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef
 /// https://fullscreen.spec.whatwg.org/#exit-fullscreen
 fn exit_fullscreen_without_promise(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if let Some((doc, resize)) = run_exit_fullscreen_steps(main_thread, document) {
-        hooks::run_remaining_exit_fullscreen_steps(main_thread, doc, resize);
+        (page::hooks().run_remaining_exit_fullscreen_steps)(doc.cell(), resize);
     }
 }
 
@@ -461,7 +462,7 @@ fn fully_exit_fullscreen(main_thread: &mut MainThread<'_>, document: NodeRef) {
 
 /// The fullscreen part of the removing steps of `removed_node`, an element.
 /// https://fullscreen.spec.whatwg.org/#removing-steps
-fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: NodeRef) {
+pub(super) fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: NodeRef) {
     // 1. Let document be removedNode’s node document.
     let document = removed_node.document();
 
@@ -496,8 +497,10 @@ fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: NodeRef) {
                 }
 
                 // 3. If document’s top layer contains node, remove from the top layer immediately given node.
+                // AD-HOC: The spec leaves the fullscreen flag of node set here, since exiting fullscreen only unsets it
+                //         for elements in the top layer. We unfullscreen node instead, which unsets its flag, too.
                 if top_layer::is_in_top_layer(node) {
-                    top_layer::remove_an_element_from_the_top_layer_immediately(main_thread, node);
+                    unfullscreen_an_element(main_thread, node);
                 }
             }
         });
@@ -559,11 +562,7 @@ pub fn fullscreen_element_and_its_containers(
             //     1. Let last be the last item of fullscreenElements.
             //     2. Let container be last's node navigable's container.
             //     3. If container is null, then break.
-            while let Some(container) = hooks::fullscreen_node(
-                &mut main_thread,
-                last.document(),
-                FullscreenNode::ContainerOfNodeNavigable,
-            ) {
+            while let Some(container) = container_of_node_navigable(last.document()) {
                 // 4. Append container to fullscreenElements.
                 fullscreen_elements.push(container);
                 last = container;
@@ -687,12 +686,4 @@ pub extern "C" fn rust_dom_run_the_fullscreen_steps(document: EntryNode<'_>) {
 pub extern "C" fn rust_dom_fully_exit_fullscreen(document: EntryNode<'_>) {
     let (mut main_thread, document) = document.enter();
     fully_exit_fullscreen(&mut main_thread, document);
-}
-
-/// Runs the fullscreen part of the removing steps of `element`.
-/// https://fullscreen.spec.whatwg.org/#removing-steps
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_fullscreen_removing_steps(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-    removing_steps(&mut main_thread, element);
 }

@@ -9,12 +9,9 @@
 #include <LibWeb/FileAPI/File.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/FormControlInfrastructure.h>
-#include <LibWeb/HTML/FormDataEvent.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/XHR/FormData.h>
 
 namespace Web::HTML {
@@ -26,35 +23,6 @@ void web_html_form_element_submittable_elements(HTMLFormElement&, void* elements
 
 // Defined in Bindings/Rust/src/html/form_submission.rs.
 void web_html_entry_list_take(void* list, void* context, void (*on_entry)(void*, XHR::FormDataEntryABI));
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-the-form-data-set
-void fire_formdata_event(HTMLFormElement& form, XHR::FormData& form_data)
-{
-    // 7. Fire an event named formdata at form using FormDataEvent, with the formData attribute initialized to form data
-    //    and the bubbles attribute initialized to true.
-    auto form_data_event = create_form_data_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(form)), HTML::EventNames::formdata, { .bubbles = true }, form_data);
-    form.dispatch_event(form_data_event);
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-submit
-GC::Ptr<Navigable> choose_a_navigable_for_form(HTMLFormElement& form, DOM::Document& form_document, size_t form_target, void const* rust_url)
-{
-    URL::URL parsed_action;
-    URL::URL::set_from_rust_callback(&parsed_action, static_cast<URL::FFI::RustUrl const*>(rust_url));
-    Optional<Utf16String> form_target_string;
-    if (form_target)
-        form_target_string = Utf16String::from_raw(form_target);
-
-    // 20. Let target be the result of getting an element's target given submitter's form owner and formTarget.
-    auto target = form.get_an_elements_target(move(form_target_string));
-
-    // 21. Let noopener be the result of getting an element's noopener with form, parsed action, and target.
-    auto no_opener = form.get_an_elements_noopener(parsed_action, target);
-
-    // 22. Let targetNavigable be the first return value of applying the rules for choosing a navigable given target,
-    //     form's node navigable, and noopener.
-    return form_document.navigable()->choose_a_navigable(target, no_opener).navigable;
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#plan-to-navigate

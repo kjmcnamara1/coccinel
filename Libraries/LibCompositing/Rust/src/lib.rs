@@ -24,6 +24,7 @@ pub mod easing;
 pub mod fast_hash;
 pub mod ffi;
 pub mod filter_bytes;
+pub mod font_description;
 pub mod force_dark;
 pub mod host;
 pub mod ipc_types;
@@ -32,6 +33,7 @@ pub mod overlays;
 pub mod scrolling;
 #[cfg(test)]
 mod test_stubs;
+pub mod video_frame_hold;
 pub mod video_frame_presentation_page;
 pub mod visual_animation;
 pub mod visual_context;

@@ -6,12 +6,14 @@
 
 // Parsed values use the thread-confined shared graph owned by the C++ style objects.
 
+use super::calc_parser::CalcParserContext;
 use super::component_value::{ComponentKind, ComponentValue, trim_whitespace};
 use super::token_stream::TokenStream;
 use super::value_parser::{
     NumericRange, ParseContext, ParseOutcome, equals_ascii_case_insensitive, parse_length_from_stream,
-    parse_length_percentage_from_stream, parse_number_from_stream,
+    parse_length_percentage_from_stream, parse_number_from_stream, parse_numeric_component,
 };
+use super::value_parser::{context_allows_random_functions, parse_length_value, parse_typed_calculation};
 use crate::css::css_enums::{keyword, keyword_from_ascii_case_insensitive};
 use crate::css::css_path::CssPath;
 use crate::css::css_tokenizer::ParserTokenKind;
@@ -24,7 +26,7 @@ use crate::css::style_value::{
     RadialSizePayload, RayPayload, RectPayload, ShorthandPayload, StyleValueBox,
 };
 use crate::css::style_value::{
-    BasicShapeData, CssString, OwnedBasicShapeData, RetainedPropertyIdList, RetainedShapePoint, RetainedShapePointList,
+    BasicShapeData, CssString, RetainedPropertyIdList, RetainedShapePoint, RetainedShapePointList,
     RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData,
 };
 use crate::css::style_value_arc::StyleValueArc;
@@ -435,6 +437,11 @@ fn parse_border_radius_rect(
     {
         return None;
     }
+    // INTEROP: In -webkit-border-radius, Chromium and WebKit interpret two values without a slash
+    //          as the horizontal and vertical radii of every corner.
+    if horizontal.len() == 2 && vertical.is_empty() && context.is_parsing_property_named(b"-webkit-border-radius") {
+        vertical.push(horizontal.pop()?);
+    }
     let horizontal = expanded_four(&horizontal)?;
     let vertical = if vertical.is_empty() {
         horizontal.clone()
@@ -481,17 +488,20 @@ fn parse_single_border_radius(
         NumericRange::NON_NEGATIVE,
     )?;
     tokens.discard_whitespace();
-    if tokens.next_token().is_delim(b'/') {
-        tokens.discard_a_token();
-    }
-    let vertical = parse_length_percentage_from_stream(
-        context,
-        property,
-        &mut tokens,
-        NumericRange::NON_NEGATIVE,
-        NumericRange::NON_NEGATIVE,
-    )
-    .unwrap_or_else(|| horizontal.clone());
+    let vertical = if tokens.has_next_token() {
+        if tokens.next_token().is_delim(b'/') {
+            tokens.discard_a_token();
+        }
+        parse_length_percentage_from_stream(
+            context,
+            property,
+            &mut tokens,
+            NumericRange::NON_NEGATIVE,
+            NumericRange::NON_NEGATIVE,
+        )?
+    } else {
+        horizontal.clone()
+    };
     tokens.discard_whitespace();
     (!tokens.has_next_token()).then(|| border_radius(horizontal, vertical))
 }
@@ -702,6 +712,50 @@ fn radial_size(components: Vec<RadialComponent>) -> Option<StyleValueData> {
     })))
 }
 
+// https://drafts.csswg.org/css-images-3/#radial-gradient-syntax
+pub(crate) fn parse_radial_gradient_size(
+    context: &ParseContext,
+    property: u16,
+    tokens: &mut TokenStream<'_>,
+) -> Option<StyleValueData> {
+    tokens.discard_whitespace();
+    // NB: A single radius is a length. Decide before parsing a calculation, since
+    //     treating its percentages as lengths can change the type even when they
+    //     cancel, as in calc(1em * 50% / 50%). A second radius cannot be a keyword.
+    if tokens.next_token().ident().is_none() {
+        let mut after_first = tokens.clone();
+        after_first.discard_a_token();
+        after_first.discard_whitespace();
+        if after_first.next_token().is_comma() || after_first.next_token().ident().is_some() {
+            let radius = if let Some((name, values)) = tokens.next_token().function() {
+                // INTEROP: Chromium and WebKit allow percentage factors in this length,
+                //          but the final type must be a length without a percentage basis.
+                parse_typed_calculation(
+                    name,
+                    values,
+                    VALUE_TYPE_LENGTH,
+                    NumericRange::NON_NEGATIVE,
+                    CalcParserContext {
+                        percentages_resolve_as: None,
+                        allow_percentages: true,
+                        property,
+                        random_function_index: context.random_function_index,
+                        allowed_color_channels: 0,
+                        allow_size_keyword: false,
+                        allow_random_functions: context_allows_random_functions(context),
+                        parse_context: Some(context),
+                    },
+                )
+            } else {
+                parse_length_value(context, property, tokens.next_token(), NumericRange::NON_NEGATIVE)
+            }?;
+            tokens.discard_a_token();
+            return radial_size(vec![RadialComponent::Value(radius)]);
+        }
+    }
+    parse_radial_size(context, property, tokens)
+}
+
 pub(crate) fn parse_radial_size(
     context: &ParseContext,
     property: u16,
@@ -741,8 +795,7 @@ fn basic_shape(
     let mut values = values.into_iter().map(retained).collect::<Vec<_>>();
     values.resize_with(5, RetainedStyleValueData::none);
     StyleValueData::BasicShape {
-        shape: OwnedBasicShapeData::new(BasicShapeData {
-            kind,
+        shape: StyleValueBox::new(BasicShapeData {
             v0: values.remove(0),
             v1: values.remove(0),
             v2: values.remove(0),
@@ -751,7 +804,7 @@ fn basic_shape(
             fill_rule,
             points: RetainedShapePointList::from_vec(points),
             path,
-            commands: crate::css::style_value::ShapeCommands::default(),
+            ..BasicShapeData::empty(kind)
         }),
     }
 }
@@ -935,17 +988,10 @@ fn parse_circle_or_ellipse(
         return None;
     }
     Some(StyleValueData::BasicShape {
-        shape: OwnedBasicShapeData::new(BasicShapeData {
-            kind: if ellipse { 4 } else { 3 },
+        shape: StyleValueBox::new(BasicShapeData {
             v0: retained(radius?),
             v1: parsed_position.map_or_else(RetainedStyleValueData::none, retained),
-            v2: RetainedStyleValueData::none(),
-            v3: RetainedStyleValueData::none(),
-            v4: RetainedStyleValueData::none(),
-            fill_rule: 0,
-            points: RetainedShapePointList::from_vec(vec![]),
-            path: CssPath::none(),
-            commands: crate::css::style_value::ShapeCommands::default(),
+            ..BasicShapeData::empty(if ellipse { 4 } else { 3 })
         }),
     })
 }
@@ -1303,11 +1349,15 @@ fn parse_shape(context: &ParseContext, property: u16, arguments: &[ComponentValu
             }
             commands.push(command);
         } else if named("arc") {
-            let options = find_identifier(rest, 0, &["of", "cw", "ccw", "large", "small", "rotate"])?;
-            let (relative, end_point) = parse_command_end_point(context, property, &rest[..options])?;
+            // INTEROP: Firefox and WebKit require the radii immediately after the arc endpoint.
+            let of = find_identifier(rest, 0, &["of"])?;
+            let (relative, end_point) = parse_command_end_point(context, property, &rest[..of])?;
             let mut command = ShapeCommand::new(ShapeCommandKind::Arc, relative);
-            let mut tokens = TokenStream::new(&rest[options..]);
-            let mut radii = None;
+            let mut tokens = TokenStream::new(&rest[of + 1..]);
+            let horizontal = parse_length_percentage(context, property, &mut tokens)?;
+            let vertical = parse_length_percentage(context, property, &mut tokens);
+            command.arc_has_one_radius = vertical.is_none();
+            let vertical = vertical.unwrap_or_else(|| horizontal.clone());
             let (mut sweep, mut size, mut rotation) = (None, None, None);
             loop {
                 tokens.discard_whitespace();
@@ -1316,20 +1366,7 @@ fn parse_shape(context: &ParseContext, property: u16, arguments: &[ComponentValu
                 }
                 let option = tokens.consume_a_token().ident()?;
                 let is = |expected: &str| equals_ascii_case_insensitive(option, expected.as_bytes());
-                if is("of") && radii.is_none() {
-                    let horizontal = parse_length_percentage(context, property, &mut tokens)?;
-                    let mut after_first = tokens.clone();
-                    let vertical = parse_length_percentage(context, property, &mut after_first);
-                    command.arc_has_one_radius = vertical.is_none();
-                    let vertical = match vertical {
-                        Some(vertical) => {
-                            tokens = after_first;
-                            vertical
-                        }
-                        None => horizontal.clone(),
-                    };
-                    radii = Some(shape_point(horizontal, vertical));
-                } else if (is("cw") || is("ccw")) && sweep.is_none() {
+                if (is("cw") || is("ccw")) && sweep.is_none() {
                     sweep = Some(is("cw"));
                 } else if (is("large") || is("small")) && size.is_none() {
                     size = Some(is("large"));
@@ -1352,7 +1389,7 @@ fn parse_shape(context: &ParseContext, property: u16, arguments: &[ComponentValu
                 unit: crate::css::calc::canonical_unit_code(&crate::css::calc::ANGLE_UNIT_CANONICAL_RATIOS),
             });
             points.push(end_point);
-            points.push(radii?);
+            points.push(shape_point(horizontal, vertical));
             points.push(shape_point(rotation.clone(), rotation));
             commands.push(command);
         } else {
@@ -1361,17 +1398,11 @@ fn parse_shape(context: &ParseContext, property: u16, arguments: &[ComponentValu
     }
 
     Some(StyleValueData::BasicShape {
-        shape: OwnedBasicShapeData::new(BasicShapeData {
-            kind: 7,
-            v0: RetainedStyleValueData::none(),
-            v1: RetainedStyleValueData::none(),
-            v2: RetainedStyleValueData::none(),
-            v3: RetainedStyleValueData::none(),
-            v4: RetainedStyleValueData::none(),
+        shape: StyleValueBox::new(BasicShapeData {
             fill_rule,
             points: RetainedShapePointList::from_vec(points),
-            path: CssPath::none(),
             commands: ShapeCommands::from_vec(commands),
+            ..BasicShapeData::empty(7)
         }),
     })
 }
@@ -1474,7 +1505,27 @@ fn parse_border_shape(context: &ParseContext, property: u16, values: &[Component
     })
 }
 
+/// Whether `name` names a gradient function or image(), an image that needs no fetching.
+fn is_generated_image_function_name(name: &[u16]) -> bool {
+    super::images_gradients_parser::is_image_function_name(name)
+        && !equals_ascii_case_insensitive(name, b"image-set")
+        && !equals_ascii_case_insensitive(name, b"-webkit-image-set")
+}
+
 fn parse_shape_outside(context: &ParseContext, property: u16, values: &[ComponentValue]) -> Option<StyleValueData> {
+    // https://drafts.csswg.org/css-shapes-1/#shape-outside-property
+    // none | [ <basic-shape> || <shape-box> ] | <image>
+    // FIXME: Parse the images that need fetching, url() and image-set(), too.
+    if let [value] = values
+        .iter()
+        .filter(|value| !value.is_whitespace())
+        .collect::<Vec<_>>()
+        .as_slice()
+        && let Some((name, arguments)) = value.function()
+        && is_generated_image_function_name(name)
+    {
+        return super::images_gradients_parser::parse_generated_image(context, property, name, arguments);
+    }
     if let Some(value) = values
         .iter()
         .find(|value| !value.is_whitespace())
@@ -1919,6 +1970,31 @@ fn property_allows_anchor(property: u16) -> bool {
     )
 }
 
+fn parse_anchor_fallback(
+    context: &ParseContext,
+    property: u16,
+    tokens: &mut TokenStream<'_>,
+) -> Option<StyleValueData> {
+    tokens.discard_whitespace();
+    let fallback = if let Some(function) = parse_anchor_function(context, property, tokens.next_token())
+        .or_else(|| parse_anchor_size_function(context, property, tokens.next_token()))
+    {
+        tokens.discard_a_token();
+        function
+    } else {
+        parse_length_percentage_from_stream(
+            context,
+            property,
+            tokens,
+            NumericRange::INFINITE,
+            NumericRange::INFINITE,
+        )?
+    };
+    tokens.discard_whitespace();
+    (!tokens.has_next_token()).then_some(fallback)
+}
+
+// https://drafts.csswg.org/css-anchor-position-1/#funcdef-anchor
 pub(crate) fn parse_anchor_function(
     context: &ParseContext,
     property: u16,
@@ -1931,16 +2007,12 @@ pub(crate) fn parse_anchor_function(
     if !equals_ascii_case_insensitive(name, b"anchor") {
         return None;
     }
-    let arguments = arguments.split(ComponentValue::is_comma).collect::<Vec<_>>();
-    if arguments.is_empty() || arguments.len() > 2 {
-        return None;
-    }
-    let mut tokens = TokenStream::new(arguments[0]);
+    let mut tokens = TokenStream::new(arguments);
     let mut anchor_name = None;
     let mut side = None;
     for _ in 0..2 {
         tokens.discard_whitespace();
-        if !tokens.has_next_token() {
+        if !tokens.has_next_token() || tokens.next_token().is_comma() {
             break;
         }
         if let Some(parsed_name) = dashed_ident(context, tokens.next_token()) {
@@ -1954,55 +2026,30 @@ pub(crate) fn parse_anchor_function(
         if side.is_some() {
             break;
         }
-        if let Some(parsed_side) = anchor_side(tokens.next_token()) {
-            tokens.discard_a_token();
-            side = Some(parsed_side);
-            continue;
-        }
-        let parsed_side = parse_length_percentage_from_stream(
-            context,
-            property,
-            &mut tokens,
-            NumericRange::INFINITE,
-            NumericRange::INFINITE,
-        )?;
-        if matches!(parsed_side, StyleValueData::Length { .. }) {
+        let token = tokens.consume_a_token();
+        // INTEROP: All three engines allow anchor queries in the fallback but not in the
+        //          calculation of the side percentage, which must resolve before layout.
+        if contains_anchor_in_math_function(std::slice::from_ref(token), false) {
             return None;
         }
-        side = Some(parsed_side);
+        side = Some(anchor_side(token).or_else(|| {
+            parse_numeric_component(context, property, token, VALUE_TYPE_PERCENTAGE, NumericRange::INFINITE)
+        })?);
     }
+    let side = side?;
     tokens.discard_whitespace();
-    if tokens.has_next_token() {
-        return None;
-    }
-    let fallback = if arguments.len() == 2 {
-        let mut candidate = TokenStream::new(arguments[1]);
-        candidate.discard_whitespace();
-        let parsed = parse_anchor_function(context, property, candidate.next_token())
-            .inspect(|_| {
-                candidate.discard_a_token();
-            })
-            .or_else(|| {
-                parse_length_percentage_from_stream(
-                    context,
-                    property,
-                    &mut candidate,
-                    NumericRange::INFINITE,
-                    NumericRange::INFINITE,
-                )
-            })?;
-        candidate.discard_whitespace();
-        if candidate.has_next_token() {
+    let fallback = if tokens.has_next_token() {
+        if !tokens.consume_a_token().is_comma() {
             return None;
         }
-        Some(parsed)
+        Some(parse_anchor_fallback(context, property, &mut tokens)?)
     } else {
         None
     };
     Some(StyleValueData::Anchor(StyleValueBox::new(AnchorPayload {
         has_anchor_name: anchor_name.is_some(),
         anchor_name: anchor_name.unwrap_or_else(CssString::none),
-        anchor_side: retained(side?),
+        anchor_side: retained(side),
         fallback_value: fallback.map_or_else(RetainedStyleValueData::none, retained),
     })))
 }
@@ -2061,11 +2108,7 @@ pub(crate) fn parse_anchor_size_function(
     if !equals_ascii_case_insensitive(name, b"anchor-size") {
         return None;
     }
-    let arguments = arguments.split(ComponentValue::is_comma).collect::<Vec<_>>();
-    if arguments.is_empty() || arguments.len() > 2 {
-        return None;
-    }
-    let mut tokens = TokenStream::new(arguments[0]);
+    let mut tokens = TokenStream::new(arguments);
     let mut anchor_name = None;
     let mut anchor_size = None;
     for _ in 0..2 {
@@ -2090,43 +2133,14 @@ pub(crate) fn parse_anchor_size_function(
     }
     tokens.discard_whitespace();
     let has_name_or_size = anchor_name.is_some() || anchor_size.is_some();
-    let comma_present = arguments.len() == 2;
-    if comma_present && !has_name_or_size {
-        return None;
-    }
-    let fallback_values = if comma_present { arguments[1] } else { arguments[0] };
-    let fallback_start = if comma_present { 0 } else { tokens.current_index() };
-    let mut fallback_tokens = TokenStream::new(&fallback_values[fallback_start..]);
-    fallback_tokens.discard_whitespace();
-    if comma_present && !fallback_tokens.has_next_token() {
-        return None;
-    }
-    let fallback = if fallback_tokens.has_next_token() {
-        let mut candidate = fallback_tokens.clone();
-        let parsed = parse_anchor_size_function(context, property, candidate.next_token())
-            .inspect(|_| {
-                candidate.discard_a_token();
-            })
-            .or_else(|| {
-                parse_length_percentage_from_stream(
-                    context,
-                    property,
-                    &mut candidate,
-                    NumericRange::INFINITE,
-                    NumericRange::INFINITE,
-                )
-            })?;
-        candidate.discard_whitespace();
-        if candidate.has_next_token() {
+    let fallback = if tokens.has_next_token() {
+        if has_name_or_size && !tokens.consume_a_token().is_comma() {
             return None;
         }
-        Some(parsed)
+        Some(parse_anchor_fallback(context, property, &mut tokens)?)
     } else {
         None
     };
-    if fallback.is_some() && !comma_present && has_name_or_size {
-        return None;
-    }
     Some(StyleValueData::AnchorSize(StyleValueBox::new(AnchorSizePayload {
         has_anchor_name: anchor_name.is_some(),
         anchor_name: anchor_name.unwrap_or_else(CssString::none),
@@ -2167,13 +2181,15 @@ fn parse_fit_content(context: &ParseContext, property: u16, values: &[ComponentV
     if !equals_ascii_case_insensitive(name, b"fit-content") {
         return None;
     }
+    // https://drafts.csswg.org/css-sizing-4/#funcdef-width-fit-content
+    // fit-content(<length-percentage [0,∞]>)
     let mut tokens = TokenStream::new(arguments);
     let argument = parse_length_percentage_from_stream(
         context,
         property,
         &mut tokens,
-        NumericRange::INFINITE,
-        NumericRange::INFINITE,
+        NumericRange::NON_NEGATIVE,
+        NumericRange::NON_NEGATIVE,
     )?;
     tokens.discard_whitespace();
     if tokens.has_next_token() {
@@ -2357,6 +2373,7 @@ pub(crate) fn parse_geometry_property(
                 ["inset", "xywh", "rect", "circle", "ellipse", "polygon", "path", "shape"]
                     .iter()
                     .any(|expected| equals_ascii_case_insensitive(name, expected.as_bytes()))
+                    || is_generated_image_function_name(name)
             })
         });
         if !is_shape_outside_value {
@@ -2575,7 +2592,7 @@ mod tests {
             let ParseOutcome::Parsed(value) = parse_geometry(property_id::CLIP_PATH, source) else {
                 panic!("basic shape should parse: {source}");
             };
-            assert!(matches!(&*value, StyleValueData::BasicShape { shape } if shape.as_ref().kind == expected_kind));
+            assert!(matches!(&*value, StyleValueData::BasicShape { shape } if shape.kind == expected_kind));
         }
         assert!(matches!(
             parse_geometry(property_id::CLIP_PATH, "shape(from 0 0)"),
@@ -2585,7 +2602,13 @@ mod tests {
 
     #[test]
     fn parses_shape_outside_combinations() {
-        for source in ["none", "margin-box", "circle() border-box", "content-box inset(10px)"] {
+        for source in [
+            "none",
+            "margin-box",
+            "circle() border-box",
+            "content-box inset(10px)",
+            "linear-gradient(green, transparent)",
+        ] {
             assert!(
                 matches!(
                     parse_geometry(property_id::SHAPE_OUTSIDE, source),

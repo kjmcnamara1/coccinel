@@ -593,9 +593,9 @@ TEST_CASE(a_rewritten_url_needs_its_own_read_permission)
 
     auto origin = URL::Parser::basic_parse("https://b.test/"sv)->origin();
     Web::Fetch::Fetching::set_urls_readable_by_origin(origin, adopt_ref(*new ReadableURLs));
-    WebView::Application::settings().set_custom_content_blocker_filters("/page$removeparam=ref"_string);
+    WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":"/page$removeparam=ref"}})"sv);
     ScopeGuard clear_settings = [&] {
-        WebView::Application::settings().set_custom_content_blocker_filters({});
+        WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":""}})"sv);
         Web::Fetch::Fetching::set_urls_readable_by_origin(origin, nullptr);
     };
 
@@ -625,8 +625,8 @@ TEST_CASE(a_blocked_request_gets_no_client)
     Test::HeadlessTestEnvironment environment { "TestNavigationFetchBlocked"sv };
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
-    WebView::Application::settings().set_custom_content_blocker_filters("||blocked.test^"_string);
-    ScopeGuard clear_filters = [] { WebView::Application::settings().set_custom_content_blocker_filters({}); };
+    WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":"||blocked.test^"}})"sv);
+    ScopeGuard clear_filters = [] { WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":""}})"sv); };
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
@@ -658,8 +658,8 @@ TEST_CASE(a_request_under_a_site_without_content_blocking_is_not_filtered)
     Test::HeadlessTestEnvironment environment { "TestNavigationFetchUnblockedSite"sv };
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
-    WebView::Application::settings().set_custom_content_blocker_filters("||blocked.test^"_string);
-    ScopeGuard clear_filters = [] { WebView::Application::settings().set_custom_content_blocker_filters({}); };
+    WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":"||blocked.test^"}})"sv);
+    ScopeGuard clear_filters = [] { WebView::Application::settings().apply_changes(R"({"contentBlockers":{"customFilters":""}})"sv); };
 
     WebView::CanonicalTraversable traversable { { 1, 1 }, initial_history_entry() };
     (void)give_active_document(traversable, origin_of("http://a.test/"sv));
@@ -799,6 +799,54 @@ TEST_CASE(a_blob_url_is_fetched_from_the_sessions_store)
     EXPECT(!outcome->responses[0]->is_network_error());
     EXPECT_EQ(outcome->responses[0]->header_list()->get("Content-Type"sv), Optional<ByteString> { "text/plain"sv });
     EXPECT(clients.sites.is_empty());
+}
+
+TEST_CASE(the_hub_bounds_shared_worker_files_and_leaves_blobs_in_their_entries)
+{
+    Test::HeadlessTestEnvironment environment { "TestLocalSharedWorkerScripts"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto& session = WebView::Application::default_session();
+    WebView::CanonicalTraversable traversable { { 1, 1 }, initial_history_entry() };
+    auto origin = origin_of("http://a.test/"sv);
+    (void)give_active_document(traversable, origin);
+
+    auto fetch_script = [&](StringView url) {
+        auto request = Request::create();
+        request->set_url_list({ URL::Parser::basic_parse(url).release_value() });
+        request->set_destination(Request::Destination::SharedWorker);
+        request->set_origin(request->current_url().origin());
+        request->set_policy_container(Web::HTML::PolicyContainer::create());
+        request->set_referrer(Request::Referrer::NoReferrer);
+        request->set_reserved_client_snapshot(WebView::create_a_navigation_reserved_client(traversable, request->current_url()).context);
+        Clients clients;
+        auto loader = clients.loader(NetworkLoader::ContentBlocking::Disabled, MayReadLocalFile::Yes);
+        auto outcome = make_ref_counted<Outcome>();
+        auto fetch = WebView::fetch(session, move(request), loader, FetchController::ResponseBody::LeftAtSource, FetchController::ManualRedirects::NotProcessed, recording(outcome));
+        spin_until([&] { return outcome->responses.size() == 1; });
+        return outcome->responses[0];
+    };
+
+    Test::TemporaryDirectory directory { "TestLocalSharedWorkerScripts"sv };
+    auto path = directory.path().append("worker.js"sv).string();
+    for (auto size : { 1uz, WebView::maximum_worker_script_size + 1 }) {
+        auto file = TRY_OR_FAIL(Core::File::open(path, Core::File::OpenMode::Write));
+        TRY_OR_FAIL(file->truncate(size));
+        file->close();
+        auto file_response = fetch_script(ByteString::formatted("file://{}", path));
+        EXPECT_EQ(file_response->is_network_error(), size > WebView::maximum_worker_script_size);
+
+        auto data = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(size));
+        Web::FileAPI::SerializedBlobURLEntry entry {
+            .object = Web::FileAPI::SerializedBlobURLEntry::Blob { .token = 0, .type = "text/javascript"_string, .data = move(data) },
+            .origin = origin,
+            .environment_policy_container = {},
+        };
+        auto url = session.blob_url_store->add_an_entry(move(entry), origin, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+        auto blob_response = fetch_script(url.bytes_as_string_view());
+        EXPECT(!blob_response->is_network_error());
+        EXPECT(!blob_response->body().has_value());
+        EXPECT_EQ(blob_response->body_info().decoded_size, size);
+    }
 }
 
 TEST_CASE(a_fetch_cancelled_while_its_redirect_waits_stops_and_runs_no_hop)

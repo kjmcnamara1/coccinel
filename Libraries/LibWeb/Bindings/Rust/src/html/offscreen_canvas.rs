@@ -14,36 +14,36 @@ use std::rc::Rc;
 use ak::Utf16String;
 use libgfx_rust::IntSize;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::global_object::{dedicated_worker_global_scope_from_global_object, global_object_is_window};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::Canvas;
+use crate::canvas_2d::context::BackingStorage;
 use crate::canvas_2d::exports::create_offscreen_context;
 use crate::file_api::blob::Blob;
 use crate::html::canvas_bitmap::{
     CanvasBitmap, ReadIn, bitmap_size_for_dimensions, read_in_for_serialization, type_is_jpeg,
 };
+use crate::html::dedicated_worker_global_scope::DedicatedWorkerGlobalScope;
 use crate::html::html_canvas_element::{RenderingContextSettingsType, convert_rendering_context_options};
 use crate::html::image_bitmap::ImageBitmap;
+use crate::html::image_bitmap_rendering_context::ImageBitmapRenderingContext;
 use crate::html::offscreen_canvas_base::OffscreenRenderingContext;
 use crate::html::offscreen_canvas_rendering_context2d::OffscreenCanvasRenderingContext2D;
 use crate::web_gl::exports::create_context;
-use crate::web_gl::state::{ContextRef, WebGLVersion, drawing_buffer_dimension};
+use crate::web_gl::state::{ContextRef, WebGLVersion};
 
 unsafe extern "C" {
     /// Has the page of the settings object commit the frame of the OffscreenCanvas to its placeholder canvas element
-    /// in its next rendering update, if the global object of the settings object is one that commits frames. Returns
-    /// whether it will.
-    fn web_offscreen_canvas_enqueue_placeholder_commit(
-        settings_object: *mut c_void,
-        offscreen_canvas: *mut c_void,
-    ) -> bool;
+    /// in its next rendering update, which this requests if the global object of the settings object is a Window.
+    fn web_offscreen_canvas_enqueue_placeholder_commit(settings_object: *mut c_void, offscreen_canvas: *mut c_void);
     /// Commits the frame of the canvas with the source canvas id, if it has one, to the placeholder canvas that the
     /// link names, in the Compositor of the page of the settings object, after flushing the stream of the commands of
     /// 2D canvases if asked to.
@@ -71,20 +71,24 @@ unsafe extern "C" {
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#a-serialisation-of-the-bitmap-as-a-file
-/// What read_file returns for the bytes of the file, which it borrows from the encoder, and the MIME type of the file,
-/// or None if the serialization failed.
-pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8]) -> R>(
+/// Lends the encoded file and its MIME type to read_file, or returns None if the serialization failed.
+pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8], &'static str) -> R>(
     frame: &ImageFrameHandle,
     r#type: &Utf16String,
     quality: Option<f64>,
     read_file: F,
-) -> Option<(R, &'static str)> {
+) -> Option<R> {
     struct Receiver<R, F> {
+        mime_type: &'static str,
         read_file: Option<F>,
         result: Option<R>,
     }
 
-    unsafe extern "C" fn receive<R, F: FnOnce(&[u8]) -> R>(receiver: *mut c_void, data: *const u8, length: usize) {
+    unsafe extern "C" fn receive<R, F: FnOnce(&[u8], &'static str) -> R>(
+        receiver: *mut c_void,
+        data: *const u8,
+        length: usize,
+    ) {
         // SAFETY: The receiver is the one below, and the data is lent for the call.
         let (receiver, file) = unsafe {
             (
@@ -93,7 +97,7 @@ pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8]) -> R>(
             )
         };
         if let Some(read_file) = receiver.read_file.take() {
-            receiver.result = Some(read_file(file));
+            receiver.result = Some(read_file(file, receiver.mime_type));
         }
     }
 
@@ -115,6 +119,7 @@ pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8]) -> R>(
     let as_jpeg = type_is_jpeg(r#type);
 
     let mut receiver = Receiver {
+        mime_type: if as_jpeg { "image/jpeg" } else { "image/png" },
         read_file: Some(read_file),
         result: None,
     };
@@ -132,9 +137,7 @@ pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8]) -> R>(
     if !encoded {
         return None;
     }
-    receiver
-        .result
-        .map(|result| (result, if as_jpeg { "image/jpeg" } else { "image/png" }))
+    receiver.result
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#offscreenrenderingcontextid
@@ -167,6 +170,7 @@ pub(crate) struct PlaceholderLink {
 enum Context {
     TwoD(Ref<OffscreenCanvasRenderingContext2D>),
     WebGL(ContextRef),
+    BitmapRenderer(Ref<ImageBitmapRenderingContext>),
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#offscreencanvas
@@ -179,7 +183,7 @@ pub(crate) struct OffscreenCanvas {
     /// OffscreenCanvas that transferControlToOffscreen() returns, and the realm of the OffscreenCanvas otherwise.
     environment_realm: Gc<Realm>,
     /// The rendering context, which is the context mode of the OffscreenCanvas unless it is none or detached.
-    context: Cell<Option<Context>>,
+    context: RecordedCell<Option<Context>>,
     /// The dimensions of the bitmap.
     #[gc(untraced)]
     width: Cell<u64>,
@@ -205,16 +209,6 @@ impl Wrappable for OffscreenCanvas {
     }
 }
 
-impl GetTheParent for OffscreenCanvas {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
-fn invalid_state_error(message: &str) -> Exception {
-    Exception::Dom("InvalidStateError", Utf16String::from_utf8(message))
-}
-
 impl OffscreenCanvas {
     /// A new OffscreenCanvas of the realm with a bitmap of the dimensions, which renders with the settings object of
     /// the environment realm.
@@ -229,7 +223,7 @@ impl OffscreenCanvas {
             event_target: CppEventTarget::new(),
             realm,
             environment_realm,
-            context: Cell::new(None),
+            context: RecordedCell::new(None),
             width: Cell::new(width),
             height: Cell::new(height),
             placeholder_link: Cell::new(None),
@@ -276,16 +270,22 @@ impl OffscreenCanvas {
 
     /// The size of the bitmap, which is empty if it is too large to be a canvas.
     pub(crate) fn bitmap_size(&self) -> IntSize {
-        bitmap_size_for_dimensions(self.width.get(), self.height.get())
+        match self.valid_output_bitmap() {
+            Some(frame) => frame.map_or(IntSize::default(), |frame| frame.size()),
+            None => bitmap_size_for_dimensions(self.width.get(), self.height.get()),
+        }
     }
 
     pub(crate) fn has_zero_dimension(&self) -> bool {
-        self.width.get() == 0 || self.height.get() == 0
+        // NB: An OffscreenCanvas with a zero dimension has no pixels, even if its output bitmap has bitmap data.
+        self.width.get() == 0
+            || self.height.get() == 0
+            || self.valid_output_bitmap().is_some_and(|frame| frame.is_none())
     }
 
     fn throw_if_detached(&self) -> WebIdlResult<()> {
         if self.detached.get() {
-            return Err(invalid_state_error("OffscreenCanvas is detached"));
+            return Err(Exception::dom("InvalidStateError", "OffscreenCanvas is detached"));
         }
         Ok(())
     }
@@ -316,7 +316,8 @@ impl OffscreenCanvas {
         Ok(())
     }
 
-    /// Gives the context a new bitmap of the dimensions of the OffscreenCanvas, in its default state.
+    /// Gives the context a bitmap of the dimensions of the OffscreenCanvas, in its default state, unless its output bitmap
+    /// refers to transferred bitmap data.
     fn replace_bitmap(this: Ref<Self>) {
         let size = this.bitmap_size();
         match this.context.get() {
@@ -324,10 +325,10 @@ impl OffscreenCanvas {
                 context.set_size(size);
                 context.reset_to_default_state();
             }
-            Some(Context::WebGL(context)) => context.state().proxy.set_drawing_buffer_size(
-                drawing_buffer_dimension(size.width),
-                drawing_buffer_dimension(size.height),
-            ),
+            Some(Context::WebGL(context)) => context.state().resize_drawing_buffer(size),
+            // NB: A blank output bitmap has the dimensions that the OffscreenCanvas has when something reads it, and a valid
+            //     one keeps its bitmap data.
+            Some(Context::BitmapRenderer(_)) => {}
             None => return,
         }
         Self::did_change_canvas_content(this);
@@ -383,8 +384,22 @@ impl OffscreenCanvas {
                 this.context.set(Some(Context::WebGL(context)));
                 Context::WebGL(context)
             }
+            (None, OffscreenRenderingContextId::Bitmaprenderer) => {
+                // 1. Let context be the result of running the ImageBitmapRenderingContext creation algorithm given this
+                //    and settings.
+                let alpha = settings.bitmap_renderer_settings().alpha;
+                let context = allocate(vm, |defer_gc| {
+                    ImageBitmapRenderingContext::new(defer_gc, Canvas::Offscreen(*this), alpha)
+                });
+
+                // 2. Set this's rendering context to context and its context mode to bitmaprenderer.
+                this.context.set(Some(Context::BitmapRenderer(context)));
+
+                // 3. Return context.
+                Context::BitmapRenderer(context)
+            }
             (Some(context), _) => context,
-            (None, _) => return Ok(None),
+            (None, OffscreenRenderingContextId::Webgpu) => return Ok(None),
         };
         Ok(match (context, context_id) {
             (Context::TwoD(context), OffscreenRenderingContextId::_2d) => {
@@ -395,6 +410,9 @@ impl OffscreenCanvas {
             }
             (Context::WebGL(ContextRef::WebGL2(context)), OffscreenRenderingContextId::Webgl2) => {
                 Some(OffscreenRenderingContext::WebGL2RenderingContext(context))
+            }
+            (Context::BitmapRenderer(context), OffscreenRenderingContextId::Bitmaprenderer) => {
+                Some(OffscreenRenderingContext::ImageBitmapRenderingContext(context))
             }
             _ => None,
         })
@@ -408,11 +426,24 @@ impl OffscreenCanvas {
         }
     }
 
+    /// The frame of the output bitmap of an ImageBitmapRenderingContext in valid mode, which is None for an output bitmap
+    /// without bitmap data, or None if the OffscreenCanvas has no such output bitmap.
+    fn valid_output_bitmap(&self) -> Option<Option<ImageFrameHandle>> {
+        match self.context.get() {
+            Some(Context::BitmapRenderer(context)) => context.valid_output_bitmap(),
+            _ => None,
+        }
+    }
+
     /// https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-origin-clean
     pub(crate) fn is_origin_clean(&self) -> bool {
-        // NB: The texture uploads of a WebGL context throw a "SecurityError" DOMException for a source that is not
-        //     origin-clean, so its bitmap stays origin-clean.
-        self.context_2d().is_none_or(|context| context.origin_clean())
+        match self.context.get() {
+            Some(Context::TwoD(context)) => context.origin_clean(),
+            Some(Context::BitmapRenderer(context)) => context.origin_clean(),
+            // NB: The texture uploads of a WebGL context throw a "SecurityError" DOMException for a source that is not
+            //     origin-clean, so its bitmap stays origin-clean.
+            Some(Context::WebGL(_)) | None => true,
+        }
     }
 
     /// The id of the canvas that the 2D context of the OffscreenCanvas draws into, readied to be drawn, if it has one.
@@ -428,6 +459,7 @@ impl OffscreenCanvas {
         let bitmap = match &context {
             Some(Context::TwoD(context)) => CanvasBitmap::TwoD(context),
             Some(Context::WebGL(context)) => CanvasBitmap::WebGL(context.state()),
+            Some(Context::BitmapRenderer(context)) => CanvasBitmap::BitmapRenderer(context),
             None => CanvasBitmap::Nothing,
         };
         bitmap.read(self.bitmap_size(), read_in)
@@ -450,19 +482,17 @@ impl OffscreenCanvas {
         // 1. If the value of this's [[Detached]] internal slot is true, then return a promise rejected with an
         //    "InvalidStateError" DOMException.
         if self.detached.get() {
-            result.reject_with_exception(vm, invalid_state_error("OffscreenCanvas is detached"));
+            result.reject_with_exception(vm, Exception::dom("InvalidStateError", "OffscreenCanvas is detached"));
             return result;
         }
 
         // 2. If this's context mode is 2d and the rendering context's output bitmap's origin-clean flag is set to
         //    false, then return a promise rejected with a "SecurityError" DOMException.
+        // AD-HOC: The output bitmap of an ImageBitmapRenderingContext can be not origin-clean too.
         if !self.is_origin_clean() {
             result.reject_with_exception(
                 vm,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("OffscreenCanvas is not origin-clean"),
-                ),
+                Exception::dom("SecurityError", "OffscreenCanvas is not origin-clean"),
             );
             return result;
         }
@@ -472,16 +502,21 @@ impl OffscreenCanvas {
         if self.has_zero_dimension() {
             result.reject_with_exception(
                 vm,
-                Exception::Dom(
+                Exception::dom(
                     "IndexSizeError",
-                    Utf16String::from_utf8("OffscreenCanvas has invalid dimensions. The bitmap has no pixels"),
+                    "OffscreenCanvas has invalid dimensions. The bitmap has no pixels",
                 ),
             );
             return result;
         }
 
         // 4. Let bitmap be a copy of this's bitmap.
-        let bitmap = self.frame(read_in_for_serialization(&options.r#type));
+        // NB: Every type can carry the ICC profile of the output bitmap of an ImageBitmapRenderingContext.
+        let read_in = match self.context.get() {
+            Some(Context::BitmapRenderer(_)) => ReadIn::ColorSpaceOfContext,
+            _ => read_in_for_serialization(&options.r#type),
+        };
+        let bitmap = self.frame(read_in);
 
         // 5. Let result be a new promise object.
         // NB: See above.
@@ -500,7 +535,12 @@ impl OffscreenCanvas {
         deferred_invoke(vm, request, |vm, request| {
             // 1. Let file be a serialization of bitmap as a file, with options's type and quality if present.
             let file = request.bitmap.as_ref().and_then(|bitmap| {
-                serialize_bitmap(bitmap, &request.options.r#type, request.options.quality, <[u8]>::to_vec)
+                serialize_bitmap(
+                    bitmap,
+                    &request.options.r#type,
+                    request.options.quality,
+                    |bytes, mime_type| (bytes.to_vec(), mime_type),
+                )
             });
 
             // 2. Queue a global task on the canvas blob serialization task source given global to run these steps:
@@ -519,10 +559,7 @@ impl OffscreenCanvas {
                             // 1. If file is null, then reject result with an "EncodingError" DOMException.
                             None => blob_result.result.reject_with_exception(
                                 vm,
-                                Exception::Dom(
-                                    "EncodingError",
-                                    Utf16String::from_utf8("Failed to convert OffscreenCanvas to Blob"),
-                                ),
+                                Exception::dom("EncodingError", "Failed to convert OffscreenCanvas to Blob"),
                             ),
                             // 2. Otherwise, resolve result with a new Blob object, created in global's relevant
                             //    realm, representing file. [FILEAPI]
@@ -552,7 +589,7 @@ impl OffscreenCanvas {
         // 2. If this OffscreenCanvas object's context mode is set to none, then throw an "InvalidStateError"
         //    DOMException.
         let Some(context) = self.context.get() else {
-            return Err(invalid_state_error("OffscreenCanvas has no context"));
+            return Err(Exception::dom("InvalidStateError", "OffscreenCanvas has no context"));
         };
 
         // 3. Let image be a newly created ImageBitmap object that references the same underlying bitmap data as this
@@ -568,6 +605,7 @@ impl OffscreenCanvas {
         match context {
             Context::TwoD(context) => context.replace_bitmap_with_cleared_bitmap(),
             Context::WebGL(context) => context.state().proxy.clear_drawing_buffer(),
+            Context::BitmapRenderer(context) => context.replace_output_bitmap_with_cleared_bitmap(),
         }
 
         // 5. Return image.
@@ -582,10 +620,18 @@ impl OffscreenCanvas {
 
         // FIXME: Commit frames of OffscreenCanvases in shared and service workers.
         let settings_object = this.environment_settings_object();
-        // SAFETY: The settings object and the cell are live.
-        if unsafe { web_offscreen_canvas_enqueue_placeholder_commit(settings_object.as_ptr(), cell_into_abi(this)) } {
-            this.placeholder_commit_is_pending.set(true);
+        let global_object = settings_object.global_object();
+        let dedicated_worker = dedicated_worker_global_scope_from_global_object(global_object);
+        if dedicated_worker.is_none() && !global_object_is_window(global_object) {
+            return;
         }
+
+        // SAFETY: The settings object and the cell are live.
+        unsafe { web_offscreen_canvas_enqueue_placeholder_commit(settings_object.as_ptr(), cell_into_abi(this)) };
+        if let Some(dedicated_worker) = dedicated_worker {
+            DedicatedWorkerGlobalScope::schedule_rendering_update(dedicated_worker);
+        }
+        this.placeholder_commit_is_pending.set(true);
     }
 
     /// Commits the frame of the OffscreenCanvas to its placeholder canvas element.
@@ -595,7 +641,13 @@ impl OffscreenCanvas {
             return;
         };
 
-        let source_canvas_id = match self.context.get() {
+        let context = self.context.get();
+        // NB: The canvas has to exist until the Compositor is asked to copy it.
+        let canvas_showing_output_bitmap = match context {
+            Some(Context::BitmapRenderer(context)) => context.canvas_showing_output_bitmap(),
+            _ => None,
+        };
+        let source_canvas_id = match context {
             Some(Context::TwoD(context)) => {
                 context.ensure_backing_storage();
                 context.prepare_for_compositing();
@@ -611,21 +663,29 @@ impl OffscreenCanvas {
                     state.proxy.canvas_id()
                 }
             }
+            Some(Context::BitmapRenderer(_)) => canvas_showing_output_bitmap
+                .as_ref()
+                .and_then(BackingStorage::canvas_id)
+                .map(|canvas_id| canvas_id.0),
             None => None,
         };
 
         let clamp_dimension = |dimension: u64| i32::try_from(dimension).unwrap_or(i32::MAX);
+        let (width, height) = match self.valid_output_bitmap().flatten() {
+            Some(frame) => (frame.width(), frame.height()),
+            None => (clamp_dimension(self.width.get()), clamp_dimension(self.height.get())),
+        };
         let settings_object = self.environment_settings_object();
         // SAFETY: The settings object is live.
         unsafe {
             web_offscreen_canvas_commit_to_placeholder_canvas(
                 settings_object.as_ptr(),
                 link,
-                matches!(self.context.get(), Some(Context::TwoD(_))),
+                matches!(context, Some(Context::TwoD(_) | Context::BitmapRenderer(_))),
                 source_canvas_id.is_some(),
                 source_canvas_id.unwrap_or(0),
-                clamp_dimension(self.width.get()),
-                clamp_dimension(self.height.get()),
+                width,
+                height,
                 self.is_origin_clean(),
             );
         }
@@ -678,7 +738,8 @@ impl Transferable for OffscreenCanvas {
     ) -> WebIdlResult<()> {
         // 1. If value's context mode is not equal to none, then throw an "InvalidStateError" DOMException.
         if this.context.get().is_some() {
-            return Err(invalid_state_error(
+            return Err(Exception::dom(
+                "InvalidStateError",
                 "Cannot transfer an OffscreenCanvas that has a rendering context",
             ));
         }

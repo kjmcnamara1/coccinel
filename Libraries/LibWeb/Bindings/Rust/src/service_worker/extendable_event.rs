@@ -9,7 +9,7 @@
 use core::cell::Cell;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Vm};
+use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Vm};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::{WebIdlPromise, queue_a_microtask};
@@ -64,13 +64,8 @@ impl ExtendableEvent {
         }
     }
 
-    pub(crate) fn create(
-        vm: &Vm,
-        realm: Gc<Realm>,
-        event_type: &Utf16String,
-        event_init: &ExtendableEventInit,
-    ) -> Ref<Self> {
-        let event = Event::new::<Self>(realm, event_type, &event_init.parent);
+    pub(crate) fn create(vm: &Vm, event_type: &Utf16String, event_init: &ExtendableEventInit) -> Ref<Self> {
+        let event = Event::new::<Self>(event_type, &event_init.parent);
         allocate(vm, |_| Self::new(event))
     }
 
@@ -80,7 +75,7 @@ impl ExtendableEvent {
         r#type: Utf16String,
         event_init_dict: ExtendableEventInit,
     ) -> WebIdlResult<Ref<Self>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, &event_init_dict))
+        Ok(Self::create(cx.vm(), &r#type, &event_init_dict))
     }
 
     // https://w3c.github.io/ServiceWorker/#extendableevent-active
@@ -139,9 +134,9 @@ impl ExtendableEvent {
 pub(crate) fn add_lifetime_promise(vm: &Vm, event: Ref<ExtendableEvent>, promise: StoredPromise) -> WebIdlResult<()> {
     // 1. If event's isTrusted attribute is false, throw an "InvalidStateError" DOMException.
     if !event.event.core().is_trusted() {
-        return Err(Exception::Dom(
+        return Err(Exception::dom(
             "InvalidStateError",
-            Utf16String::from_utf8("waitUntil() was called on an event that the user agent did not dispatch"),
+            "waitUntil() was called on an event that the user agent did not dispatch",
         ));
     }
 
@@ -149,9 +144,9 @@ pub(crate) fn add_lifetime_promise(vm: &Vm, event: Ref<ExtendableEvent>, promise
     // NOTE: If no lifetime extension promise has been added in the task that called the event handlers, calling
     //       waitUntil() in subsequent asynchronous tasks will throw.
     if !event.is_active() {
-        return Err(Exception::Dom(
+        return Err(Exception::dom(
             "InvalidStateError",
-            Utf16String::from_utf8("waitUntil() was called on an event that is no longer active"),
+            "waitUntil() was called on an event that is no longer active",
         ));
     }
 

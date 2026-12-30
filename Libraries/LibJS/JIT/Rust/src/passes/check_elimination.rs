@@ -10,9 +10,9 @@
 //! every node, what is known about values (see `Facts`): what kinds of value
 //! they may be, which shapes and elements kinds objects may have, which
 //! prototype chains are valid, which values passed which value checks, and
-//! what named properties, bindings, element counts and elements hold. Loop
-//! headers start optimistically with what holds on entry and are revisited
-//! until the facts along the back edges stop changing.
+//! what named properties, bindings, element counts, elements and entries of
+//! maps hold. Loop headers start optimistically with what holds on entry and
+//! are revisited until the facts along the back edges stop changing.
 //!
 //! Branches on the kind of a value tell their targets what it is, and
 //! become jumps where what is known decides them. So do branches on values
@@ -42,6 +42,7 @@ use core::ops::ControlFlow;
 use super::edit;
 use super::edit::Replacements;
 use super::facts::BranchKey;
+use super::facts::BranchKeys;
 use super::facts::ElementCount;
 use super::facts::Established;
 use super::facts::Facts;
@@ -58,8 +59,10 @@ use crate::ir::Graph;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::ShapeCheck;
+use crate::ir::TypedArrayElement;
 use crate::ir::value;
 use crate::snapshot::CellId;
+use crate::snapshot::Intrinsic;
 use ak::Zone;
 use ak::ZoneBitSet;
 use ak::ZoneVec;
@@ -76,6 +79,8 @@ struct Decisions<'w> {
     stable_shapes: ZoneVec<'w, CellId>,
     /// The cases of the shape switch being visited that can match.
     possible: ZoneVec<'w, (ShapeCheck, BlockId)>,
+    /// The numbers that the facts name branch keys by. They last from one visit to the next, as facts do.
+    branch_keys: BranchKeys<'w>,
 }
 
 /// Facts flowing along edges, each with the block the edge leads to.
@@ -204,6 +209,7 @@ pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
         assumptions: ZoneVec::new_in(work),
         stable_shapes: ZoneVec::new_in(work),
         possible: ZoneVec::new_in(work),
+        branch_keys: BranchKeys::new_in(work),
     };
     let mut round = Round::new(graph, &mut decisions, work);
     // NB: The facts of each block copy lists of the facts before it, which a zone takes back only all at once. So
@@ -613,7 +619,7 @@ fn visit_value_branch<'f>(
     let Some(key) = BranchKey::of(graph, condition, inputs) else {
         return Some(facts);
     };
-    let mut passed = match facts.split_on_branch(key) {
+    let mut passed = match facts.split_on_branch(decisions.branch_keys.id(key)) {
         ControlFlow::Break(holds) => {
             let target = if holds { if_true } else { if_false };
             decisions.controls.push((control, NewControl::Jump { target }));
@@ -645,13 +651,13 @@ fn visit_value_branch<'f>(
 /// (or shape) the node accesses, and nothing else.
 fn accesses_properties(op: &Op, index: usize) -> bool {
     match op {
-        Op::CheckObject | Op::CellAddress | Op::InitializeNamed { .. } => index == 0,
+        Op::CheckObject | Op::CellAddress => index == 0,
         Op::CheckShape { .. }
         | Op::ShapeSwitch { .. }
         | Op::LoadNamed { .. }
         | Op::CheckAccessorFunction { .. }
         | Op::LoadAccessorFunction { .. } => true,
-        Op::StoreNamed { .. } | Op::AddNamed { .. } => index != 1,
+        Op::InitializeNamed { .. } | Op::StoreNamed { .. } | Op::AddNamed { .. } => index != 1,
         _ => false,
     }
 }
@@ -747,10 +753,11 @@ fn visit_node(graph: &mut Graph, node_id: NodeId, facts: &mut Facts, decisions: 
                 || facts.is_checked_value(value, expected) && can_remove_check(facts, value, Some(Established::Value));
             if !remove {
                 facts.set_checked_value(value, expected);
-                // A checked load of a property or a global binding makes it
-                // known to hold the constant.
-                if let Some(location @ (Location::Named { .. } | Location::GlobalBinding { .. })) =
-                    loaded_location(graph, decisions, value)
+                // A checked load of a property or a binding makes it known
+                // to hold the constant.
+                if let Some(
+                    location @ (Location::Named { .. } | Location::GlobalBinding { .. } | Location::Binding { .. }),
+                ) = accessed_location(graph, decisions, value)
                     && facts.contents(location) == Some(value)
                 {
                     let constant = graph.constant(expected);
@@ -768,8 +775,11 @@ fn visit_node(graph: &mut Graph, node_id: NodeId, facts: &mut Facts, decisions: 
         | Op::LoadTypedArrayLength
         | Op::LoadTypedArrayDataOffset
         | Op::LoadDateValue
-        | Op::LoadElementAt { .. } => {
-            let location = loaded_location(graph, decisions, node_id).expect("loads load a location");
+        | Op::LoadElementAt { .. }
+        | Op::CallIntrinsic {
+            intrinsic: Intrinsic::MapLookup | Intrinsic::WeakMapLookup,
+        } => {
+            let location = accessed_location(graph, decisions, node_id).expect("loads load a location");
             remove = reuse_contents(facts, location, node_id, decisions);
         }
         Op::AssumeValid => {
@@ -789,11 +799,19 @@ fn visit_node(graph: &mut Graph, node_id: NodeId, facts: &mut Facts, decisions: 
             };
             facts.set_contents(location, input(1));
         }
-        Op::StoreNamed { offset, .. } => {
-            let (object, value) = (input(0), input(1));
-            facts.forget_named_properties_at(offset);
-            facts.set_contents(Location::Named { object, offset }, value);
+        // A store clobbers other possibly aliasing elements. Remember the
+        // new value only if a load returns it without any conversion.
+        Op::StoreElementAt {
+            kind:
+                ElementsKind::Packed
+                | ElementsKind::Holey
+                | ElementsKind::TypedArray(TypedArrayElement::Int32 | TypedArrayElement::Float64),
+        } => {
+            facts.apply(&node.op.properties(), &graph.stable_shapes);
+            let location = accessed_location(graph, decisions, node_id).expect("element stores have a location");
+            facts.set_contents(location, input(2));
         }
+        Op::StoreNamed { offset, .. } => facts.store_named(input(0), offset, input(1)),
         Op::AddNamed { offset, shape, .. } => {
             // NB: Values known to have the old shape may be the object, which
             //     has the new one now. No object had the new property before.
@@ -874,12 +892,7 @@ fn visit_node(graph: &mut Graph, node_id: NodeId, facts: &mut Facts, decisions: 
                 facts.set_anchor(node_id, Established::ElementsKind, node_id);
             }
         }
-        Op::CheckAppendableArray | Op::CheckArray => {
-            // It exits for anything but arrays.
-            facts.set_object(checked_input());
-        }
-        Op::CheckDate => {
-            // It exits for anything but Date objects.
+        Op::CheckAppendableArray | Op::CheckArray | Op::CheckDate | Op::CheckTypedArray => {
             facts.set_object(checked_input());
         }
         ref op => {
@@ -928,22 +941,11 @@ fn set_anchors(op: &Op, node: NodeId, value: NodeId, facts: &mut Facts) {
 
 /// Whether a value that passed a node with `op`, or that it made, is an object.
 fn establishes_object(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::CheckObject
-            | Op::CheckElements { .. }
-            | Op::CheckAppendableArray
-            | Op::CheckArray
-            | Op::CheckDate
-            | Op::AllocateObject { .. }
-            | Op::AllocateFunction { .. }
-            | Op::AllocateArray { .. }
-            | Op::SliceArguments
-            | Op::Refine {
-                condition: BranchCondition::Object | BranchCondition::ElementsKind(_),
-                holds: true,
-            }
-    )
+    op.checks_object()
+        || matches!(
+            op,
+            Op::AllocateObject { .. } | Op::AllocateFunction { .. } | Op::AllocateArray { .. } | Op::SliceArguments
+        )
 }
 
 /// Whether what passed a node with `op` passes the check (or the refinement) `test` of the same value too.
@@ -1074,10 +1076,9 @@ fn established_value(
     (covers_input && count < REFINEMENT_LIMIT).then_some(anchored)
 }
 
-/// The location the load `load` reads, which facts may know the contents
-/// of.
-fn loaded_location(graph: &Graph, decisions: &Decisions, load: NodeId) -> Option<Location> {
-    let node = graph.node(load);
+/// The location a load reads or an element store writes.
+fn accessed_location(graph: &Graph, decisions: &Decisions, access: NodeId) -> Option<Location> {
+    let node = graph.node(access);
     let input = |index: usize| decisions.value(graph, node.inputs[index]);
     Some(match node.op {
         Op::LoadNamed { offset, .. } => Location::Named {
@@ -1094,13 +1095,20 @@ fn loaded_location(graph: &Graph, decisions: &Decisions, load: NodeId) -> Option
             environment: input(0),
             index,
         },
-        Op::LoadElementAt { kind } => Location::Element {
+        Op::LoadElementAt { kind } | Op::StoreElementAt { kind } => Location::Element {
             storage: storage_object(graph, decisions, input(0)),
             index: index_value(graph, decisions, input(1)),
             kind,
         },
         Op::LoadDateValue => Location::DateValue {
             object: storage_object(graph, decisions, input(0)),
+        },
+        Op::CallIntrinsic {
+            intrinsic: intrinsic @ (Intrinsic::MapLookup | Intrinsic::WeakMapLookup),
+        } => Location::CollectionEntry {
+            collection: input(0),
+            key: input(1),
+            weak: intrinsic == Intrinsic::WeakMapLookup,
         },
         ref op => {
             let count = ElementCount::loaded_by(op);
@@ -1132,8 +1140,8 @@ fn index_value(graph: &Graph, decisions: &Decisions, index: NodeId) -> NodeId {
 fn storage_object(graph: &Graph, decisions: &Decisions, address: NodeId) -> NodeId {
     // NB: Before value numbering, an object may have several addresses,
     //     and every access of a typed array computes its data address.
-    //     Writes of element counts, which change the storage offset, forget
-    //     the elements of every storage.
+    //     Writes that change the storage offset of a typed array, or how
+    //     objects store their elements, forget the elements of every storage.
     let node = graph.node(address);
     match node.op {
         Op::CellAddress => decisions.value(graph, node.inputs[0]),

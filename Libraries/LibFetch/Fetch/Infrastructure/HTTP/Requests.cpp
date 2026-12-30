@@ -382,26 +382,6 @@ void Request::append_to_navigation_timing_allow_values_list(Response const& resp
     m_navigation_timing_allow_values_list.append(tao_values.release_value());
 }
 
-// https://fetch.spec.whatwg.org/#concept-request-add-range-header
-void Request::add_range_header(u64 first, Optional<u64> const& last)
-{
-    // To add a range header to a request request, with an integer first, and an optional integer last, run these steps:
-
-    // 1. Assert: last is not given, or first is less than or equal to last.
-    VERIFY(!last.has_value() || first <= last.value());
-
-    // 2. Let rangeValue be `bytes=`.
-    // 3. Serialize and isomorphic encode first, and append the result to rangeValue.
-    // 4. Append 0x2D (-) to rangeValue.
-    // 5. If last is given, then serialize and isomorphic encode it, and append the result to rangeValue.
-    auto range_value = last.has_value()
-        ? ByteString::formatted("bytes={}-{}", first, *last)
-        : ByteString::formatted("bytes={}-", first);
-
-    // 6. Append (`Range`, rangeValue) to request’s header list.
-    m_header_list->append({ "Range"sv, move(range_value) });
-}
-
 // https://fetch.spec.whatwg.org/#append-a-request-origin-header
 void Request::add_origin_header()
 {
@@ -532,69 +512,6 @@ StringView request_destination_to_string(Request::Destination destination)
         return "xslt"sv;
     }
     VERIFY_NOT_REACHED();
-}
-
-static Optional<Request::Destination> translate_potential_destination_impl(auto potential_destination)
-{
-    // 1. If potentialDestination is "fetch", then return the empty string.
-    if (potential_destination == "fetch"sv)
-        return {};
-
-    // 2. Assert: potentialDestination is a destination.
-    // 3. Return potentialDestination.
-    if (potential_destination == "audio"sv)
-        return Request::Destination::Audio;
-    if (potential_destination == "audioworklet"sv)
-        return Request::Destination::AudioWorklet;
-    if (potential_destination == "document"sv)
-        return Request::Destination::Document;
-    if (potential_destination == "embed"sv)
-        return Request::Destination::Embed;
-    if (potential_destination == "font"sv)
-        return Request::Destination::Font;
-    if (potential_destination == "frame"sv)
-        return Request::Destination::Frame;
-    if (potential_destination == "iframe"sv)
-        return Request::Destination::IFrame;
-    if (potential_destination == "image"sv)
-        return Request::Destination::Image;
-    if (potential_destination == "json"sv)
-        return Request::Destination::JSON;
-    if (potential_destination == "manifest"sv)
-        return Request::Destination::Manifest;
-    if (potential_destination == "object"sv)
-        return Request::Destination::Object;
-    if (potential_destination == "paintworklet"sv)
-        return Request::Destination::PaintWorklet;
-    if (potential_destination == "report"sv)
-        return Request::Destination::Report;
-    if (potential_destination == "script"sv)
-        return Request::Destination::Script;
-    if (potential_destination == "serviceworker"sv)
-        return Request::Destination::ServiceWorker;
-    if (potential_destination == "sharedworker"sv)
-        return Request::Destination::SharedWorker;
-    if (potential_destination == "style"sv)
-        return Request::Destination::Style;
-    if (potential_destination == "text"sv)
-        return Request::Destination::Text;
-    if (potential_destination == "track"sv)
-        return Request::Destination::Track;
-    if (potential_destination == "video"sv)
-        return Request::Destination::Video;
-    if (potential_destination == "webidentity"sv)
-        return Request::Destination::WebIdentity;
-    if (potential_destination == "worker"sv)
-        return Request::Destination::Worker;
-    if (potential_destination == "xslt"sv)
-        return Request::Destination::XSLT;
-    VERIFY_NOT_REACHED();
-}
-
-// https://fetch.spec.whatwg.org/#concept-potential-destination-translate
-Optional<Request::Destination> translate_potential_destination(Utf16View potential_destination)
-{
-    return translate_potential_destination_impl(potential_destination);
 }
 
 // https://fetch.spec.whatwg.org/#request-destination-script-like

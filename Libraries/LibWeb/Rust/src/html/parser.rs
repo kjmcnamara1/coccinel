@@ -121,6 +121,7 @@ use crate::html::form_owner::is_listed;
 use crate::html::fragment_fast_path;
 use crate::html::fragment_fast_path::newline_then_spaces_length;
 use crate::html::fragment_fast_path::newline_then_spaces_string;
+use crate::html::fragment_scrolling::schedule_text_fragment_search_after_parser_progress;
 use crate::html::html_element::the_html_element;
 use crate::html::link;
 use crate::html::presentational_hints::attribute;
@@ -131,6 +132,7 @@ use crate::html::sanitizer_configuration::SanitizerConfiguration;
 use crate::html::sanitizer_configuration::sanitizer_action_for_element_name;
 use crate::html::sanitizer_configuration::sanitizer_config_allows_attribute;
 use crate::html::sanitizer_configuration::sanitizer_config_allows_comments;
+use crate::html::sanitizer_configuration::sanitizer_config_allows_processing_instruction_target;
 use crate::html::script;
 use crate::html::script::with_parser_changing_children;
 use crate::html::speculative_html_parser::SpeculativeHtmlParser;
@@ -171,15 +173,11 @@ pub enum EncodingConfidence {
 }
 
 unsafe extern "C" {
-    /// Lets `document` know that its parser made progress.
-    fn web_html_parser_did_run(document: &NodeCell);
     fn web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
     fn web_html_parser_perform_pre_progress_microtask_checkpoint();
     /// Runs rust_html_parser_run_resume_check() for the parser from a deferred invocation.
     #[expect(improper_ctypes, reason = "C++ holds the parser opaque, by pointer")]
     fn web_html_parser_defer_resume_check(parser: &HtmlParser);
-    #[cfg(not(test))]
-    fn web_html_parser_set_document_encoding(document: &NodeCell, encoding_name: ak::Span<'_, u8>);
     /// Records `source`, the raw word of a live string, as the source of `document`.
     fn web_html_parser_set_document_source(document: &NodeCell, source: usize);
 
@@ -194,8 +192,6 @@ unsafe extern "C" {
     // of elements.
     /// Sets up the C++ state of `element`, a media element that the parser just created.
     fn web_html_parser_did_create_media_element(element: &NodeCell);
-    /// Records that the token of `element`, which the parser made from it, had a duplicate attribute.
-    fn web_html_parser_set_had_duplicate_attribute(element: &NodeCell);
 }
 
 /// What the functions of DOCUMENT_TREE_HOST know of the run of tree construction that calls them.
@@ -592,14 +588,12 @@ fn create_an_element_for_the_token(host: &mut HostParser<'_>, token: ElementForT
         if parser.scripting_mode != ParserScriptingMode::Fragment {
             script::set_force_async(main_thread, element, false);
         }
+        if had_duplicate_attribute {
+            script::set_had_duplicate_attribute_during_tokenization(main_thread, element);
+        }
         if parser.parsing_fragment && parser.scripting_mode != ParserScriptingMode::Fragment {
             script::set_already_started(main_thread, element, true);
         }
-    }
-
-    if had_duplicate_attribute {
-        // SAFETY: The element is live.
-        unsafe { web_html_parser_set_had_duplicate_attribute(element.cell()) };
     }
 
     // FIXME: 20. If element has an xmlns attribute in the XMLNS namespace whose value is not exactly the same as the
@@ -754,6 +748,16 @@ fn create_comment(host: &mut HostParser<'_>, data: Utf16View<'_>) -> TreeNode {
         main_thread,
         parser.document(),
         data.into(),
+    ))
+}
+
+fn create_processing_instruction(host: &mut HostParser<'_>, target: Utf16View<'_>, data: Utf16View<'_>) -> TreeNode {
+    let (parser, main_thread) = ParserRun::of_mut(host);
+    tree_node(node_objects::create_processing_instruction(
+        main_thread,
+        parser.document(),
+        data.into(),
+        fly_string_from_view(target),
     ))
 }
 
@@ -1050,6 +1054,17 @@ fn sanitizer_action(host: &HostParser<'_>, element: TreeNode) -> TreeSanitizerAc
     }
 }
 
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#sanitizer-config-allows-processing-instruction-target
+// NB: This is for the parser's parser sanitizer configuration, which must not be null.
+fn sanitizer_allows_processing_instruction_target(host: &HostParser<'_>, target: Utf16View<'_>) -> bool {
+    let sanitizer_config = ParserRun::of(host)
+        .parser
+        .sanitizer_configuration
+        .get()
+        .expect("a parser sanitizer configuration");
+    sanitizer_config_allows_processing_instruction_target(&target.into(), sanitizer_config)
+}
+
 fn set_script_source_line(host: &mut HostParser<'_>, element: TreeNode, source_line_number: usize) {
     let element = node_of(element);
     if script::is_script_element_class(element.class_id()) {
@@ -1103,6 +1118,7 @@ static DOCUMENT_TREE_HOST: TreeHost = TreeHost {
     parse_errors_enabled,
     create_document_type,
     create_comment,
+    create_processing_instruction,
     insert_text,
     add_missing_attribute,
     remove_node,
@@ -1122,6 +1138,7 @@ static DOCUMENT_TREE_HOST: TreeHost = TreeHost {
     set_template_content,
     is_shadow_host,
     sanitizer_action,
+    sanitizer_allows_processing_instruction_target,
     child_at_index,
     declarative_shadow_root_attributes,
     set_script_text_from_parser,
@@ -1196,6 +1213,7 @@ pub struct HtmlParser {
     script_nesting_level: Cell<usize>,
     /// https://html.spec.whatwg.org/multipage/parsing.html#concept-encoding-confidence
     encoding_confidence: Cell<EncodingConfidence>,
+    has_inserted_input: Cell<bool>,
     /// Whether "the end" runs for the parser once it stops parsing.
     run_the_end_when_parsing_stops: Cell<bool>,
     /// The incremental document parser that feeds the parser the response body of its document, if one does.
@@ -1325,6 +1343,7 @@ impl HtmlParser {
             streaming_body_is_exhausted: Cell::new(false),
             script_nesting_level: Cell::new(0),
             encoding_confidence: Cell::new(encoding_confidence),
+            has_inserted_input: Cell::new(false),
             run_the_end_when_parsing_stops: Cell::new(false),
             #[cfg(not(test))]
             owner: Cell::new(None),
@@ -1405,6 +1424,11 @@ impl HtmlParser {
 
     /// Inserts `input` into the input stream of the parser just before the insertion point.
     pub(crate) fn insert_input_at_insertion_point(&self, input: Utf16View<'_>) {
+        // INTEROP: document.write() can insert all or part of a meta tag. Browsers keep the encoding
+        //          selected from the response bytes even when the inserted markup declares another one.
+        if !input.is_empty() {
+            self.has_inserted_input.set(true);
+        }
         self.with_tokenizer(|tokenizer| tokenizer.insert_input_at_insertion_point(input));
     }
 
@@ -1469,6 +1493,24 @@ impl HtmlParser {
         self.speculative_html_parser.set(Some(speculative_parser));
     }
 
+    /// Has the speculative HTML parser go on with input that arrived after it reached the end of what there was, while a
+    /// script still blocks this parser.
+    /// NB: In the spec, the speculative HTML parser runs in parallel for as long as the parser is blocked, so it sees such
+    ///     input as it arrives.
+    #[cfg(not(test))]
+    pub(crate) fn continue_the_speculative_html_parser(&self) {
+        // NB: While a script runs, whatever ran it starts the speculative HTML parser if the parser stays blocked.
+        if !self.parser_pause_flag.get()
+            || !self.has_active_speculative_html_parser.get()
+            || self.script_nesting_level.get() != 0
+            || self.aborted.get()
+            || self.stop_parsing.get()
+        {
+            return;
+        }
+        self.start_the_speculative_html_parser();
+    }
+
     /// https://html.spec.whatwg.org/multipage/parsing.html#stop-the-speculative-html-parser
     pub(crate) fn stop_the_speculative_html_parser(&self) {
         // 1. Let speculativeParser be parser's active speculative HTML parser.
@@ -1499,6 +1541,10 @@ impl HtmlParser {
     /// https://html.spec.whatwg.org/multipage/parsing.html#parser-pause-flag
     pub(crate) fn is_paused(&self) -> bool {
         self.parser_pause_flag.get()
+    }
+
+    pub(crate) fn can_change_encoding_from_meta(&self) -> bool {
+        self.encoding_confidence.get() == EncodingConfidence::Tentative && !self.has_inserted_input.get()
     }
 
     #[cfg(not(test))]
@@ -1651,8 +1697,7 @@ impl HtmlParser {
         }
 
         if self.document().document_core().parser() == Some(NonNull::from(self)) {
-            // SAFETY: The document is live.
-            unsafe { web_html_parser_did_run(self.document().cell()) };
+            schedule_text_fragment_search_after_parser_progress(&mut run.main_thread, self.document());
         }
     }
 
@@ -1985,7 +2030,7 @@ impl HtmlParser {
         }
 
         // NB: Both steps below require tentative confidence.
-        if self.encoding_confidence.get() != EncodingConfidence::Tentative {
+        if !self.can_change_encoding_from_meta() {
             return;
         }
 
@@ -1997,21 +2042,26 @@ impl HtmlParser {
 
             // 1. If the element has a charset attribute, and getting an encoding from its value results in an encoding,
             //    and the confidence is currently tentative, then change the encoding to the resulting encoding.
-            let charset_encoding = attribute(element, ak::fly_string_raw!("charset"))
-                .and_then(|charset| standardized_encoding(&label_bytes(charset.units())));
-            // 2. Otherwise, if the element has an http-equiv attribute whose value is an ASCII case-insensitive match
-            //    for "Content-Type", and the element has a content attribute, and applying the algorithm for extracting
-            //    a character encoding from a meta element to that attribute's value returns an encoding, and the
-            //    confidence is currently tentative, then change the encoding to the extracted encoding.
-            charset_encoding.or_else(|| {
-                let http_equiv = attribute_in_no_namespace(element, ak::fly_string_raw!("http-equiv"))?;
+            // INTEROP: A charset attribute takes precedence over http-equiv even when its label is invalid.
+            if let Some(charset) = attribute(element, ak::fly_string_raw!("charset")) {
+                standardized_encoding(&label_bytes(charset.units()))
+            } else {
+                // 2. Otherwise, if the element has an http-equiv attribute whose value is an ASCII case-insensitive match
+                //    for "Content-Type", and the element has a content attribute, and applying the algorithm for extracting
+                //    a character encoding from a meta element to that attribute's value returns an encoding, and the
+                //    confidence is currently tentative, then change the encoding to the extracted encoding.
+                let Some(http_equiv) = attribute_in_no_namespace(element, ak::fly_string_raw!("http-equiv")) else {
+                    return;
+                };
                 if !http_equiv.units().eq_ignore_ascii_case("content-type") {
-                    return None;
+                    return;
                 }
-                let content = attribute(element, ak::fly_string_raw!("content"))?;
+                let Some(content) = attribute(element, ak::fly_string_raw!("content")) else {
+                    return;
+                };
                 let content = String::from_utf16_lossy(&code_units(content.units()).collect::<Vec<u16>>());
                 extract_character_encoding_from_meta_element(content.as_bytes())
-            })
+            }
         };
         if let Some(new_encoding) = new_encoding {
             self.change_the_encoding(new_encoding);
@@ -2166,17 +2216,10 @@ pub(crate) fn active_parser(document: NodeRef) -> Option<NonNull<HtmlParser>> {
     })
 }
 
-/// https://html.spec.whatwg.org/multipage/dom.html#active-parser
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_active_parser(document: EntryNode<'_>) -> Option<NonNull<HtmlParser>> {
-    let (_, document) = document.enter();
-    active_parser(document)
-}
-
-#[cfg(not(test))]
 pub(crate) fn set_document_encoding(document: NodeRef, encoding: &str) {
-    // SAFETY: The document is live, and C++ copies the name.
-    unsafe { web_html_parser_set_document_encoding(document.cell(), ak::Span::new(encoding.as_bytes())) };
+    document
+        .document_core()
+        .set_encoding(ak::Utf16String::from_ascii(encoding.as_bytes()));
 }
 
 pub(crate) fn set_document_source(document: NodeRef, source: &ak::Utf16String) {

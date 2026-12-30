@@ -14,7 +14,6 @@
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/Parser/ParserScriptingMode.h>
-#include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
 namespace Web::HTML {
@@ -39,8 +38,6 @@ public:
     [[nodiscard]] static GC::Ref<Range> create(GC::Ref<Node> start_container, WebIDL::UnsignedLong start_offset, GC::Ref<Node> end_container, WebIDL::UnsignedLong end_offset);
 
     GC::Ref<Range> clone_range() const;
-
-    bool intersects_node(GC::Ref<Node>) const;
 
     // NB: Only the hooks of Selection/Selection.cpp call this.
     void set_associated_with_selection(bool);

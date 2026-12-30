@@ -10,18 +10,19 @@ use crate::painting::record::trace::Observer;
 use crate::css::computed_value_types::SVG_PAINT_URL;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::paint_order;
+use crate::css::css_pixels::CssPixelRect;
 use crate::css::svg_paint::svg_paint_color;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::commands::{DisplayListGradientSpreadMethod, TextShadowLayer};
 use crate::painting::display_list::recorder::{
-    ColorStops, FillPathParams, PaintStyle, PaintStyleOrColor, StrokePathParams,
+    ColorStops, FillPathParams, PaintStyle, PaintStyleOrColor, PathGradientData, StrokePathParams,
 };
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::host::{FfiSvgGradientKind, FfiSvgGradientSpreadMethod};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
-use crate::painting::paintable_geometry::absolute_rect;
 use crate::painting::record::{PaintPhase, PaintRecorder};
+use crate::painting::space::Space;
 use crate::painting::svg_paint_resources::{
     PublishedSvgGradient, PublishedSvgPaintServer, PublishedSvgPattern, SvgPaintResourceKind,
 };
@@ -154,10 +155,7 @@ fn spread_method_of(spread_method: FfiSvgGradientSpreadMethod) -> DisplayListGra
     }
 }
 
-fn gradient_paint_transform(
-    gradient: &PublishedSvgGradient,
-    paint_context: &SvgPaintContext,
-) -> crate::painting::display_list::commands::OptionalAffineTransform {
+fn gradient_paint_transform(gradient: &PublishedSvgGradient, paint_context: &SvgPaintContext) -> AffineTransform {
     use libgfx_rust::matrix::multiply_affine;
     let mut transform = paint_context.paint_transform;
     // https://svgwg.org/svg2-draft/pservers.html#LinearGradientElementGradientUnitsAttribute
@@ -178,13 +176,7 @@ fn gradient_paint_transform(
             ]),
         );
     }
-    if gradient.description.gradient_transform.has_value {
-        transform = multiply_affine(transform, gradient.description.gradient_transform.value);
-    }
-    crate::painting::display_list::commands::OptionalAffineTransform {
-        value: transform,
-        has_value: true,
-    }
+    multiply_affine(transform, gradient.description.gradient_transform)
 }
 
 fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPaintContext) -> Option<PaintStyle> {
@@ -212,9 +204,16 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
         positions: gradient.stops.iter().map(|stop| stop.position).collect(),
         repeating: false,
     };
-    let gradient_transform = gradient_paint_transform(gradient, paint_context);
-    let spread_method = spread_method_of(description.spread_method);
-    let color_space = description.color_space;
+    let gradient_between = |start_point, start_radius, end_point, end_radius| PathGradientData {
+        transform: gradient_paint_transform(gradient, paint_context),
+        start_point,
+        start_radius,
+        end_point,
+        end_radius,
+        color_stops,
+        spread_method: spread_method_of(description.spread_method),
+        color_space: description.color_space,
+    };
     match description.kind {
         FfiSvgGradientKind::Radial => {
             let (start_center, start_radius, end_center, end_radius) = if description.units_are_object_bounding_box {
@@ -232,16 +231,12 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
                     description.r.resolve_relative_to(viewport.width),
                 )
             };
-            Some(PaintStyle::RadialGradient {
-                gradient_transform,
-                spread_method,
-                color_space,
-                color_stops,
+            Some(PaintStyle::RadialGradient(gradient_between(
                 start_center,
                 start_radius,
                 end_center,
                 end_radius,
-            })
+            )))
         }
         FfiSvgGradientKind::Linear => {
             let (start_point, end_point) = if description.units_are_object_bounding_box {
@@ -255,14 +250,12 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
                     point_in_user_space(description.x2, description.y2),
                 )
             };
-            Some(PaintStyle::LinearGradient {
-                gradient_transform,
-                spread_method,
-                color_space,
-                color_stops,
+            Some(PaintStyle::LinearGradient(gradient_between(
                 start_point,
+                0.0,
                 end_point,
-            })
+                0.0,
+            )))
         }
     }
 }
@@ -325,18 +318,16 @@ fn pattern_paint_style<O: Observer>(
         recorded_to_surface = recorded_to_surface.scaled(bounding_box.width, bounding_box.height);
     }
     let tile_content_transform = affine_to_matrix(recorded_to_surface);
-    let mut pattern_transform = crate::painting::display_list::commands::OptionalAffineTransform::default();
+    let mut pattern_transform = AffineTransform::identity();
     let user_space_pattern_transform = if pattern.css_transform.is_empty() {
-        description
-            .pattern_transform_attribute
-            .has_value
-            .then_some(description.pattern_transform_attribute.value)
+        description.pattern_transform_attribute
     } else {
         let pattern_box_style = recorder.source.node_style_if_live(pattern_box)?;
         let reference_box = crate::painting::visual_context::node_values::transform_reference_box(
             pattern_box_style,
             recorder.source,
             pattern_box,
+            Space::PAGE,
         );
         Some(
             crate::css::transform_functions::multiply_transform_functions(
@@ -350,13 +341,10 @@ fn pattern_paint_style<O: Observer>(
     if let Some(user_space_pattern_transform) = user_space_pattern_transform {
         user_space_pattern_transform.inverse()?;
         if let Some(inverse) = paint_context.paint_transform.inverse() {
-            pattern_transform = crate::painting::display_list::commands::OptionalAffineTransform {
-                value: multiply_affine(
-                    multiply_affine(paint_context.paint_transform, user_space_pattern_transform),
-                    inverse,
-                ),
-                has_value: true,
-            };
+            pattern_transform = multiply_affine(
+                multiply_affine(paint_context.paint_transform, user_space_pattern_transform),
+                inverse,
+            );
         }
     }
     // The player rasterizes the tile records into a surface of this size.
@@ -502,10 +490,10 @@ fn svg_content_force_dark_role(source: &impl PaintRead, paintable: NodeSlotId) -
     let Some(root) = root else {
         return ForceDarkRole::Svg;
     };
-    let border_box = crate::painting::paintable_geometry::absolute_border_box_rect(source, root);
+    let border_box = crate::painting::paintable_geometry::page_border_box_rect(source, root);
     if crate::painting::force_dark::svg_root_size_allows_darkening(
-        border_box.width.to_float(),
-        border_box.height.to_float(),
+        border_box.width().to_float(),
+        border_box.height().to_float(),
     ) {
         ForceDarkRole::Svg
     } else {
@@ -862,13 +850,8 @@ fn paint_color_glyph_runs<O: Observer>(
     }
 }
 
-pub(crate) fn svg_image_unquantized_device_rect(
-    layout_arena: &impl PaintRead,
-    paintable: NodeSlotId,
-    pixel_ratio: f64,
-) -> FloatRect {
+fn unquantized_device_rect(css_rect: CssPixelRect, pixel_ratio: f64) -> FloatRect {
     let device_scale = pixel_ratio as f32;
-    let css_rect = absolute_rect(layout_arena, paintable);
     FloatRect::new(
         css_rect.x.to_float() * device_scale,
         css_rect.y.to_float() * device_scale,
@@ -947,8 +930,10 @@ pub(crate) fn paint_image_element<O: Observer>(
         return;
     }
 
-    let image_rect =
-        svg_image_unquantized_device_rect(recorder.source, paintable, recorder.inputs.device_pixels_per_css_pixel);
+    let image_rect = unquantized_device_rect(
+        recorder.content_box_rect(paintable),
+        recorder.inputs.device_pixels_per_css_pixel,
+    );
     let natural_size = match (image.natural.width, image.natural.height) {
         (Some(width), Some(height)) => (width.to_float(), height.to_float()),
         _ => (image_rect.width, image_rect.height),

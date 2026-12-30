@@ -116,6 +116,7 @@ impl fmt::Display for ConditionText {
             BranchCondition::Object => "Object",
             BranchCondition::ElementsKind(kind) => return write!(f, "ElementsKind {kind:?}"),
             BranchCondition::IndexInBounds => "IndexInBounds",
+            BranchCondition::IndexInBothBounds => "IndexInBothBounds",
             BranchCondition::MagicalLength => "MagicalLength",
             BranchCondition::Extensible => "Extensible",
             BranchCondition::OrdinaryIsExtensible => "OrdinaryIsExtensible",
@@ -136,6 +137,8 @@ impl fmt::Display for ConditionText {
                 return write_shapes(f, core::slice::from_ref(&shape));
             }
             BranchCondition::NonNegativeInt32 => "NonNegativeInt32",
+            BranchCondition::Int32Test { zero: true } => "Int32TestZero",
+            BranchCondition::Int32Test { zero: false } => "Int32TestNonZero",
             BranchCondition::Int32(comparison) => return write!(f, "Int32{comparison:?}"),
             BranchCondition::Float64(comparison) => return write!(f, "Float64{comparison:?}"),
             BranchCondition::TaggedEquals { equal: true } => "TaggedEquals",
@@ -242,10 +245,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::Int32Compare { comparison } => inputs.after(f, format_args!("Int32{comparison:?}")),
         Op::StrictlyEquals { equal: true } => inputs.after(f, format_args!("StrictlyEquals")),
         Op::StrictlyEquals { equal: false } => inputs.after(f, format_args!("StrictlyInequals")),
+        Op::StringOrder => inputs.after(f, format_args!("StringOrder")),
         Op::StringsEqual { equal: true } => inputs.after(f, format_args!("StringsEqual")),
         Op::StringsEqual { equal: false } => inputs.after(f, format_args!("StringsNotEqual")),
-        Op::StringEqualsValue { equal: true } => inputs.after(f, format_args!("StringEqualsValue")),
-        Op::StringEqualsValue { equal: false } => inputs.after(f, format_args!("StringNotEqualsValue")),
+        Op::StringEqualsValue { equal: true, .. } => inputs.after(f, format_args!("StringEqualsValue")),
+        Op::StringEqualsValue { equal: false, .. } => inputs.after(f, format_args!("StringNotEqualsValue")),
         Op::TaggedEquals { equal: true } => inputs.after(f, format_args!("TaggedEquals")),
         Op::TaggedEquals { equal: false } => inputs.after(f, format_args!("TaggedNotEquals")),
         Op::Generic {
@@ -275,6 +279,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             inlined_frame_bytes,
             stores_operands,
             target,
+            is_proxy_get,
         } => {
             let site = Site {
                 executable: *executable,
@@ -282,7 +287,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             };
             let frames = InlinedFrames(*inlined_frame_bytes);
             let stores = if *stores_operands { " storing operands" } else { "" };
-            inputs.after(f, format_args!("CallDirect {site}{frames}{stores} of target {target}"))
+            let trap = if *is_proxy_get { " for a proxy" } else { "" };
+            inputs.after(
+                f,
+                format_args!("CallDirect {site}{frames}{stores} of target {target}{trap}"),
+            )
         }
         Op::CallNative {
             executable,
@@ -404,6 +413,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
                 write!(f, " -> {}", BlockName(*block))
             })?;
             f.write_str("]")
+        }
+        Op::Int32Switch { cases, targets } => {
+            inputs.after(f, format_args!("Int32Switch"))?;
+            f.write_str(" [")?;
+            write_joined(f, cases.iter().zip(*targets), |f, (case, block)| {
+                write!(f, "{case} -> {}", BlockName(*block))
+            })?;
+            write!(f, "], {}", BlockName(targets[cases.len()]))
         }
         Op::CallSlowPath {
             opcode,

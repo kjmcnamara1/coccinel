@@ -46,6 +46,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn web_css_sheet_state_cssom_sheet(companion: *const c_void) -> *mut c_void;
     fn web_css_sheet_state_external_memory_size(companion: *const c_void) -> usize;
+    fn web_css_sheet_state_in_quirks_mode(companion: *const c_void) -> bool;
     fn web_css_sheet_state_parse_rule(companion: *const c_void, rule: usize) -> *const c_void;
     fn web_css_sheet_state_parse_rules(companion: *const c_void, text: usize) -> *const c_void;
 }
@@ -123,6 +124,16 @@ impl CSSStyleSheet {
         self.native().companion()
     }
 
+    pub(crate) fn in_quirks_mode(&self) -> bool {
+        let companion = self.companion();
+        // NB: Shared stylesheet contents have no associated parsing document.
+        if companion.is_null() {
+            return false;
+        }
+        // SAFETY: The sheet keeps its state alive.
+        unsafe { web_css_sheet_state_in_quirks_mode(companion) }
+    }
+
     /// The list of the rules, which the first call creates.
     pub(crate) fn rule_list(&self, vm: &Vm) -> Ref<CSSRuleList> {
         if let Some(rules) = *self.rules.borrow() {
@@ -170,7 +181,10 @@ impl CSSStyleSheet {
         // SAFETY: The document, the list and the string are live.
         let sheet = unsafe { web_css_create_constructed_style_sheet(document, (&raw const media).cast(), base_url) };
         if sheet.is_null() {
-            return Err(not_allowed_error("Constructed style sheets must have a valid base URL"));
+            return Err(Exception::dom(
+                "NotAllowedError",
+                "Constructed style sheets must have a valid base URL",
+            ));
         }
         // SAFETY: LibWeb returns the live cell of a CSSStyleSheet.
         let sheet: Ref<Self> = unsafe { cell_from_abi(sheet) };
@@ -205,7 +219,10 @@ impl CSSStyleSheet {
     pub(crate) fn css_rules(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSRuleList>> {
         // 1. If the origin-clean flag is unset, throw a SecurityError exception.
         if !self.style_sheet.flag(NativeStyleSheetFlag::OriginClean) {
-            return Err(security_error("Can't access the rules of cross-origin stylesheets."));
+            return Err(Exception::dom(
+                "SecurityError",
+                "Can't access the rules of cross-origin stylesheets.",
+            ));
         }
 
         // 2. Return a read-only, live CSSRuleList object representing the CSS rules.
@@ -222,12 +239,16 @@ impl CSSStyleSheet {
     pub(crate) fn insert_rule(&self, cx: &BrandedCallContext<'_>, rule: Utf16String, index: u32) -> WebIdlResult<u32> {
         // 1. If the origin-clean flag is unset, throw a SecurityError exception.
         if !self.style_sheet.flag(NativeStyleSheetFlag::OriginClean) {
-            return Err(security_error("Can't call insert_rule() on cross-origin stylesheets."));
+            return Err(Exception::dom(
+                "SecurityError",
+                "Can't call insert_rule() on cross-origin stylesheets.",
+            ));
         }
 
         // 2. If the disallow modification flag is set, throw a NotAllowedError DOMException.
         if self.style_sheet.flag(NativeStyleSheetFlag::DisallowModification) {
-            return Err(not_allowed_error(
+            return Err(Exception::dom(
+                "NotAllowedError",
                 "Can't call insert_rule() on non-modifiable stylesheets.",
             ));
         }
@@ -238,9 +259,7 @@ impl CSSStyleSheet {
 
         // 4. If parsed rule is a syntax error, throw a SyntaxError DOMException.
         if parsed_rule.is_null() {
-            return Err(Exception::syntax_error(Utf16String::from_utf8(
-                "Unable to parse CSS rule.",
-            )));
+            return Err(Exception::dom("SyntaxError", "Unable to parse CSS rule."));
         }
         // SAFETY: LibWeb hands over a reference to the rule.
         let parsed_rule = unsafe { Rc::from_raw(parsed_rule.cast::<NativeRule>()) };
@@ -249,9 +268,10 @@ impl CSSStyleSheet {
         if self.style_sheet.flag(NativeStyleSheetFlag::Constructed)
             && parsed_rule.cssom_type() == NativeRuleType::Import
         {
-            return Err(Exception::syntax_error(Utf16String::from_utf8(
+            return Err(Exception::dom(
+                "SyntaxError",
                 "Can't insert @import rules into a constructed stylesheet.",
-            )));
+            ));
         }
 
         // 6. Return the result of invoking insert a CSS rule rule in the CSS rules at index.
@@ -268,12 +288,16 @@ impl CSSStyleSheet {
     pub(crate) fn delete_rule(&self, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<()> {
         // 1. If the origin-clean flag is unset, throw a SecurityError exception.
         if !self.style_sheet.flag(NativeStyleSheetFlag::OriginClean) {
-            return Err(security_error("Can't call delete_rule() on cross-origin stylesheets."));
+            return Err(Exception::dom(
+                "SecurityError",
+                "Can't call delete_rule() on cross-origin stylesheets.",
+            ));
         }
 
         // 2. If the disallow modification flag is set, throw a NotAllowedError DOMException.
         if self.style_sheet.flag(NativeStyleSheetFlag::DisallowModification) {
-            return Err(not_allowed_error(
+            return Err(Exception::dom(
+                "NotAllowedError",
                 "Can't call delete_rule() on non-modifiable stylesheets.",
             ));
         }
@@ -312,10 +336,16 @@ impl CSSStyleSheet {
         // NB: The bindings reject a new promise with what this returns, as a sheet that is not constructed may have no
         //     owner node to find a realm through.
         if !self.style_sheet.flag(NativeStyleSheetFlag::Constructed) {
-            return Err(not_allowed_error("Can't call replace() on non-constructed stylesheets"));
+            return Err(Exception::dom(
+                "NotAllowedError",
+                "Can't call replace() on non-constructed stylesheets",
+            ));
         }
         if self.style_sheet.flag(NativeStyleSheetFlag::DisallowModification) {
-            return Err(not_allowed_error("Can't call replace() on non-modifiable stylesheets"));
+            return Err(Exception::dom(
+                "NotAllowedError",
+                "Can't call replace() on non-modifiable stylesheets",
+            ));
         }
 
         // 3. Set the disallow modification flag.
@@ -326,7 +356,7 @@ impl CSSStyleSheet {
             .native()
             .constructor_document_cell(cx)
             .expect("a constructed sheet remembers the document whose realm created it");
-        let realm = realm_of_node_document(std::ptr::from_ref(document).cast_mut().cast());
+        let realm = realm_of_node_document(document);
         let object = self.object.borrow().expect("a sheet knows its object");
         deferred_invoke(
             cx.vm(),
@@ -380,12 +410,14 @@ impl CSSStyleSheet {
         // 1. If the constructed flag is not set, or the disallow modification flag is set, throw a NotAllowedError
         //    DOMException.
         if !self.style_sheet.flag(NativeStyleSheetFlag::Constructed) {
-            return Err(not_allowed_error(
+            return Err(Exception::dom(
+                "NotAllowedError",
                 "Can't call replaceSync() on non-constructed stylesheets",
             ));
         }
         if self.style_sheet.flag(NativeStyleSheetFlag::DisallowModification) {
-            return Err(not_allowed_error(
+            return Err(Exception::dom(
+                "NotAllowedError",
                 "Can't call replaceSync() on non-modifiable stylesheets",
             ));
         }
@@ -446,12 +478,4 @@ impl CSSStyleSheet {
         // The removeRule(index) method must run the same steps as deleteRule().
         self.delete_rule(cx, index.unwrap_or(0))
     }
-}
-
-fn security_error(message: &str) -> Exception {
-    Exception::Dom("SecurityError", Utf16String::from_utf8(message))
-}
-
-fn not_allowed_error(message: &str) -> Exception {
-    Exception::Dom("NotAllowedError", Utf16String::from_utf8(message))
 }

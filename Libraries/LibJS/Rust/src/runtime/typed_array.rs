@@ -5,21 +5,19 @@
  */
 
 use core::cell::Cell;
-use core::ops::{ControlFlow, Deref};
 
 use ak::Utf16FlyString;
 use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::object::{Object, ViewWindow, typed_array_kind};
+use crate::layout::member::RecordedCell;
+use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID, ViewWindow, typed_array_kind};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
-    CanonicalIndexMode, IntrinsicDefaultPrototype, call_function_object, canonical_numeric_index_string, construct,
-    get_prototype_from_constructor, length_of_array_like,
+    CanonicalIndexMode, canonical_numeric_index_string, construct, get_prototype_from_constructor, length_of_array_like,
 };
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::{
@@ -42,7 +40,7 @@ use crate::runtime::object::{
     ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, SetResult, define_object_class,
 };
 use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::property_attributes::PropertyAttributes;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -127,7 +125,7 @@ impl Kind {
 /// The parts of a TypedArrayBase the interpreter does not read.
 #[derive(Trace)]
 pub struct TypedArrayBaseStorage {
-    pub(crate) viewed_array_buffer: Cell<Option<Gc<ArrayBuffer>>>,
+    pub(crate) viewed_array_buffer: RecordedCell<Option<Gc<ArrayBuffer>>>,
     #[gc(untraced)]
     byte_length: Cell<ByteLength>,
     #[gc(untraced)]
@@ -161,20 +159,7 @@ pub static TYPED_ARRAY_BASE_METHODS: ObjectMethods = ObjectMethods {
 define_cell!(TypedArrayBase, Object, extends: [Object], methods: TYPED_ARRAY_BASE_METHODS);
 
 // SAFETY: The viewed buffer in the storage is the only cell a TypedArrayBase adds to its Object.
-unsafe impl Trace for TypedArrayBase {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.storage.trace(visitor);
-    }
-}
-
-impl Deref for TypedArrayBase {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
+libgc_api::trace_fields!(unsafe TypedArrayBase { base, storage; untraced: window, kind, element_size });
 
 /// The typed array an internal method of a typed array was called on.
 fn as_typed_array(object: &Object) -> &TypedArrayBase {
@@ -183,14 +168,14 @@ fn as_typed_array(object: &Object) -> &TypedArrayBase {
 
 impl TypedArrayBase {
     /// TypedArray<T>(Object& prototype, size_t array_length, ArrayBuffer& array_buffer, Kind kind), for `class`, which is
-    /// the class of the typed array of `kind`.
+    /// the class of the typed array of `kind`. One without a buffer must get it before anything else can see it.
     fn new(
         vm: &Vm,
         realm: Gc<Realm>,
         class: &'static Class,
         prototype: Gc<Object>,
         array_length: usize,
-        array_buffer: Gc<ArrayBuffer>,
+        array_buffer: Option<Gc<ArrayBuffer>>,
         kind: Kind,
     ) -> TypedArrayBase {
         let element_size = kind.element_type().size() as u8;
@@ -203,7 +188,7 @@ impl TypedArrayBase {
             kind: Cell::new(kind as u8),
             element_size: Cell::new(element_size),
             storage: TypedArrayBaseStorage {
-                viewed_array_buffer: Cell::new(None),
+                viewed_array_buffer: RecordedCell::new(None),
                 byte_length: Cell::new(ByteLength::Length(0)),
                 content_type: Cell::new(kind.content_type()),
             },
@@ -211,21 +196,20 @@ impl TypedArrayBase {
         assert!(array_length.checked_mul(usize::from(element_size)).is_some());
         // NB: The data offset can only be cached once the view is a cell. Its creators do that with
         //     update_cached_data_offset() right after allocating it.
-        typed_array.storage.viewed_array_buffer.set(Some(array_buffer));
+        typed_array.storage.viewed_array_buffer.set(array_buffer);
         if array_length > 0 {
-            assert!(!array_buffer.is_detached() && array_buffer.byte_length() > 0);
+            assert!(array_buffer.is_some_and(|buffer| !buffer.is_detached() && buffer.byte_length() > 0));
         }
-        typed_array.window.length.set(ByteLength::Length(array_length));
+        typed_array.window.set_length(ByteLength::Length(array_length));
         // NB: The byte length starts out as the length of the whole buffer.
-        typed_array
-            .storage
-            .byte_length
-            .set(ByteLength::Length(array_buffer.byte_length()));
+        typed_array.storage.byte_length.set(ByteLength::Length(
+            array_buffer.map_or(0, |buffer| buffer.byte_length()),
+        ));
         typed_array
     }
 
     pub fn array_length(&self) -> ByteLength {
-        self.window.length.get()
+        self.window.length()
     }
 
     pub fn byte_length(&self) -> ByteLength {
@@ -254,7 +238,7 @@ impl TypedArrayBase {
     }
 
     pub fn set_array_length(&self, length: ByteLength) {
-        self.window.length.set(length);
+        self.window.set_length(length);
     }
 
     pub fn set_byte_length(&self, length: ByteLength) {
@@ -361,8 +345,7 @@ impl TypedArrayBase {
     }
 
     // OPTIMIZATION: Fast-path factories used by TypedArraySpeciesCreate when the resolved species constructor is the
-    // default intrinsic. These bypass the public TypedArray constructor (which would otherwise allocate a throwaway
-    // ArrayBuffer in the `is_object()` branch of its argument handling).
+    // default intrinsic. These bypass the public TypedArray constructor.
     pub fn create_default(
         &self,
         vm: &Vm,
@@ -694,31 +677,11 @@ impl TypedArrayBase {
             }
         }
 
-        // The keys are copied out first, since turning them into values allocates.
-        let string_keys = MarkedVec::new(vm);
-        let symbol_keys = MarkedVec::new(vm);
-        object.shape().for_each_property_in_insertion_order(|property_key, _| {
-            if property_key.is_string() {
-                string_keys.push(property_key.clone());
-            } else if property_key.is_symbol() && !property_key.is_private() {
-                symbol_keys.push(property_key.clone());
-            }
-            ControlFlow::Continue(())
-        });
-
         // 4. For each own property key P of O such that P is a String and P is not an integer index, in ascending chronological order of property creation, do
-        for index in 0..string_keys.len() {
-            let property_key: PropertyKey = string_keys.get(index).expect("the index is in bounds");
-            // a. Append P to keys.
-            keys.push(property_key.to_value(vm));
-        }
-
+        //     a. Append P to keys.
         // 5. For each own property key P of O such that P is a Symbol, in ascending chronological order of property creation, do
-        for index in 0..symbol_keys.len() {
-            let property_key: PropertyKey = symbol_keys.get(index).expect("the index is in bounds");
-            // a. Append P to keys.
-            keys.push(property_key.to_value(vm));
-        }
+        //     a. Append P to keys.
+        object.push_named_property_keys(vm, &keys);
 
         // 6. Return keys.
         Ok(keys)
@@ -884,6 +847,11 @@ pub fn is_typed_array_fixed_length(typed_array: &TypedArrayBase) -> bool {
 
 // 10.4.5.16 IsValidIntegerIndex ( O, index ), https://tc39.es/ecma262/#sec-isvalidintegerindex
 pub fn is_valid_integer_index(typed_array: &TypedArrayBase, property_index: CanonicalIndex) -> bool {
+    // OPTIMIZATION: An array that caches the offset of its data is attached, in bounds and has a fixed length.
+    if typed_array.cached_data_offset() != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID {
+        return property_index.is_index() && (property_index.as_index() as usize) < typed_array.array_length().length();
+    }
+
     // 1. If IsDetachedBuffer(O.[[ViewedArrayBuffer]]) is true, return false.
     let buffer = typed_array.viewed_array_buffer();
     if buffer.is_detached() {
@@ -1135,11 +1103,12 @@ pub fn initialize_typed_array_from_array_buffer(
         typed_array.set_array_length(ByteLength::Length(new_array_length));
     }
 
-    // 10. Set O.[[ViewedArrayBuffer]] to buffer.
-    typed_array.set_viewed_array_buffer(vm, array_buffer);
-
+    // OPTIMIZATION: Step 11 comes first, so that the offset of the data is cached once, for the final byte offset.
     // 11. Set O.[[ByteOffset]] to offset.
     typed_array.set_byte_offset(vm, offset);
+
+    // 10. Set O.[[ViewedArrayBuffer]] to buffer.
+    typed_array.set_viewed_array_buffer(vm, array_buffer);
 
     // 12. Return unused.
     Ok(())
@@ -1274,6 +1243,7 @@ fn allocate_typed_array_buffer(vm: &Vm, typed_array: &TypedArrayBase, length: us
     let realm = vm.current_realm().expect("a typed array is initialized in a realm");
 
     // 1. Assert: O.[[ViewedArrayBuffer]] is undefined.
+    debug_assert!(typed_array.storage.viewed_array_buffer.get().is_none());
 
     // 2. Let elementSize be TypedArrayElementSize(O).
     let element_size = typed_array.element_size();
@@ -1543,80 +1513,6 @@ pub fn validate_typed_array_bounds(typed_array: &TypedArrayBase, order: Order) -
     Some(typed_array_record)
 }
 
-// 23.2.4.7 CompareTypedArrayElements ( x, y, comparefn ), https://tc39.es/ecma262/#sec-typedarray-create-same-type
-pub fn compare_typed_array_elements(
-    vm: &Vm,
-    x: Value,
-    y: Value,
-    comparefn: Option<Gc<FunctionObject>>,
-) -> ThrowCompletionOr<f64> {
-    // 1. Assert: x is a Number and y is a Number, or x is a BigInt and y is a BigInt.
-    assert!((x.is_number() && y.is_number()) || (x.is_bigint() && y.is_bigint()));
-
-    // 2. If comparefn is not undefined, then
-    if let Some(comparefn) = comparefn {
-        // a. Let v be ? ToNumber(? Call(comparefn, undefined, « x, y »)).
-        let value = call_function_object(vm, comparefn, Value::UNDEFINED, &[x, y])?;
-        let value_number = value.to_number(vm)?;
-
-        // b. If v is NaN, return +0𝔽.
-        if value_number.is_nan() {
-            return Ok(0.0);
-        }
-
-        // c. Return v.
-        return Ok(value_number.as_f64());
-    }
-
-    // 3. If x and y are both NaN, return +0𝔽.
-    if x.is_nan() && y.is_nan() {
-        return Ok(0.0);
-    }
-
-    // 4. If x is NaN, return 1𝔽.
-    if x.is_nan() {
-        return Ok(1.0);
-    }
-
-    // 5. If y is NaN, return -1𝔽.
-    if y.is_nan() {
-        return Ok(-1.0);
-    }
-
-    // 6. If x < y, return -1𝔽.
-    let is_less_than = if x.is_bigint() {
-        x.as_bigint().big_integer() < y.as_bigint().big_integer()
-    } else {
-        x.as_f64() < y.as_f64()
-    };
-    if is_less_than {
-        return Ok(-1.0);
-    }
-
-    // 7. If x > y, return 1𝔽.
-    let is_greater_than = if x.is_bigint() {
-        x.as_bigint().big_integer() > y.as_bigint().big_integer()
-    } else {
-        x.as_f64() > y.as_f64()
-    };
-    if is_greater_than {
-        return Ok(1.0);
-    }
-
-    // 8. If x is -0𝔽 and y is +0𝔽, return -1𝔽.
-    if x.is_negative_zero() && y.is_positive_zero() {
-        return Ok(-1.0);
-    }
-
-    // 9. If x is +0𝔽 and y is -0𝔽, return 1𝔽.
-    if x.is_positive_zero() && y.is_negative_zero() {
-        return Ok(1.0);
-    }
-
-    // 10. Return +0𝔽.
-    Ok(0.0)
-}
-
 /// CanonicalIndex::from_double(): the index of a double, or a RangeError if it does not fit in a u32.
 pub fn canonical_index_from_double(
     vm: &Vm,
@@ -1646,29 +1542,25 @@ macro_rules! define_typed_arrays {
 
             define_cell!($class, Object, extends: [TypedArrayBase, Object]);
 
-            impl Deref for $class {
-                type Target = TypedArrayBase;
-
-                fn deref(&self) -> &TypedArrayBase {
-                    &self.base
-                }
-            }
-
             impl $class {
+                /// Without a length, the typed array has no buffer yet.
                 pub fn create_with_new_target(
                     vm: &Vm,
                     realm: Gc<Realm>,
-                    length: usize,
+                    length: Option<usize>,
                     new_target: Gc<FunctionObject>,
                 ) -> ThrowCompletionOr<Gc<$class>> {
                     let prototype = get_prototype_from_constructor(vm, new_target, Intrinsics::$prototype_accessor)?;
                     let element_size = Kind::$class.element_type().size();
-                    let array_buffer =
-                        ArrayBuffer::create(vm, realm, length * element_size, crate::runtime::array_buffer::Shared::No)?;
+                    let array_buffer = length
+                        .map(|length| {
+                            ArrayBuffer::create(vm, realm, length * element_size, crate::runtime::array_buffer::Shared::No)
+                        })
+                        .transpose()?;
                     let typed_array = realm.create_object(
                         vm,
                         |_| $class {
-                            base: TypedArrayBase::new(vm, realm, Self::CLASS, prototype, length, array_buffer, Kind::$class),
+                            base: TypedArrayBase::new(vm, realm, Self::CLASS, prototype, length.unwrap_or(0), array_buffer, Kind::$class),
                         },
                     );
                     typed_array.update_cached_data_offset(vm);
@@ -1694,7 +1586,7 @@ macro_rules! define_typed_arrays {
                     let typed_array = realm.create_object(
                         vm,
                         |_| $class {
-                            base: TypedArrayBase::new(vm, realm, Self::CLASS, prototype, length, array_buffer, Kind::$class),
+                            base: TypedArrayBase::new(vm, realm, Self::CLASS, prototype, length, Some(array_buffer), Kind::$class),
                         },
                     );
                     typed_array.update_cached_data_offset(vm);
@@ -1762,12 +1654,7 @@ macro_rules! define_typed_arrays {
 
                 fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
                     // 23.2.6.2 TypedArray.prototype, https://tc39.es/ecma262/#sec-typedarray.prototype
-                    object.define_direct_property(
-                        vm,
-                        &NAMES.prototype,
-                        Value::from_object(realm.intrinsics().$prototype_accessor(vm)),
-                        PropertyAttributes::new(0),
-                    );
+                    object.define_constructor_prototype(vm, realm.intrinsics().$prototype_accessor(vm));
 
                     // 23.2.6.1 TypedArray.BYTES_PER_ELEMENT, https://tc39.es/ecma262/#sec-typedarray.bytes_per_element
                     object.define_direct_property(
@@ -1777,12 +1664,7 @@ macro_rules! define_typed_arrays {
                         PropertyAttributes::new(0),
                     );
 
-                    object.define_direct_property(
-                        vm,
-                        &NAMES.length,
-                        Value::from_i32(3),
-                        PropertyAttributes::new(Attribute::CONFIGURABLE),
-                    );
+                    object.define_function_length(vm, 3);
 
                     if Kind::$class == Kind::Uint8Array {
                         Uint8ArrayConstructorHelpers::initialize(vm, realm, object);
@@ -1816,19 +1698,12 @@ macro_rules! define_typed_arrays {
             None
         }
 
-        /// The %TypedArray.prototype% of the typed array of `kind`, as an intrinsic default prototype.
-        pub fn intrinsic_prototype_of(kind: Kind) -> IntrinsicDefaultPrototype {
-            match kind {
-                $(Kind::$class => Intrinsics::$prototype_accessor,)*
-            }
-        }
-
         /// create_with_new_target() of the typed array class of `kind`.
         fn create_typed_array_with_new_target(
             vm: &Vm,
             realm: Gc<Realm>,
             kind: Kind,
-            length: usize,
+            length: Option<usize>,
             new_target: Gc<FunctionObject>,
         ) -> ThrowCompletionOr<Gc<TypedArrayBase>> {
             match kind {
@@ -1889,7 +1764,7 @@ fn construct_typed_array(vm: &Vm, kind: Kind, new_target: Gc<FunctionObject>) ->
 
     let first_argument = vm.argument(0);
     if first_argument.is_object() {
-        let typed_array = create_typed_array_with_new_target(vm, realm, kind, 0, new_target)?;
+        let typed_array = create_typed_array_with_new_target(vm, realm, kind, None, new_target)?;
         let first_object = first_argument.as_object();
         if first_object.is_typed_array() {
             let arg_typed_array = as_typed_array(&first_object);
@@ -1930,7 +1805,7 @@ pub(crate) fn construct_typed_array_of_length(
     new_target: Gc<FunctionObject>,
 ) -> ThrowCompletionOr<Gc<TypedArrayBase>> {
     validate_typed_array_length(vm, length, kind.element_type().size())?;
-    create_typed_array_with_new_target(vm, realm, kind, length, new_target)
+    create_typed_array_with_new_target(vm, realm, kind, Some(length), new_target)
 }
 
 /// The typed array of an object whose flags say it is one.

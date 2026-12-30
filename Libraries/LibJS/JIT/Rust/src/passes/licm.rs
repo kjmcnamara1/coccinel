@@ -39,6 +39,8 @@ use ak::ZoneVec;
 use super::dominators::{Dominators, Loop};
 use super::edit;
 use crate::code::ExitKind;
+use crate::codegen::lowering_info::Clobbers;
+use crate::codegen::lowering_info::lowering_info;
 use crate::ir::Block;
 use crate::ir::BlockId;
 use crate::ir::BranchCondition;
@@ -164,12 +166,6 @@ fn store_guard(graph: &Graph, loop_: &Loop, block_of: &[Option<usize>]) -> Optio
                 continue;
             }
             match data.op {
-                // NB: Typed arrays and DataViews write their buffer, never ordinary indexed storage.
-                Op::StoreElementAt {
-                    kind: ElementsKind::TypedArray(_),
-                }
-                | Op::StoreDataViewValue { .. }
-                | Op::AtomicsAccess { .. } => continue,
                 Op::StoreElementAt { .. } | Op::CallStoreHoleyElement => {}
                 _ => return None,
             }
@@ -230,14 +226,6 @@ fn store_guard(graph: &Graph, loop_: &Loop, block_of: &[Option<usize>]) -> Optio
         target: branch.inputs[0],
         state,
     })
-}
-
-/// Whether loads after a node with `op` may rely on it without having it as an input.
-fn guards_later_loads(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::AssumeValid | Op::AssumeLegacyArgumentsUnread | Op::CheckPrototypeChainValid { .. }
-    )
 }
 
 fn object_at(graph: &Graph, address: NodeId) -> Option<NodeId> {
@@ -329,12 +317,18 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
             let block_id = BlockId::from_index(block);
             let runs_every_iteration = dominators.runs_every_iteration(block_id, &loop_.back_edge_sources);
             let is_cold = graph.block(block_id).is_cold;
+            let before = hoisted.len();
             body.assign(&graph.block(block_id).body);
+            let remove_hoisted = |graph: &mut Graph, block_of: &[Option<usize>]| {
+                graph.blocks[block]
+                    .body
+                    .retain(|node| block_of[node.index()] == Some(block));
+            };
             for node in body.iter().copied() {
                 // NB: Hoisting below unsets this for the guards that move.
                 let kept_guard_before = keeps_guard;
                 let data = graph.node(node);
-                keeps_guard |= guards_later_loads(&data.op);
+                keeps_guard |= data.op.info().guards_later_loads;
                 let mut properties = data.op.properties();
                 // OPTIMIZATION: Nothing writes these slots, so their loads leave even loops that call, like the
                 //               reloads the builder puts at loop headers (see `GraphBuilder::merge()`).
@@ -352,20 +346,9 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
                 //     iterations skip, stay there rather than run whenever the
                 //     loop is entered.
                 let rarely_runs = is_cold || (matches!(data.op, Op::ToBoolean) && !runs_every_iteration);
-                let may_call = properties.is_call
-                    || matches!(
-                        data.op,
-                        Op::SameValue
-                            | Op::StrictlyEquals { .. }
-                            | Op::StringsEqual { .. }
-                            | Op::StringEqualsValue { .. }
-                    );
-                let movable = !matches!(data.op, Op::Refine { .. })
-                    && !(may_call && rarely_runs)
-                    && !properties.can_lazy_exit
-                    && !properties.allocates
-                    && properties.writes.is_empty()
-                    && !properties.runs_code;
+                let may_call = lowering_info(data).clobbers != Clobbers::Nothing;
+                let movable =
+                    !matches!(data.op, Op::Refine { .. }) && !(may_call && rarely_runs) && properties.has_no_effects();
                 if !invariant_inputs || !movable || (kept_guard_before && !properties.reads.is_empty()) {
                     continue;
                 }
@@ -398,6 +381,10 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
                         continue;
                     }
                     let state = *exit_state.get_or_insert_with(|| {
+                        // frame_state_entering checks for definitions still in the header.
+                        if block_id == loop_.header && hoisted.len() != before {
+                            remove_hoisted(graph, &block_of);
+                        }
                         let state = edit::frame_state_entering(graph, loop_.header, preheader, work)?;
                         Some(graph.add_frame_state(state))
                     });
@@ -409,13 +396,16 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
                         graph.speculatively_hoisted.push(node);
                     }
                 }
-                graph.blocks[block].body.retain(|other| *other != node);
                 block_of[node.index()] = Some(preheader.index());
                 if let Some(object) = needs_guard {
                     guarded.push(object);
                 }
                 hoisted.push(node);
                 keeps_guard = kept_guard_before;
+            }
+            // Remove the hoisted nodes together so moving many nodes stays linear.
+            if hoisted.len() != before {
+                remove_hoisted(graph, &block_of);
             }
         }
         graph.blocks[preheader.index()].body.extend_from_slice(&hoisted);

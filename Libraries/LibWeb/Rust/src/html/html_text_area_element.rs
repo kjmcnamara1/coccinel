@@ -15,8 +15,13 @@
 //! that differs from the raw value, in its TextAreaCore, along with the value before the first user edit that no change
 //! event has committed yet, and the parts of the shadow tree that shows the value.
 
-use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event};
+use crate::css::selector::PseudoElementType;
+use crate::css::state_invalidation::{invalidate_after_validity_change, record_current_state};
+use crate::css::style::bridge::FfiStateFact;
+use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event, fire_input_event};
+use crate::dom::document::{UpdateLayoutReason, update_layout_if_needed_for_node};
 use crate::dom::entry_node::EntryNode;
+use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::editing::history::forget_steps_for;
 use crate::html::text_control::reveal_cursor_in_control_if_pending;
@@ -37,8 +42,6 @@ use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
-use crate::dom::hooks;
-use crate::dom::hooks::FocusStep;
 use crate::dom::layout_invalidation::LayoutUpdateReason;
 use crate::dom::layout_invalidation::set_needs_layout_update;
 use crate::dom::layout_invalidation::set_needs_repaint;
@@ -47,7 +50,6 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_interface::string_replace_all;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::node_ref::RawNodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::child_text_content;
 use crate::dom::rooted_nodes::RootedNodes;
@@ -55,10 +57,9 @@ use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::strings::equals_ignoring_ascii_case;
 use crate::dom::strings::units_equal_ascii;
-use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
-use crate::html::constraint_validation::VALIDITY_TOO_LONG;
-use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
 use crate::html::constraint_validation::VALIDITY_VALUE_MISSING;
+use crate::html::constraint_validation::with_length_validity_flags;
+use crate::html::focus::{FocusTrigger, last_focus_trigger};
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::non_negative_attribute;
 use crate::html::html_element::set_attribute_value;
@@ -242,7 +243,8 @@ pub(crate) fn clear_algorithm(main_thread: &mut MainThread<'_>, text_area: NodeR
 
     // Unlike their associated reset algorithms, changes made to form controls as part of these algorithms do count as
     // changes caused by the user (and thus, e.g. do cause input events to fire).
-    text_area_step(main_thread, text_area, TextAreaStep::FireClearInputEvent);
+    let empty = ak::utf16_short_string_raw("").expect("the empty string is a short string");
+    fire_input_event(main_thread, text_area, empty, None);
 }
 
 const CR: u16 = b'\r' as u16;
@@ -293,7 +295,7 @@ fn value(main_thread: &mut MainThread<'_>, text_area: NodeRef) -> ak::Utf16Strin
     // AD-HOC: The line feeds go where the rendering wraps the text, rather than after every character width
     //         characters. So, a CSS width decides where they go, and a textarea whose rendering doesn't wrap its text,
     //         or that isn't rendered at all, gets none.
-    text_area_step(main_thread, text_area, TextAreaStep::UpdateLayoutForHardWrap);
+    update_layout_if_needed_for_node(main_thread, text_node, UpdateLayoutReason::HTMLTextAreaElementHardWrap);
     let Some(host) = cssom_view::host_of(main_thread, text_node) else {
         return api_value(text_area);
     };
@@ -421,13 +423,9 @@ fn replace_value(
         return false;
     }
     // AD-HOC: Changing the value may change which validity pseudo-classes match.
-    hooks::invalidate_style_after_validity_change(main_thread, text_area);
+    invalidate_after_validity_change(main_thread, text_area);
     show_value(main_thread, text_area);
-    text_area_step(
-        main_thread,
-        text_area,
-        TextAreaStep::InvalidateStyleAfterPlaceholderShownChange,
-    );
+    record_current_state(main_thread, text_area, FfiStateFact::PlaceholderShown);
     true
 }
 
@@ -522,7 +520,7 @@ pub(crate) fn reset_algorithm(main_thread: &mut MainThread<'_>, text_area: NodeR
     set_raw_value(main_thread, text_area, value, CarriageReturns::Possible);
 
     // AD-HOC: Resetting may change the value and the user validity, affecting which validity pseudo-classes match.
-    hooks::invalidate_style_after_validity_change(main_thread, text_area);
+    invalidate_after_validity_change(main_thread, text_area);
     show_value(main_thread, text_area);
 }
 
@@ -555,43 +553,10 @@ pub(crate) fn cloning_steps(
     Ok(())
 }
 
-/// See HTML/HTMLTextAreaElement.cpp.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum TextAreaStep {
-    InvalidateStyleAfterPlaceholderShownChange,
-    FireClearInputEvent,
-    UpdateLayoutForHardWrap,
-}
-
-unsafe extern "C" {
-    fn web_html_text_area_step(text_area: RawNodeRef, step: TextAreaStep);
-}
-
-/// Runs script for FireClearInputEvent, and no script for the other steps.
-fn text_area_step(_: &mut MainThread<'_>, text_area: NodeRef, step: TextAreaStep) {
-    // SAFETY: The element is live.
-    unsafe { web_html_text_area_step(text_area, step) };
-}
-
-/// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-textarea-element
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-/// https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
-pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, text_area: NodeRef) -> bool {
-    !is_disabled_form_control(main_thread, text_area)
-        && hooks::focus_step(
-            main_thread,
-            text_area,
-            FocusStep::MeetsFocusableAreaRenderingRequirements,
-        )
-        .0
-}
-
 pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, text_area: NodeRef, has_focus: bool) {
     if has_focus {
         let document = text_area.document();
-        let given_by_user = hooks::focus_step(main_thread, document, FocusStep::FocusWasGivenByPointer).0
-            || hooks::focus_step(main_thread, document, FocusStep::FocusWasGivenByKeyboard).0;
+        let given_by_user = matches!(last_focus_trigger(document), FocusTrigger::Click | FocusTrigger::Key);
         web_authentication_field_received_focus(main_thread, text_area, given_by_user);
 
         if text_node(&text_area).is_none() {
@@ -639,39 +604,7 @@ pub(crate) fn validity_flags(main_thread: &MainThread<'_>, text_area: NodeRef, w
         flags |= VALIDITY_VALUE_MISSING;
     }
 
-    if wanted & (VALIDITY_TOO_LONG | VALIDITY_TOO_SHORT) == 0
-        || (wanted & VALIDITY_STOP_AT_FIRST != 0 && flags != 0)
-        || !core.has(TEXT_CONTROL_DIRTY_VALUE)
-        || !core.has(TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT)
-    {
-        return flags;
-    }
-    let length = i64::try_from(api_value(text_area).length_in_code_units()).unwrap_or(i64::MAX);
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#limiting-user-input-length:-the-maxlength-attribute
-    // Constraint validation: If an element has a maximum allowed value length, its dirty value flag is true, its value
-    // was last changed by a user edit (as opposed to a change made by a script), and the length of the element's API
-    // value is greater than the element's maximum allowed value length, then the element is suffering from being too
-    // long.
-    if wanted & VALIDITY_TOO_LONG != 0 {
-        let maximum_length = non_negative_attribute(element, ak::fly_string_raw!("maxlength"));
-        if maximum_length >= 0 && length > maximum_length {
-            flags |= VALIDITY_TOO_LONG;
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#setting-minimum-input-length-requirements:-the-minlength-attribute
-    // Constraint validation: If an element has a minimum allowed value length, its dirty value flag is true, its value
-    // was last changed by a user edit (as opposed to a change made by a script), its value is not the empty string, and
-    // the length of the element's API value is less than the element's minimum allowed value length, then the element
-    // is suffering from being too short.
-    if wanted & VALIDITY_TOO_SHORT != 0 && !(wanted & VALIDITY_STOP_AT_FIRST != 0 && flags != 0) {
-        let minimum_length = non_negative_attribute(element, ak::fly_string_raw!("minlength"));
-        if minimum_length >= 0 && length != 0 && length < minimum_length {
-            flags |= VALIDITY_TOO_SHORT;
-        }
-    }
-    flags
+    with_length_validity_flags(element, core, wanted, flags, api_value_length(text_area))
 }
 
 fn part(member: &NodeMember) -> Option<NodeRef> {
@@ -704,11 +637,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, text_area: NodeR
 
     // Whether the placeholder shows is decided by the control's value, which the element keeps in the shadow tree
     // that was just built. The state published as the element connected was read before that existed.
-    text_area_step(
-        main_thread,
-        text_area,
-        TextAreaStep::InvalidateStyleAfterPlaceholderShownChange,
-    );
+    record_current_state(main_thread, text_area, FfiStateFact::PlaceholderShown);
 }
 
 fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, text_area: NodeRef) {
@@ -765,11 +694,7 @@ fn create_placeholder_element_if_needed(main_thread: &mut MainThread<'_>, text_a
         .parent()
         .expect("the element that holds the text of a textarea has a parent");
     append(main_thread, parent, placeholder_element);
-    hooks::set_associated_shadow_host_pseudo_element(
-        main_thread,
-        placeholder_element,
-        hooks::ShadowHostPseudoElement::Placeholder,
-    );
+    set_associated_shadow_host_pseudo_element(main_thread, placeholder_element, PseudoElementType::Placeholder);
 
     let placeholder_text_node = create_text(main_thread, text_area, placeholder);
     core.placeholder_text_node.set(Some(placeholder_text_node.pointer()));
@@ -823,6 +748,7 @@ pub(crate) fn children_changed_steps(
     text_area: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     // The children changed steps for textarea elements must, if the element's dirty value flag is false,
     // set the element's raw value to its child text content.
@@ -835,11 +761,7 @@ pub(crate) fn children_changed_steps(
         set_text_node_data(main_thread, text_node, &api_value(text_area));
     }
     update_placeholder_visibility(main_thread, text_area);
-    text_area_step(
-        main_thread,
-        text_area,
-        TextAreaStep::InvalidateStyleAfterPlaceholderShownChange,
-    );
+    record_current_state(main_thread, text_area, FfiStateFact::PlaceholderShown);
 }
 
 /// The attribute change steps of textarea elements.
@@ -885,7 +807,7 @@ pub(crate) fn attribute_change_steps(
     // AD-HOC: A change to any of these attributes can change whether the element satisfies its constraints, and
     //         therefore which validity pseudo-classes match.
     if matches!(local_name, b"required" | b"maxlength" | b"minlength") {
-        hooks::invalidate_style_after_validity_change(main_thread, text_area);
+        invalidate_after_validity_change(main_thread, text_area);
     }
 }
 

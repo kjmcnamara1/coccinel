@@ -24,7 +24,6 @@ use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 use crate::dom::bindings::OnMainThread;
 use crate::dom::document_shadow_roots::{self, ShadowRootList, shadow_roots};
 use crate::dom::element::as_element;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::{DOCUMENT_POSITION_FOLLOWING, compare_document_position};
@@ -195,6 +194,13 @@ pub const STYLE_SCOPE_COUNTER_STYLES_READ_THE_VIEWPORT: u16 = 1 << 10;
 /// Whether the scope has ever owned a sheet that could name a layer, even while disabled.
 const STYLE_SCOPE_SHEETS_MAY_NAME_LAYERS: u16 = 1 << 11;
 
+pub(crate) fn has_content_blocker_sheet(document: NodeRef) -> bool {
+    document
+        .document_core()
+        .style_engine_host()
+        .is_some_and(|host| host.non_author_sheets().content_blocker_sheet() != 0)
+}
+
 /// The STYLE_SCOPE_* flags a document or shadow root starts with, which it keeps beside its StyleScopeField.
 pub(crate) const STYLE_SCOPE_INITIAL_FLAGS: u16 =
     STYLE_SCOPE_USER_STYLE_SHEET_NEEDS_UPDATE | STYLE_SCOPE_NEEDS_COUNTER_STYLE_CACHE_UPDATE;
@@ -204,14 +210,27 @@ pub(crate) const STYLE_SCOPE_INITIAL_FLAGS: u16 =
 pub struct StyleScopeFields {
     /// The state of a document's user style sheet, whose reference the scope holds, or null.
     pub user_style_sheet: Cell<*const c_void>,
+    pub content_blocker_sheet: Cell<*const c_void>,
+    pub site_compatibility_sheet: Cell<*const c_void>,
     /// Changes whenever the injected sheets of the user origin do.
     pub injected_user_style_sheets_version: Cell<u64>,
 }
 
+impl StyleScopeFields {
+    fn user_sheets(&self) -> impl Iterator<Item = *const c_void> {
+        [
+            self.user_style_sheet.get(),
+            self.content_blocker_sheet.get(),
+            self.site_compatibility_sheet.get(),
+        ]
+        .into_iter()
+        .filter(|sheet| !sheet.is_null())
+    }
+}
+
 impl Drop for StyleScopeFields {
     fn drop(&mut self) {
-        let user_style_sheet = self.user_style_sheet.get();
-        if !user_style_sheet.is_null() {
+        for user_style_sheet in self.user_sheets() {
             // SAFETY: The scope holds a reference to the state.
             unsafe { web_css_sheet_state_unref(user_style_sheet) };
         }
@@ -268,8 +287,7 @@ unsafe impl Trace for StyleScopeField {
         let Some(raw_visitor) = visitor.as_raw() else {
             return;
         };
-        let user_style_sheet = data.fields.user_style_sheet.get();
-        if !user_style_sheet.is_null() {
+        for user_style_sheet in data.fields.user_sheets() {
             // SAFETY: The scope holds a reference to the state, and the visitor is LibGC's.
             unsafe { web_css_sheet_state_visit_edges(user_style_sheet, raw_visitor.as_ptr().cast()) };
         }
@@ -306,6 +324,8 @@ impl StyleScopeField {
             self.0.set(Box::into_raw(Box::new(StyleScopeData {
                 fields: StyleScopeFields {
                     user_style_sheet: Cell::new(std::ptr::null()),
+                    content_blocker_sheet: Cell::new(std::ptr::null()),
+                    site_compatibility_sheet: Cell::new(std::ptr::null()),
                     injected_user_style_sheets_version: Cell::new(0),
                 },
                 rule_cache: Cell::default(),
@@ -510,15 +530,19 @@ fn first_injected_author_sheet(data: &StyleScopeData) -> Option<Rc<NativeStyleSh
         .map(|injected| injected.sheet.0.clone())
 }
 
+/// Whether `scope` can have a cascade layer order to publish or to clear once `sheet` is in it. The scope may not own
+/// the sheet yet.
+pub(super) fn may_have_layer_order_with(scope: NodeRef, sheet: &NativeStyleSheet) -> bool {
+    has_flag(
+        scope,
+        STYLE_SCOPE_SHEETS_MAY_NAME_LAYERS | STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER,
+    ) || sheet.rule_sheet().may_name_layers()
+}
+
 /// Publishes the cascade layer order of `scope`, counting `pending_attachment` as attached: an adopted sheet is
 /// announced before the array stores it, and its layer order crosses the same transaction boundary as its rules.
 pub(super) fn publish_cascade_layer_order(scope: NodeRef, mut pending_attachment: Option<&NativeStyleSheet>) {
-    // Check an adopted sheet separately since the scope may not own it yet.
-    if !has_flag(
-        scope,
-        STYLE_SCOPE_SHEETS_MAY_NAME_LAYERS | STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER,
-    ) && pending_attachment.is_some_and(|sheet| !sheet.rule_sheet().may_name_layers())
-    {
+    if pending_attachment.is_some_and(|sheet| !may_have_layer_order_with(scope, sheet)) {
         return;
     }
     let mut sheets = Vec::new();
@@ -537,18 +561,33 @@ pub(super) fn publish_cascade_layer_order(scope: NodeRef, mut pending_attachment
     {
         sheets.push(pending.retained());
     }
+    let document = scope.document();
+    // NB: The user sheets rank in the scope of the document, whichever tree an element they style is in.
+    let mut user_sheets = Vec::new();
+    if scope.is_document() {
+        non_author_sheets(document, FfiNonAuthorSheets::User, &mut |sheet| {
+            if sheet.media_matches() && sheet.rule_sheet().may_name_layers() {
+                user_sheets.push(sheet.retained());
+            }
+        });
+    }
     let flags = flags_of(scope);
     let previously_had_layers = flags.get() & STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER != 0;
-    if sheets.is_empty() && !previously_had_layers {
+    if sheets.is_empty() && user_sheets.is_empty() && !previously_had_layers {
         return;
     }
-    let document = scope.document();
     let host = sheet_input::host_of(document);
     let tree_scope = sheet_input::tree_scope_of(host, scope);
-    let has_layers =
-        crate::css::style_sheet::publish_layer_order(&sheets, host, tree_scope.0, previously_had_layers, || {
+    let has_layers = crate::css::style_sheet::publish_layer_order(
+        &sheets,
+        &user_sheets,
+        host,
+        tree_scope.0,
+        previously_had_layers,
+        || {
             sheet_input::flush_deferred_style_change_event(document);
-        });
+        },
+    );
     let others = flags.get() & !STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER;
     flags.set(if has_layers {
         others | STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER
@@ -770,7 +809,7 @@ pub(crate) fn style_element_add_sheet(
     let Some(replaced) = replaced else {
         return;
     };
-    sheet.engine.engine_sheet_id.set(replaced.engine.engine_sheet_id.get());
+    sheet.engine.engine_sheet_id.set(replaced.engine.engine_sheet_id.take());
     sheet.engine.occurrence_id.set(replaced.occurrence_id());
     sheet_input::record_rules_replaced(sheet);
     sheet_input::evaluate_media_queries(sheet, element.document());
@@ -1303,6 +1342,15 @@ pub(super) fn build_rule_cache_if_needed(scope: NodeRef) {
     }
 }
 
+/// Calls `read` with what `scope` holds that is about the program rather than about any element, or none.
+pub(super) fn with_rule_cache<R>(scope: NodeRef, read: impl FnOnce(Option<&StyleRuleCache>) -> R) -> R {
+    build_rule_cache_if_needed(scope);
+    match field_of(scope).get() {
+        Some(data) => with_cell(&data.rule_cache, |cache| read(cache.map(|cache| &**cache))),
+        None => read(None),
+    }
+}
+
 fn invalidate_style_cache(scope: NodeRef) {
     let document = scope.document();
     document.document_core().note_style_sheet_set_change();
@@ -1319,7 +1367,7 @@ fn invalidate_style_cache(scope: NodeRef) {
 
 /// https://drafts.csswg.org/css-shadow-1/#tree-scoped-name-global
 /// The scope a global tree-scoped name `scope` does not define is looked up in next, if any.
-fn parent_style_scope(scope: NodeRef) -> Option<NodeRef> {
+pub(super) fn parent_style_scope(scope: NodeRef) -> Option<NodeRef> {
     if !scope.is_shadow_root() {
         return None;
     }
@@ -1622,32 +1670,6 @@ fn publish_counter_styles_if_changed(scope: NodeRef, parent_tree_scope: Option<u
     to_publish.store(scope);
 }
 
-/// What the scope `scope` holds that is about the program rather than about any element, or null for none.
-///
-/// # Safety
-///
-/// As for [`rust_style_scope_for_each_sheet`]. The cache lives until the scope's sheets change.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_scope_rule_cache(scope: &NodeCell) -> *const StyleRuleCache {
-    // SAFETY: Guaranteed by the caller.
-    let scope = unsafe { node(scope) };
-    build_rule_cache_if_needed(scope);
-    field_of(scope).get().map_or(std::ptr::null(), |data| {
-        with_cell(&data.rule_cache, |cache| {
-            cache.map_or(std::ptr::null(), |cache| &raw const **cache)
-        })
-    })
-}
-
-/// # Safety
-///
-/// As for [`rust_style_scope_for_each_sheet`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_scope_build_rule_cache_if_needed(scope: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    build_rule_cache_if_needed(unsafe { node(scope) });
-}
-
 /// # Safety
 ///
 /// As for [`rust_style_scope_for_each_sheet`].
@@ -1664,6 +1686,13 @@ pub unsafe extern "C" fn rust_style_scope_invalidate_style_cache(scope: &NodeCel
 pub unsafe extern "C" fn rust_style_scope_invalidate_counter_style_cache(scope: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
     invalidate_counter_style_cache(unsafe { node(scope) });
+}
+
+/// Whether a counter style of a scope of `document` reads the viewport.
+pub(crate) fn counter_styles_read_the_viewport(document: NodeRef) -> bool {
+    std::iter::once(document)
+        .chain(shadow_roots(document))
+        .any(|scope| has_flag(scope, STYLE_SCOPE_COUNTER_STYLES_READ_THE_VIEWPORT))
 }
 
 /// Has the scopes of `document` whose counter styles read the viewport, which moved, resolve them again.
@@ -1726,9 +1755,7 @@ pub(crate) fn shadow_root_left_document(document: NodeRef, shadow_root: NodeRef)
 /// Brings what the style engine holds of the rule caches of the scopes of `document` up to date, for a style update to
 /// look up `@keyframes` in. Gives up what the shadow roots that left published, and builds the rule cache of every
 /// scope.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_scope_publish_rule_caches_of_document(document: EntryNode<'_>) {
-    let (_, document) = document.enter();
+pub(super) fn publish_rule_caches_of_document(document: NodeRef) {
     let data = data_of(document);
     // OPTIMIZATION: Only a change of the style sheet set invalidates a rule cache, and a shadow root that leaves changes
     //               it too.
@@ -1756,19 +1783,12 @@ pub(crate) fn note_counter_style_scope_to_settle(document: NodeRef, shadow_root:
     document_shadow_roots::append(document, ShadowRootList::WithCounterStylesToSettle, shadow_root);
 }
 
-/// Has `shadow_root` settle its counter style registry in the next style update, as its host moves: its counter style
-/// names pass on to the scope its host is in.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_scope_note_counter_style_scope_to_settle(shadow_root: EntryNode<'_>) {
-    let (_, shadow_root) = shadow_root.enter();
-    note_counter_style_scope_to_settle(shadow_root.document(), shadow_root);
-}
-
 /// Settles the counter style registry of the style scope of `document` and of each shadow root noted since the last
 /// style update, publishing the registry of each scope where it, or the scope its names pass on to, changed.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_scope_settle_counter_style_scopes(document: EntryNode<'_>, read: &BegunRead) {
-    let (_, document) = document.enter();
+pub(super) fn settle_counter_style_scopes(document: NodeRef, read: &BegunRead) {
+    if !document.document_core().counter_style_scopes_need_update() {
+        return;
+    }
     counter_style_environment_identity(document, read);
     while let Some(shadow_root) = document_shadow_roots::first(document, ShadowRootList::WithCounterStylesToSettle) {
         document_shadow_roots::remove(document, ShadowRootList::WithCounterStylesToSettle, shadow_root);
@@ -1777,45 +1797,16 @@ pub extern "C" fn rust_style_scope_settle_counter_style_scopes(document: EntryNo
     document.document_core().set_counter_style_scopes_need_update(false);
 }
 
-/// # Safety
-///
-/// As for [`rust_style_scope_for_each_sheet`], and `read` a read of the render state of the scope's document.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_scope_counter_style_environment_identity(
-    scope: &NodeCell,
-    read: &BegunRead,
-) -> u64 {
-    // SAFETY: Guaranteed by the caller.
-    counter_style_environment_identity(unsafe { node(scope) }, read)
-}
-
 /// Whether the marker text of a list item in `scope` whose `list-style-type` is `list_style_type` differs between
 /// counter values.
-///
-/// # Safety
-///
-/// As for [`rust_style_scope_counter_style_environment_identity`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_scope_list_style_type_depends_on_counter_value(
-    scope: &NodeCell,
+pub(crate) fn list_style_type_depends_on_counter_value(
+    scope: NodeRef,
     read: &BegunRead,
     list_style_type: &crate::css::style_value::StyleValueData,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let chain = counter_style_lookup_chain(unsafe { node(scope) }, read);
+    let chain = counter_style_lookup_chain(scope, read);
     let scopes: smallvec::SmallVec<[&RegisteredCounterStyles; 4]> = chain.iter().map(|styles| &**styles).collect();
     crate::css::counter_representation::list_style_type_depends_on_counter_value(list_style_type, &scopes)
-}
-
-/// The scope a global tree-scoped name `scope` does not define is looked up in next, or null.
-///
-/// # Safety
-///
-/// As for [`rust_style_scope_for_each_sheet`]. The caller roots or wraps the answer before it next calls into C++.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_scope_parent(scope: &NodeCell) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    parent_style_scope(unsafe { node(scope) }).map_or(std::ptr::null(), |parent| std::ptr::from_ref(parent.cell()))
 }
 
 /// Has `scope` drop what it collected from its sheets, and its counter styles where `has_counter_style_rules` or its

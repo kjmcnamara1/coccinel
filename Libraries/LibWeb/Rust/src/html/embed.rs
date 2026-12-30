@@ -20,7 +20,7 @@ use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use super::box_kinds;
 use super::event_loop::task::{TaskSource, queue_an_element_task, queue_an_element_task_with_discard_steps};
-use super::image_provider::{ElementImage, absent_natural_size};
+use super::image_provider::{ElementImage, SharedResourceRequestRef, absent_natural_size};
 use super::link::code_points;
 use super::navigable::{NavigateParams, NavigationHistoryBehavior, inclusive_ancestor_navigables_with_url};
 use super::navigable_container::{
@@ -32,10 +32,11 @@ use super::presentational_hints::{attribute, has_attribute};
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style::element_facts::{ELEMENT_FACTS_BOX_KIND, record_element_facts};
 use crate::dom::dispatch::{LOAD, fire_an_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
-use crate::dom::hooks::{self, IsSubtreeRoot};
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -53,10 +54,17 @@ unsafe extern "C" {
     fn web_html_embed_element_cross_origin_resource_policy_allows(embed: RawNodeRef, response: NonNull<c_void>)
     -> bool;
     /// Returns a HTML::SharedResourceRequest that decodes the image from the body of `response`.
-    fn web_html_embed_element_create_image_request(embed: RawNodeRef, response: NonNull<c_void>) -> NonNull<c_void>;
+    fn web_html_embed_element_create_image_request(
+        embed: RawNodeRef,
+        response: NonNull<c_void>,
+    ) -> SharedResourceRequestRef;
     /// Calls rust_html_embed_element_image_request_ended() once `image_request` has ended.
-    fn web_html_embed_element_observe_image_request(embed: RawNodeRef, image_request: NonNull<c_void>, generation: u64);
-    fn web_html_embed_element_end_image_request(image_request: NonNull<c_void>);
+    fn web_html_embed_element_observe_image_request(
+        embed: RawNodeRef,
+        image_request: SharedResourceRequestRef,
+        generation: u64,
+    );
+    fn web_html_embed_element_end_image_request(image_request: SharedResourceRequestRef);
     fn web_html_embed_element_update_layout(embed: RawNodeRef);
     /// Tells style and layout that `embed` represents something else.
     fn web_html_embed_element_representation_changed(embed: RawNodeRef);
@@ -125,7 +133,7 @@ fn embed_core(embed: &NodeRef) -> &EmbedCore {
 }
 
 /// The C++ HTML::SharedResourceRequest of the image that `embed` shows, if it has one.
-pub(crate) fn resource_request(embed: NodeRef) -> Option<NonNull<c_void>> {
+pub(crate) fn resource_request(embed: NodeRef) -> Option<SharedResourceRequestRef> {
     embed_core(&embed).image.resource_request()
 }
 
@@ -272,7 +280,7 @@ fn update_representation(main_thread: &mut MainThread<'_>, embed: NodeRef) {
 
 /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element-setup-steps
 fn queue_setup_steps(main_thread: &mut MainThread<'_>, embed: NodeRef) {
-    if !embed.is_connected() || !hooks::is_fully_active(main_thread, embed.document()) {
+    if !embed.is_connected() || !is_fully_active(embed.document()) {
         return;
     }
     let core = embed_core(&embed);
@@ -312,7 +320,7 @@ fn is_potentially_active(main_thread: &mut MainThread<'_>, embed: NodeRef) -> bo
     //         https://dom.spec.whatwg.org/#in-a-document
     //         So an embed in a shadow tree counts once it's connected, the same as one in the document tree.
     // - The element's node document is fully active.
-    if !embed.is_connected() || !hooks::is_fully_active(main_thread, embed.document()) {
+    if !embed.is_connected() || !is_fully_active(embed.document()) {
         return false;
     }
 
@@ -464,7 +472,11 @@ pub unsafe extern "C" fn rust_html_embed_element_process_response(
     }
 
     // NB: A type that names neither an image nor a type of document that can be loaded is null, as above.
-    if !can_load_document_with_type(&type_) {
+    //     The navigation below goes by the type of the response, whatever type the element declares, and an XML document
+    //     that is not displayed would be downloaded.
+    let response_is_undisplayed_xml = navigable_container::parse_lent_mime_type(response.content_type)
+        .is_some_and(|type_| type_.essence().is_xml() && !can_load_document_with_type(&type_));
+    if response_is_undisplayed_xml || !can_load_document_with_type(&type_) {
         stop_loading(main_thread, embed);
         return;
     }

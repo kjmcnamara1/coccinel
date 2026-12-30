@@ -13,10 +13,12 @@
 use ak::Zone;
 use ak::ZoneVec;
 
+use super::RegisterClass;
 use super::Size;
 use super::check_items;
 use crate::CompileFailure;
 use crate::codegen::lowering_info::Clobbers as LoweringClobbers;
+use crate::codegen::lowering_info::InputConstraint;
 use crate::codegen::lowering_info::lowering_info;
 use crate::ir::BlockId;
 use crate::ir::FrameStateId;
@@ -30,6 +32,8 @@ use crate::tables::Run;
 const DEAD_OUTPUT: u8 = 1 << 0;
 /// A value that must have a stack slot that holds it from its definition on.
 const NEEDS_SPILL: u8 = 1 << 1;
+/// Two bits, one per input the output may overwrite (see `InPlace`).
+const REUSE_INPUT: u8 = 1 << 2;
 
 /// In place of the frame state uses of a frame state: they are not listed yet.
 const NOT_LISTED: Run = Run::NOT_WRITTEN;
@@ -48,10 +52,13 @@ pub(super) struct ValueLiveness<'w> {
     /// For each node, the values whose last use (on this path) it is, as a part of `dying`.
     deaths: ZoneVec<'w, Run>,
     dying: ZoneVec<'w, NodeId>,
-    /// For each value, `DEAD_OUTPUT` and `NEEDS_SPILL`.
+    /// For each value, `DEAD_OUTPUT`, `NEEDS_SPILL` and the `REUSE_INPUT` bits.
     flags: ZoneVec<'w, u8>,
     /// The position of each node in linear order.
     pub positions: ZoneVec<'w, u32>,
+    /// For each block, the most registers of each class (indexed by `RegisterClass`) that a node of it needs with every
+    /// value live there in one.
+    pub pressure: ZoneVec<'w, [u32; 2]>,
     /// For each value, the positions of the nodes that use it as an input, in order. A phi input is used
     /// at the control node of its predecessor, where the moves into the phis are.
     uses: Lists<'w, u32>,
@@ -152,6 +159,7 @@ impl<'w> ValueLiveness<'w> {
             dying: ZoneVec::with_capacity_in(size.inputs, work),
             flags: ZoneVec::from_elem_in(0, size.nodes, work),
             positions: ZoneVec::from_elem_in(0, size.nodes, work),
+            pressure: ZoneVec::with_capacity_in(size.blocks, work),
             uses: Lists::with_capacity_in(size.nodes, size.inputs, work),
             blocks: ZoneVec::from_elem_in(0, size.nodes, work),
             use_pairs: ZoneVec::with_capacity_in(size.inputs, work),
@@ -176,6 +184,11 @@ impl<'w> ValueLiveness<'w> {
     /// The values whose last use (on this path) `node` is.
     pub fn dies_at(&self, node: NodeId) -> &[NodeId] {
         &self.dying[self.deaths[node.index()].range()]
+    }
+
+    /// Whether the output of `node` may take the register of input `index`.
+    pub fn can_overwrite_input(&self, node: NodeId, index: usize) -> bool {
+        self.flags[node.index()] & (REUSE_INPUT << index) != 0
     }
 
     /// Whether nobody uses `value`.
@@ -343,6 +356,10 @@ impl<'w> ValueLiveness<'w> {
         //               compares it where the value is defined or the block starts.
         for (index, block) in graph.blocks.iter().enumerate() {
             let mut calls = 0u32;
+            // How many values of each class are live where the walk is.
+            let mut live_counts = [0u32; 2];
+            let mut pressure = [0u32; 2];
+            let class_of = |value: NodeId| RegisterClass::of(graph.node(value).repr) as usize;
             let block_id = BlockId::from_index(index);
             let check_spill = |flags: &mut [u8], since: u32, calls: u32, value: usize| {
                 if calls != since {
@@ -356,15 +373,18 @@ impl<'w> ValueLiveness<'w> {
             // A value is live out of this block if it is live into a successor or is used by a phi
             // on the edge to that successor.
             // Marking the same value again is harmless, so we don't need to form the union.
+            let mut mark_live_out = |live: &mut [u32], live_since: &mut [u32], value: NodeId| {
+                live_counts[class_of(value)] += u32::from(live[value.index()] != mark);
+                live[value.index()] = mark;
+                live_since[value.index()] = calls;
+            };
             for &successor in graph.successors(block_id).iter() {
                 for &value in self.live_in.get(successor.index()) {
-                    self.live[value.index()] = mark;
-                    self.live_since[value.index()] = calls;
+                    mark_live_out(&mut self.live, &mut self.live_since, value);
                 }
                 for (_, input) in phi_inputs_from(graph, block_id, successor) {
                     if is_allocated_value(graph, input) {
-                        self.live[input.index()] = mark;
-                        self.live_since[input.index()] = calls;
+                        mark_live_out(&mut self.live, &mut self.live_since, input);
                     }
                 }
             }
@@ -372,6 +392,7 @@ impl<'w> ValueLiveness<'w> {
                 let node = graph.node(*node_id);
                 let output_was_live = self.live[node_id.index()] == mark;
                 if output_was_live {
+                    live_counts[class_of(*node_id)] -= 1;
                     check_spill(
                         &mut self.flags,
                         self.live_since[node_id.index()],
@@ -381,7 +402,8 @@ impl<'w> ValueLiveness<'w> {
                 } else if is_allocated_value(graph, *node_id) {
                     self.flags[node_id.index()] |= DEAD_OUTPUT;
                 }
-                let is_call = lowering_info(node).clobbers == LoweringClobbers::CallerSaved;
+                let info = lowering_info(node);
+                let is_call = info.clobbers == LoweringClobbers::CallerSaved;
                 calls += u32::from(is_call);
 
                 // A use makes the value live immediately, so another use at this node (including
@@ -391,19 +413,18 @@ impl<'w> ValueLiveness<'w> {
                 self.live[node_id.index()] = 0;
                 let mut use_value = |value: NodeId| {
                     if self.live[value.index()] == mark {
-                        return;
+                        return false;
                     }
                     self.live[value.index()] = mark;
+                    live_counts[class_of(value)] += u32::from(value != *node_id);
                     if value != *node_id || !output_was_live {
                         self.dying.push(value);
                         self.live_since[value.index()] = calls;
                     }
+                    true
                 };
-                for &input in &node.inputs {
-                    if is_allocated_value(graph, input) {
-                        use_value(input);
-                    }
-                }
+                // Mark the frame first. An input that becomes live afterwards is needed neither by an exit
+                // nor after the node, so the node can write its result over it.
                 if let Some(frame) = node.frame_state {
                     for &value in &self.frame_uses[self.frame_runs[frame.index()].range()] {
                         if value != *node_id && is_call {
@@ -412,8 +433,43 @@ impl<'w> ValueLiveness<'w> {
                         use_value(value);
                     }
                 }
+                let mut reusable = 0;
+                for (index, &input) in node.inputs.iter().enumerate() {
+                    if !is_allocated_value(graph, input) {
+                        continue;
+                    }
+                    let dies_here = use_value(input);
+                    if dies_here && index < info.in_place.input_count() {
+                        reusable |= REUSE_INPUT << index;
+                    }
+                }
                 self.deaths[node_id.index()] = Run::new(deaths, self.dying.len());
+                let mut needed = live_counts;
+                needed[RegisterClass::General as usize] += u32::from(info.temps);
+                // Constants take a register where the node needs them in one.
+                for index in 0..info.inputs.len() {
+                    let input = node.inputs[index];
+                    if matches!(graph.node(input).op, Op::Constant(_))
+                        && matches!(
+                            info.inputs.get(index),
+                            InputConstraint::Register | InputConstraint::Fixed(_)
+                        )
+                        && !node.inputs[..index].contains(&input)
+                    {
+                        needed[class_of(input)] += 1;
+                    }
+                }
+                // The output takes one too, unless it is computed in that of an input that dies.
+                if reusable != 0 {
+                    self.flags[node_id.index()] |= reusable;
+                } else if is_allocated_value(graph, *node_id) {
+                    needed[class_of(*node_id)] += 1;
+                }
+                for (most, needed) in pressure.iter_mut().zip(needed) {
+                    *most = (*most).max(needed);
+                }
             }
+            self.pressure.push(pressure);
             for phi in &block.phis {
                 if self.live[phi.index()] != mark {
                     self.flags[phi.index()] |= DEAD_OUTPUT;

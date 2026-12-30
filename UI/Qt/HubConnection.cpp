@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashMap.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
@@ -13,6 +14,8 @@
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportOutbox.h>
+#include <LibWebView/ExtensionPlaces.h>
+#include <LibWebView/HistoryStore.h>
 #include <LibWebView/NotificationBackend.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
@@ -24,6 +27,8 @@
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SuggestionProvider.h>
+#include <UI/Qt/SystemIdleTime.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
@@ -56,8 +61,9 @@ HubConnection* HubConnection::the_if_connected()
     return s_the;
 }
 
-void HubConnection::did_initialize()
+void HubConnection::did_initialize(Optional<URL::URL> new_tab_page_override)
 {
+    m_new_tab_page_override = move(new_tab_page_override);
     m_did_initialize = true;
     set_peer_owns_this_process(true);
 }
@@ -385,74 +391,153 @@ void HubConnection::window_request(WebView::WindowRequest request, IPC::Reply<Op
     Application::the().do_window_request(request, move(reply));
 }
 
-void HubConnection::extension_history_search(WebView::ExtensionHistorySearch search, IPC::Reply<Vector<WebView::ExtensionHistoryPage>> reply)
+void HubConnection::extension_idle_time(IPC::Reply<u64> reply)
 {
-    auto answer = [reply = move(reply)](Vector<WebView::HistoryEntry> entries) {
-        Vector<WebView::ExtensionHistoryPage> pages;
-        pages.ensure_capacity(entries.size());
-        for (auto& entry : entries)
-            pages.unchecked_append({ .url = move(entry.url), .title = move(entry.title), .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time });
-        reply(pages);
-    };
+    query_system_idle_seconds([reply = move(reply)](u64 seconds) { reply(seconds); });
+}
+
+void HubConnection::extension_history_search(WebView::ExtensionHistorySearch search, IPC::Reply<Optional<Vector<WebView::ExtensionHistoryPage>>> reply)
+{
     // NB: Without a database connection of its own, the omnibox thread does not see the history of the UI's store.
-    Application::the().autocomplete_service().search_history(search, [search = search, answer = move(answer)](auto entries) mutable {
+    Application::the().autocomplete_service().search_history(search, [search, reply = move(reply)](auto entries) {
         if (!entries.has_value())
-            entries = Application::history_store().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true });
-        answer(entries.release_value());
+            entries = search.find_in(Application::history_store());
+        reply(search.pages_from(entries.release_value()));
     });
 }
 
-// NB: Extensions get only the closed tabs of windows that are not private, and only those that were closed alone, as
-//     the sessions API gives no closed windows.
-void HubConnection::extension_read_closed_tabs(IPC::Reply<String> reply)
+bool HubConnection::record_history_visit(WebView::ExtensionHistoryVisit const& visit)
 {
-    static constexpr size_t max_closed_tabs = 25;
+    auto recorded = Application::history_store().record_visit(visit.url, visit.title, UnixDateTime::from_milliseconds_since_epoch(visit.time_in_milliseconds), visit.transition);
+    if (!recorded.entry.has_value())
+        return false;
+    async_history_page_visited(WebView::ExtensionPlaces::history_page(*recorded.entry), recorded.title_changed);
+    return true;
+}
+
+void HubConnection::extension_add_history_visit(WebView::ExtensionHistoryVisit visit, IPC::Reply<bool> reply)
+{
+    reply(record_history_visit(visit));
+}
+
+bool HubConnection::remove_history_entry(URL::URL const& url)
+{
+    // NB: What was typed to reach a bookmarked page stays, so the omnibox keeps offering it.
+    auto remove_engagements = Application::bookmark_store().is_bookmarked(url, URL::ExcludeFragment::Yes) ? WebView::RemoveHistoryEntryEngagements::No : WebView::RemoveHistoryEntryEngagements::Yes;
+    auto result = Application::the().autocomplete_service().remove_history_entry(Application::history_store(), url, remove_engagements);
+    if (result == WebView::HistoryStore::Removal::Removed)
+        async_history_pages_removed(false, Vector<String> { url.serialize(URL::ExcludeFragment::Yes) });
+    return result != WebView::HistoryStore::Removal::Failed;
+}
+
+void HubConnection::extension_remove_history_entry(URL::URL url, IPC::Reply<bool> reply)
+{
+    reply(remove_history_entry(url));
+}
+
+void HubConnection::extension_clear_history(IPC::Reply<bool> reply)
+{
+    // history.deleteAll() clears the visit history, leaving recently closed tabs available to restore.
+    auto success = Application::the().autocomplete_service().clear_history_since(Application::history_store(), UnixDateTime::earliest());
+    if (success)
+        async_history_pages_removed(true, {});
+    reply(success);
+}
+
+// The sessions API lists tabs closed individually and whole windows, outside private browsing.
+// A window left by an interrupted run is offered separately by startup recovery.
+void HubConnection::extension_read_closed_sessions(u64 max_results, IPC::Reply<String> reply)
+{
+    // A window ID is meaningful to extensions only while the original window is still around.
+    HashMap<SessionWindowId, u64> window_keys;
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (window && window->is_private() == WebView::IsPrivate::No && window->session_window_id().has_value())
+            window_keys.set(*window->session_window_id(), window->hub_window_key());
+    }
     auto& session = Application::session_store(WebView::IsPrivate::No);
-    JsonArray array;
-    for (auto const& unit : session.recently_closed_units(NumericLimits<size_t>::max())) {
-        if (unit.was_window || unit.tab_count != 1)
-            continue;
+    Vector<JsonObject> entries;
+    for (auto const& unit : session.recently_closed_units(max_results, SessionStore::ClosedUnitsFor::ExtensionList)) {
         JsonObject object;
         object.set("id"sv, static_cast<u64>(unit.id));
-        object.set("url"sv, unit.active_url.serialize());
         object.set("closedAt"sv, unit.closed_at.milliseconds_since_epoch());
-        if (unit.source_tab_index.has_value() && *unit.source_tab_index >= 0)
-            object.set("index"sv, *unit.source_tab_index);
-        object.set("pinned"sv, unit.pinned);
-        array.must_append(move(object));
-        if (array.size() == max_closed_tabs)
-            break;
+        if (unit.was_window) {
+            JsonArray tabs;
+            for (auto const& tab : unit.tabs) {
+                JsonObject item;
+                item.set("url"sv, tab.url.serialize());
+                item.set("active"sv, tab.active);
+                item.set("pinned"sv, tab.pinned);
+                if (tab.source_view_id.has_value())
+                    item.set("sourceView"sv, *tab.source_view_id);
+                tabs.must_append(move(item));
+            }
+            object.set("tabs"sv, move(tabs));
+            object.set("maximized"sv, unit.maximized);
+        } else {
+            object.set("url"sv, unit.active_url.serialize());
+            if (unit.source_view_id.has_value())
+                object.set("sourceView"sv, *unit.source_view_id);
+            if (unit.source_window_id.has_value()) {
+                if (auto key = window_keys.get(*unit.source_window_id); key.has_value())
+                    object.set("window"sv, *key);
+            }
+            if (unit.source_tab_index.has_value() && *unit.source_tab_index >= 0)
+                object.set("index"sv, *unit.source_tab_index);
+            object.set("pinned"sv, unit.pinned);
+        }
+        entries.append(move(object));
     }
-    reply(array.serialized());
+    reply(WebView::ExtensionPlaces::serialize_closed_sessions(entries));
 }
 
-void HubConnection::extension_restore_closed_tab(Optional<u64> closed_tab_id, IPC::Reply<Optional<String>, u64> reply)
+void HubConnection::extension_forget_closed_session(Optional<u64> source_window_key, u64 closed_session_id, bool is_window, IPC::Reply<bool> reply)
+{
+    Optional<SessionWindowId> source_window_id;
+    if (source_window_key.has_value()) {
+        auto* window = as_if<BrowserWindow>(Application::window_with_hub_key(*source_window_key));
+        if (!window || window->is_private() == WebView::IsPrivate::Yes || !window->session_window_id().has_value()) {
+            reply(false);
+            return;
+        }
+        source_window_id = window->session_window_id();
+    }
+    auto& session = Application::session_store(WebView::IsPrivate::No);
+    auto result = session.forget_closed_unit(source_window_id, static_cast<SessionWindowId>(closed_session_id), is_window);
+    reply(!result.is_error() && result.value());
+}
+
+void HubConnection::extension_restore_closed_session(Optional<u64> closed_session_id, IPC::Reply<Optional<String>, u64, Optional<u64>> reply)
 {
     auto& session = Application::session_store(WebView::IsPrivate::No);
-    auto closed_tabs = session.recently_closed_units(NumericLimits<size_t>::max());
-    auto closed_tab = closed_tabs.find_if([&](auto const& unit) {
-        return !unit.was_window && unit.tab_count == 1 && (!closed_tab_id.has_value() || static_cast<u64>(unit.id) == *closed_tab_id);
+    auto closed_sessions = session.recently_closed_units(NumericLimits<size_t>::max(), SessionStore::ClosedUnitsFor::ExtensionRestore);
+    auto closed_session = closed_sessions.find_if([&](auto const& unit) {
+        return !closed_session_id.has_value() || static_cast<u64>(unit.id) == *closed_session_id;
     });
-    if (closed_tab == closed_tabs.end()) {
-        reply("Could not restore object using sessionId."_string, 0);
+    if (closed_session == closed_sessions.end()) {
+        reply("Could not restore object using sessionId."_string, 0, {});
         return;
     }
-    // NB: As in other browsers, the tab opens in the window it was closed from, or else in the active window.
-    auto* window = Application::the().non_private_window_if_any();
-    if (auto* active_window = Application::the().active_window_if_any(); active_window && active_window->is_private() == WebView::IsPrivate::No)
-        window = active_window;
-    auto* tab = Application::the().reopen_recently_closed_tab(window, closed_tab->id, Application::ReopenClosedWindow::InNewWindow);
-    if (!tab) {
-        reply("The tab could not be reopened"_string, 0);
+    auto& application = Application::the();
+    auto restored = application.reopen_closed_session_for_extension(*closed_session);
+    if (!restored.has_value()) {
+        reply("The session could not be reopened"_string, 0, {});
         return;
     }
-    reply({}, tab->view().view_id());
+    application.update_reopen_recently_closed_actions();
+    async_closed_sessions_changed();
+    reply({}, restored->tab_id, restored->window_key);
 }
 
 // NB: Extensions see no favicons of bookmarks, so the items go without them.
 void HubConnection::extension_bookmarks_read(IPC::Reply<String> reply)
 {
     reply(Application::bookmark_store().serialize_items().serialized());
+}
+
+void HubConnection::extension_bookmarks_edit(String edit_json, IPC::Reply<String> reply)
+{
+    reply(WebView::ExtensionPlaces::edit_bookmarks(Application::bookmark_store(), edit_json));
 }
 
 void HubConnection::app_display_error_dialog(String message)
@@ -465,10 +550,17 @@ void HubConnection::app_display_openssl_mismatch(String curl_openssl_version, St
     Application::the().display_openssl_mismatch(curl_openssl_version, linked_openssl_version);
 }
 
-void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] Optional<URL::URL> release_notes, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
+void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] Optional<URL::URL> release_notes, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] bool has_artifact, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
 {
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    Application::the().display_update_check_result(kind, version, release_notes, install_method, trigger);
+    Application::the().display_update_check_result(kind, version, release_notes, install_method, has_artifact, trigger);
+#endif
+}
+
+void HubConnection::app_finish_update_download([[maybe_unused]] String version, [[maybe_unused]] WebView::UpdateDownloadResult result, [[maybe_unused]] ByteString path)
+{
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    Application::the().finish_update_download(version, result, move(path));
 #endif
 }
 
@@ -543,8 +635,36 @@ void HubConnection::pip_close(u64 view_id)
     Application::the().close_picture_in_picture_window(view_id);
 }
 
-void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts)
+void HubConnection::new_tab_page_override_changed(Optional<URL::URL> url)
 {
+    if (m_new_tab_page_override == url)
+        return;
+    m_new_tab_page_override = move(url);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->new_tab_page_url_changed();
+    }
+}
+
+void HubConnection::extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion> suggestions)
+{
+    SuggestionProvider::suggestions_changed(view_id, load_serial, query_id, move(suggestions));
+}
+
+void HubConnection::extension_default_suggestion_changed(u64 load_serial, String description)
+{
+    for (auto& entry : m_extension_keywords) {
+        if (entry.load_serial == load_serial) {
+            entry.description = move(description);
+            SuggestionProvider::default_suggestion_changed(load_serial, entry.description);
+            return;
+        }
+    }
+}
+
+void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords)
+{
+    m_extension_keywords = move(keywords);
     if (shortcuts == m_extension_shortcuts && private_shortcuts == m_private_extension_shortcuts)
         return;
     m_extension_shortcuts = move(shortcuts);
@@ -601,7 +721,7 @@ void HubConnection::extension_sidebar_close(u64 view_id)
 
 // The popup opens in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
 // moved on before it opened, so it closes. It stays hidden until its page is ready to be seen.
-void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size)
+void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, WebView::ExtensionButton button, Gfx::IntSize size)
 {
     auto* owner_view = RemoteView::find(owner_view_id);
     auto* window = Application::the().window_of_view(owner_view_id);
@@ -617,7 +737,7 @@ void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String 
         if (action.extension_id == extension_id)
             extension_name = qstring_from_ak_string(action.display_name);
     }
-    window->toolbar().open_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
+    window->toolbar().open_extension_popup(*owner_view, view_id, extension_id, button, extension_name, size);
 }
 
 void HubConnection::extension_popup_resize(u64 view_id, Gfx::IntSize size)
@@ -697,6 +817,17 @@ Core::GeolocationProvider* HubConnection::ensure_geolocation_provider()
     m_geolocation_provider = provider.release_value();
     m_geolocation_provider->on_authorization_change = [this] {
         async_geolocation_authorization_changed(m_geolocation_provider->authorization());
+    };
+    m_geolocation_provider->on_system_prompt_change = [this](bool is_asking_user) {
+        m_geolocation_prompt = is_asking_user ? make<SystemPrompt>() : OwnPtr<SystemPrompt> {};
+    };
+    // A question would end full screen, and a try that fails without one looks the same as one that asks.
+    m_geolocation_provider->may_ask_user_unprompted = [] {
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            if (auto* window = as_if<BrowserWindow>(widget); window && window->fullscreen_mode().is_api_fullscreen())
+                return false;
+        }
+        return true;
     };
     async_geolocation_authorization_changed(m_geolocation_provider->authorization());
     return m_geolocation_provider.ptr();
@@ -815,7 +946,22 @@ void HubConnection::capture_request_authorization(WebView::CaptureDevice device,
     auto* authorizer = Application::the().capture_authorizer();
     if (!authorizer)
         return reply(WebView::CaptureAuthorization::Authorized);
-    authorizer->request_authorization(device, move(reply));
+    if (authorizer->authorization(device) != WebView::CaptureAuthorization::NotDetermined)
+        return authorizer->request_authorization(device, move(reply));
+    authorizer->request_authorization(device, [reply = move(reply), prompt = make<SystemPrompt>()](WebView::CaptureAuthorization authorization) mutable {
+        reply(authorization);
+    });
+}
+
+void HubConnection::system_prompt_did_open()
+{
+    m_system_prompts_of_hub.append(make<SystemPrompt>());
+}
+
+void HubConnection::system_prompt_did_close()
+{
+    if (!m_system_prompts_of_hub.is_empty())
+        (void)m_system_prompts_of_hub.take_last();
 }
 
 void HubConnection::default_browser_make_default(IPC::Reply<WebView::MakeDefaultBrowserResult> reply)
@@ -979,45 +1125,20 @@ void HubConnection::web_ui_closed(u64 web_ui_id)
     Application::web_ui_pages().page_closed(web_ui_id);
 }
 
-void HubConnection::set_settings_from_hub(JsonValue const& settings)
-{
-    m_last_known_settings = settings.as_object();
-}
-
-void HubConnection::send_settings_changes(JsonValue const& settings)
-{
-    auto changes = WebView::Settings::changes_between(m_last_known_settings, settings.as_object());
-    if (changes.is_empty())
-        return;
-
-    m_last_known_settings = settings.as_object();
-    auto change_id = m_next_settings_change_id++;
-    async_update_settings(change_id, JsonValue { changes }.serialized().to_byte_string());
-    m_unconfirmed_settings_changes.append({ change_id, move(changes) });
-}
-
 void HubConnection::settings_changed(ByteString settings_json, u64 last_applied_change_id)
 {
-    auto settings = JsonValue::from_string(settings_json);
-    if (settings.is_error() || !settings.value().is_object())
-        return;
-
-    // NB: What the Hub sent can be older than a change made here, which must not go away until the Hub has it.
-    m_unconfirmed_settings_changes.remove_all_matching([&](auto const& change) { return change.id <= last_applied_change_id; });
-    auto& new_settings = settings.value().as_object();
-    for (auto const& change : m_unconfirmed_settings_changes)
-        WebView::Settings::apply_changes(new_settings, change.changes);
-    m_last_known_settings = new_settings;
-
-    auto current_settings = Application::settings().serialize_json();
-    if (WebView::Settings::changes_between(current_settings.as_object(), new_settings).is_empty())
-        return;
-    Application::settings().replace_with_json(settings.value(), WebView::Settings::PersistChange::No);
+    Application::settings().follow_hub(settings_json, last_applied_change_id);
 }
 
 void HubConnection::private_host_settings_forgotten()
 {
     Application::settings().forget_private_host_settings();
+}
+
+void HubConnection::view_refresh_extension_menu(u64 view_id, u64 request_id, WebView::ExtensionMenu menu)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->extension_menu_request_id == request_id && view->on_refresh_extension_menu)
+        view->on_refresh_extension_menu(menu);
 }
 
 void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request)
@@ -1082,12 +1203,6 @@ void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
     }
 }
 
-void HubConnection::view_load_start(u64 view_id)
-{
-    if (auto* view = RemoteView::find(view_id); view && view->on_load_start)
-        view->on_load_start();
-}
-
 void HubConnection::view_load_finish(u64 view_id, URL::URL url)
 {
     auto* view = RemoteView::find(view_id);
@@ -1110,10 +1225,16 @@ void HubConnection::view_activate_tab_and_window(u64 view_id)
         view->on_activate_tab_and_window();
 }
 
-void HubConnection::view_discard(u64 view_id)
+void HubConnection::view_set_tab_successor(u64 view_id, Optional<u64> successor_id)
+{
+    if (auto* view = RemoteView::find(view_id))
+        view->set_tab_successor(successor_id);
+}
+
+void HubConnection::view_discard(u64 view_id, u64 generation)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_discard)
-        view->on_discard();
+        view->on_discard(generation);
 }
 
 void HubConnection::view_close(u64 view_id)
@@ -1247,6 +1368,12 @@ void HubConnection::view_before_browser_initiated_navigation(u64 view_id)
         view->on_before_browser_initiated_navigation();
 }
 
+void HubConnection::view_history_traversal_from_input(u64 view_id, u64 input_id)
+{
+    if (auto* view = RemoteView::find(view_id))
+        view->did_traverse_history_from_input(input_id);
+}
+
 void HubConnection::view_request_accept_dialog(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_accept_dialog)
@@ -1337,12 +1464,18 @@ void HubConnection::view_pointer_lock_change(u64 view_id, bool locked, String ho
         view->on_pointer_lock_change(locked, host);
 }
 
-void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
+void HubConnection::view_request_color_picker(u64 view_id, u64 picker_id, Color current_color)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_color_picker)
-        view->on_request_color_picker(move(current_color));
+        view->on_request_color_picker(picker_id, move(current_color));
     else
-        async_view_color_picker_update(view_id, Optional<Color> {}, Web::HTML::ColorPickerUpdateState::Closed);
+        async_view_color_picker_update(view_id, picker_id, Optional<Color> {}, Web::HTML::ColorPickerUpdateState::Closed);
+}
+
+void HubConnection::view_withdraw_color_picker(u64 view_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_withdraw_color_picker)
+        view->on_withdraw_color_picker();
 }
 
 void HubConnection::view_request_paste_confirmation(u64 view_id, IPC::Reply<bool> reply)

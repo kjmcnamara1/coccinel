@@ -14,6 +14,7 @@ use super::super::input_types::{StyleEnvironment, TransactionFactSide};
 use super::super::selector_evaluation::StructuralRead;
 use super::super::*;
 use super::drive::DriveRecords;
+use super::rule_changes::EntrySet;
 use super::traversal::InitialStyle;
 use super::write_once::WriteOnce;
 use crate::css::computed_values::{GroupSeed, GroupValueFacts, LonghandID};
@@ -87,7 +88,7 @@ impl RecordHeader {
         use std::sync::atomic::Ordering::Relaxed;
         let _ = self
             .0
-            .fetch_update(Relaxed, Relaxed, |header| Some((header & !mask) | bits));
+            .try_update(Relaxed, Relaxed, |header| Some((header & !mask) | bits));
     }
 
     fn set_holds_image_values(&self, holds_image_values: bool) {
@@ -126,7 +127,7 @@ impl RecordHeader {
         assert!(id.slot() <= InstalledRecordID::MAX_SLOT && id.generation() <= InstalledRecordID::MAX_GENERATION);
         let identity = u64::from(id.slot()) << Self::SLOT_SHIFT | u64::from(id.generation()) << Self::GENERATION_SHIFT;
         self.0
-            .fetch_update(Relaxed, Relaxed, |header| {
+            .try_update(Relaxed, Relaxed, |header| {
                 ((header >> Self::SLOT_SHIFT) & Self::SLOT_MASK == Self::NO_SLOT)
                     .then_some((header & !Self::IDENTITY_MASK) | identity)
             })
@@ -284,6 +285,7 @@ pub(crate) struct ComputationReads {
     /// Whether the element's `display` computed to `none` only through the custom properties its
     /// animations sampled, and so to something else when ignoring them.
     pub(in crate::css::style) display_none_is_animated: bool,
+    pub(in crate::css::style) display_none_from_content_blocker: bool,
 }
 
 /// What a style records of its computation beyond its values: the flags beside its values, what
@@ -322,8 +324,8 @@ const _: () = assert!(size_of::<Record>() == 64);
 const _: () = assert!(std::mem::offset_of!(Record, payloads) == 0);
 const _: () = assert!(std::mem::offset_of!(Record, header) == 56);
 const _: () = assert!(size_of::<RecordFacts>() == 4);
-const _: () = assert!(size_of::<GroupValueFacts>() == 40);
-const _: () = assert!(size_of::<RareStyleFacts>() == 128);
+const _: () = assert!(size_of::<GroupValueFacts>() == 32);
+const _: () = assert!(size_of::<RareStyleFacts>() == 120);
 
 /// The scopes an element's winning `animation-name` and `position-try-fallbacks` were declared in, packed into one
 /// word, since every record with a style of its own holds them.
@@ -636,7 +638,7 @@ impl ChildImpact {
     /// Which children of an element computing `new` where it computed `old` compute anew, where
     /// they inherited `inherited`.
     pub(super) fn of_records(new: &Record, old: &Record, inherited: &crate::css::computed_values::StyleGroups) -> Self {
-        // An inherited longhand no group holds reaches the children through the table alone.
+        // An inherited longhand that is no field of a group reaches the children by its value alone.
         let ungrouped_inherited_moved = || {
             crate::css::computed_values::StyleGroupMasks::get()
                 .ungrouped_inherited()
@@ -658,7 +660,8 @@ impl ChildImpact {
             || new.effective_color_scheme() != old.effective_color_scheme()
             || new.facts().publication_dependency_flags() != old.facts().publication_dependency_flags()
             || new.facts().display != old.facts().display
-            || ungrouped_inherited_moved()
+            // OPTIMIZATION: Styles often share the inherited set, which holds all of these values.
+            || (!new.value_groups().shares_inherited_groups_with(old.value_groups()) && ungrouped_inherited_moved())
         {
             return ChildImpact::All;
         }
@@ -814,6 +817,17 @@ impl Record {
         self.value_groups().value(longhand.property())
     }
 
+    /// Whether a value may resolve against the size of the viewport: as a length, through a font that does, or in a
+    /// media feature that it tests.
+    pub(super) fn may_read_viewport(&self) -> bool {
+        use crate::css::style::input_types::StyleEnvironment;
+
+        let environment_reads = self.rare().reads.environment_reads;
+        self.facts().dependency_flags() & crate::css::computed_longhand_table::DEPENDS_ON_VIEWPORT_METRICS != 0
+            || environment_reads.intersects(StyleEnvironment::VIEWPORT)
+            || environment_reads.intersects(StyleEnvironment::MEDIA_FEATURES)
+    }
+
     /// The value a group build reads for `property`: its recorded currentcolor-dependent specified
     /// value where a drive did not evaluate it, else its computed value.
     pub(in super::super) fn effective_value(&self, property: u16) -> &RetainedStyleValueData {
@@ -863,7 +877,12 @@ impl Record {
         self.header.installed_record()
     }
 
-    /// The pseudo-elements of the element that generate a box.
+    /// Whether the element holding the record matches rules for `::first-line`.
+    pub(crate) fn matches_first_line_rules(&self) -> bool {
+        self.pseudo_element_styles().bits() & (1 << super::super::publication::pseudo_kind::FIRST_LINE) != 0
+    }
+
+    /// The pseudo-elements of the element that rules style.
     pub(in super::super) fn pseudo_element_styles(&self) -> PseudoElementStyles {
         self.rare().pseudo_element_styles
     }
@@ -1215,7 +1234,7 @@ impl RetainedState {
 
     /// The custom properties the animations of `node` sampled, where the host sampled them over
     /// the environment of the record the element holds, borrowed.
-    fn sampled_custom_property_store(
+    pub(crate) fn sampled_custom_property_store(
         &self,
         node: StyleNodeID,
     ) -> Option<Option<&Arc<crate::css::custom_properties::CustomPropertyStore>>> {
@@ -1706,6 +1725,17 @@ impl RetainedRecords {
         // elements do, one per record and set of pseudo-elements, which elements sharing a style
         // share.
         let mut with_pseudo_element_styles: HashMap<(usize, PseudoElementStyles), Arc<Record>> = HashMap::default();
+        // OPTIMIZATION: Elements sharing a new record mostly shared the one it replaces too, so each two records are
+        //               compared once.
+        // NB: This holds the new record, and the old one stays held here or in `replaced`, so that no other record
+        //     takes the place of either in the meantime.
+        let mut compared: HashMap<[*const Record; 2], (Arc<Record>, bool)> = HashMap::default();
+        let mut hold_the_same = |new: &Arc<Record>, old: &Arc<Record>| {
+            compared
+                .entry([Arc::as_ptr(new), Arc::as_ptr(old)])
+                .or_insert_with(|| (new.clone(), new.holds_the_same_as(old)))
+                .1
+        };
         let styled = styled.into_iter();
         let mut ahead = styled.clone().skip(RECORDS_AHEAD);
         for node in styled {
@@ -1740,7 +1770,7 @@ impl RetainedRecords {
                         if new.0 != old.0 {
                             same_pseudo_element_records = false;
                         } else if !Arc::ptr_eq(&new.1, &old.1) {
-                            match new.1.holds_the_same_as(&old.1) {
+                            match hold_the_same(&new.1, &old.1) {
                                 true => new.1 = old.1.clone(),
                                 false => same_pseudo_element_records = false,
                             }
@@ -1748,7 +1778,7 @@ impl RetainedRecords {
                     }
                     let same_record = match &retained.held {
                         Some(old) if Arc::ptr_eq(&old.record, &held.record) => true,
-                        Some(old) if held.record.holds_the_same_as(&old.record) => {
+                        Some(old) if hold_the_same(&held.record, &old.record) => {
                             held.record = old.record.clone();
                             true
                         }
@@ -1791,19 +1821,18 @@ impl RetainedRecords {
         cells.release();
     }
 
-    /// Drop any held match list that references an entry flagged in `is_dead`, without copying
+    /// Drop any held match list that references an entry of `dead`, without copying
     /// pages or interning tables when live entry numbers did not change.
-    pub(super) fn drop_dead_matches(&mut self, is_dead: &[bool]) {
+    pub(super) fn drop_dead_matches(&mut self, dead: &EntrySet) {
         // NB: Elements sharing a style hold one list, which is checked once. The lists dropped are
         //     kept until the end, so that no other list takes the place of one of them.
         let mut checked: HashMap<*const u32, bool> = HashMap::default();
         let mut dropped: Vec<MatchList> = Vec::new();
         let mut has_dead = |matches: &MatchList| {
-            *checked.entry(matches.as_ptr()).or_insert_with(|| {
-                matches
-                    .iter()
-                    .any(|&entry| is_dead.get(entry as usize).copied().unwrap_or(false))
-            })
+            !dead.starts_after(matches)
+                && *checked
+                    .entry(matches.as_ptr())
+                    .or_insert_with(|| dead.contains_any(matches))
         };
         for page_index in 0..self.pages.len() {
             if !self.pages[page_index].iter().any(|slot| {
@@ -2056,6 +2085,8 @@ pub(super) struct Records<'a> {
     /// Whether children inherit the after-change styles of their parents, as a starting style does: the compositions
     /// that hold no values of transitions, and the records beneath the others.
     inherits_after_change_styles: bool,
+    /// The font the animations of an element or pseudo-element set, which its style computes against.
+    animated_font: Option<&'a super::drive::AnimatedFontValues>,
 }
 
 /// Whether the computed values `payloads` hold generate boxes, or have descendants that do.
@@ -2079,6 +2110,15 @@ impl<'a> Records<'a> {
             previous,
             composes_over_equal_records: None,
             inherits_after_change_styles: false,
+            animated_font: None,
+        }
+    }
+
+    /// These records, computing the style of the target `font` names against the font its animations set.
+    pub(super) fn with_animated_font(self, font: &'a super::drive::AnimatedFontValues) -> Self {
+        Self {
+            animated_font: Some(font),
+            ..self
         }
     }
 
@@ -2854,5 +2894,9 @@ impl DriveRecords for Records<'_> {
             HighlightParent::Record(record) => Some(record.view()),
             HighlightParent::Installed(record) => self.state.computed_group_sets.style_record_view(record.raw()),
         }
+    }
+
+    fn animated_font_of(&self, target: computed::ComputedStyleTarget) -> Option<&super::drive::AnimatedFontValues> {
+        self.animated_font.filter(|font| font.target == target)
     }
 }

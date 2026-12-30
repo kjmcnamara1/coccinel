@@ -9,6 +9,7 @@ if (LINUX AND NOT ANDROID)
     pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
     # The Wayland scanner is used for external activation, direct page presentation and pointer lock.
     pkg_check_modules(WAYLAND_SCANNER wayland-scanner)
+    pkg_check_modules(XSCRNSAVER IMPORTED_TARGET xscrnsaver)
     pkg_check_modules(XCB_ICCCM REQUIRED IMPORTED_TARGET xcb-icccm)
 endif()
 
@@ -19,7 +20,6 @@ add_library(ladybird_impl STATIC
     Autocomplete.cpp
     BackgroundTabLoader.cpp
     BookmarkDialog.cpp
-    BookmarkStore.cpp
     BookmarkPopover.cpp
     Bookmarks.cpp
     BookmarksBar.cpp
@@ -33,6 +33,7 @@ add_library(ladybird_impl STATIC
     ContextMenus.cpp
     CrashReportReviewWidget.cpp
     DevToolsBanner.cpp
+    DialogLifetime.cpp
     DisplaySourcePicker.cpp
     ElidedLabel.cpp
     EventLoopImplementationQt.cpp
@@ -80,6 +81,8 @@ add_library(ladybird_impl STATIC
     StringUtils.cpp
     SuggestionProvider.cpp
     SystemAppearance.cpp
+    SystemIdleTime.cpp
+    SystemPrompt.cpp
     Tab.cpp
     TabBar.cpp
     Theme.cpp
@@ -113,6 +116,10 @@ endif()
 if (LINUX AND NOT ANDROID)
     target_sources(ladybird_impl PRIVATE DefaultBrowserLinux.cpp ExternalURLActivationToken.cpp ExternalURLHandler.cpp VerticalTextCursorLinux.cpp X11Window.cpp X11Window.h)
     target_link_libraries(ladybird_impl PRIVATE LibThreading Qt::DBus PkgConfig::GIO PkgConfig::XCB_ICCCM)
+    if (XSCRNSAVER_FOUND)
+        target_link_libraries(ladybird_impl PRIVATE PkgConfig::XSCRNSAVER)
+        target_compile_definitions(ladybird_impl PRIVATE LADYBIRD_HAS_XSCREENSAVER)
+    endif()
     if (WAYLAND_CLIENT_FOUND)
         target_sources(ladybird_impl PRIVATE WaylandWindow.cpp WaylandWindow.h)
         target_link_libraries(ladybird_impl PRIVATE PkgConfig::WAYLAND_CLIENT)
@@ -311,10 +318,16 @@ if (HAS_DIRECTX)
 endif()
 
 if (WIN32)
-    target_sources(ladybird_impl PRIVATE CaptureAuthorizerWindows.cpp DefaultBrowserWindows.cpp DisplaySourcesWindows.cpp SpellCheckerWindows.cpp TouchpadGesturesWindows.cpp)
-    target_link_libraries(ladybird_impl PRIVATE dwmapi runtimeobject shlwapi)
+    target_sources(ladybird_impl PRIVATE CaptureAuthorizerWindows.cpp DefaultBrowserWindows.cpp DisplaySourcesWindows.cpp SpellCheckerWindows.cpp TouchpadGesturesWindows.cpp UpdateInstallerWindows.cpp)
+    target_link_libraries(ladybird_impl PRIVATE advapi32 crypt32 dwmapi runtimeobject shlwapi version wintrust)
 else()
     target_sources(ladybird_impl PRIVATE DisplaySources.cpp)
+endif()
+
+if (LINUX AND LADYBIRD_ENABLE_UPDATE_CHECK)
+    target_sources(ladybird_impl PRIVATE UpdateInstallerLinux.cpp)
+elseif (NOT WIN32)
+    target_sources(ladybird_impl PRIVATE UpdateInstaller.cpp)
 endif()
 
 qt_add_executable(ladybird main.cpp ladybird.qrc)
@@ -350,6 +363,10 @@ qt_deploy_runtime_dependencies(
 
     add_custom_command(TARGET ladybird POST_BUILD
         COMMAND ${CMAKE_COMMAND}
+            -DLOG=${CMAKE_CURRENT_BINARY_DIR}/ladybird-qt-deploy.log
+            -P "${LADYBIRD_SOURCE_DIR}/Meta/CMake/run_quiet.cmake"
+            --
+            ${CMAKE_COMMAND}
             -P ${ladybird_deploy_script}
         COMMAND_EXPAND_LISTS
     )

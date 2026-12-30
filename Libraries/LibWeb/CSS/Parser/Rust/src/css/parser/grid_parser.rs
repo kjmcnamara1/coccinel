@@ -15,13 +15,12 @@ use std::collections::HashMap;
 
 use super::value_parser::{
     NumericRange, ParseContext, ParseOutcome, equals_ascii_case_insensitive, is_arbitrary_substitution_function,
-    is_valid_custom_ident, parse_calculated_numeric_value_with_ranges, parse_flex_value, parse_integer_from_stream,
-    parse_length_percentage_from_stream, parse_tree_counting_value,
+    is_valid_custom_ident, parse_integer_from_stream, parse_length_percentage_from_stream, parse_numeric_from_stream,
 };
 use crate::css::css_enums::{keyword, keyword_from_ascii_case_insensitive};
 use crate::css::css_string::CssString;
 use crate::css::math_functions::math_function_from_name;
-use crate::css::parser::component_value::ComponentValue;
+use crate::css::parser::component_value::{ComponentValue, trim_whitespace};
 use crate::css::parser::token_stream::TokenStream;
 use crate::css::property_metadata::property_id;
 use crate::css::style_value::{
@@ -42,7 +41,7 @@ fn grid_track_list(
     StyleValueData::GridTrackSizeList(StyleValueBox::new(GridTrackSizeListPayload {
         is_subgrid,
         preserve_line_name_sets,
-        entries: RetainedGridTrackEntryList::from_retained_entries(entries),
+        entries: RetainedGridTrackEntryList::from_vec(entries),
     }))
 }
 
@@ -97,25 +96,7 @@ fn parse_grid_track_breadth(
         return Some(value);
     }
     tokens.position = start;
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_FLEX,
-            None,
-            NumericRange::NON_NEGATIVE,
-            name,
-            values,
-        )
-    } else {
-        parse_flex_value(value, NumericRange::NON_NEGATIVE)
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
+    parse_numeric_from_stream(context, property, tokens, VALUE_TYPE_FLEX, NumericRange::NON_NEGATIVE)
 }
 
 // https://drafts.csswg.org/css-grid-2/#typedef-line-names
@@ -160,23 +141,30 @@ enum BreadthGrammar {
     Track,
 }
 
+/// The name and the arguments of the next token, if it is the given function.
+// NB: Always inlined, because most tokens are not functions, and this check comes first for each of them.
+#[inline(always)]
+fn next_function<'a>(tokens: &mut TokenStream<'a>, expected_name: &[u8]) -> Option<(&'a [u16], &'a [ComponentValue])> {
+    tokens.discard_whitespace();
+    tokens
+        .next_token()
+        .function()
+        .filter(|(name, _)| equals_ascii_case_insensitive(name, expected_name))
+}
+
+/// Parses a minmax() whose arguments have one of the given pairs of grammars.
 fn parse_grid_minmax(
     context: &ParseContext,
     property: u16,
     tokens: &mut TokenStream<'_>,
-    min_grammar: BreadthGrammar,
-    max_grammar: BreadthGrammar,
+    values: &[ComponentValue],
+    grammars: &[(BreadthGrammar, BreadthGrammar)],
 ) -> Option<RetainedGridTrackEntry> {
-    tokens.discard_whitespace();
-    let (name, values) = tokens.next_token().function()?;
-    if !equals_ascii_case_insensitive(name, b"minmax") {
-        return None;
-    }
     let arguments = values.split(ComponentValue::is_comma).collect::<Vec<_>>();
-    if arguments.len() != 2 {
+    let [min, max] = arguments[..] else {
         return None;
-    }
-    let parse_parameter = |values: &[ComponentValue], grammar: BreadthGrammar| {
+    };
+    let parse_argument = |values: &[ComponentValue], grammar: BreadthGrammar| {
         let mut stream = TokenStream::new(values);
         let value = match grammar {
             BreadthGrammar::Fixed => parse_grid_fixed_breadth(context, property, &mut stream),
@@ -186,10 +174,34 @@ fn parse_grid_minmax(
         stream.discard_whitespace();
         stream.is_empty().then_some(value)
     };
-    let min = parse_parameter(arguments[0], min_grammar)?;
-    let max = parse_parameter(arguments[1], max_grammar)?;
+    let (min, max) = grammars.iter().find_map(|&(min_grammar, max_grammar)| {
+        Some((parse_argument(min, min_grammar)?, parse_argument(max, max_grammar)?))
+    })?;
     tokens.discard_a_token();
     Some(RetainedGridTrackEntry::minmax(min, max))
+}
+
+// fit-content( <length-percentage [0,∞]> )
+fn parse_grid_fit_content(
+    context: &ParseContext,
+    property: u16,
+    tokens: &mut TokenStream<'_>,
+    name: &[u16],
+    values: &[ComponentValue],
+) -> Option<RetainedGridTrackEntry> {
+    let mut function_tokens = TokenStream::new(values);
+    let value = parse_grid_fixed_breadth(context, property, &mut function_tokens)?;
+    function_tokens.discard_whitespace();
+    if function_tokens.has_next_token() {
+        return None;
+    }
+    tokens.discard_a_token();
+    Some(RetainedGridTrackEntry::size(StyleValueData::Function(
+        StyleValueBox::new(FunctionPayload {
+            name: CssString::from_utf16(name),
+            value: RetainedStyleValueData::from_owned(value),
+        }),
+    )))
 }
 
 // https://drafts.csswg.org/css-grid-2/#typedef-track-size
@@ -200,41 +212,14 @@ fn parse_grid_track_size(
     property: u16,
     tokens: &mut TokenStream<'_>,
 ) -> Option<RetainedGridTrackEntry> {
-    let start = tokens.position;
-    tokens.discard_whitespace();
-    if let Some((name, values)) = tokens.next_token().function() {
-        if equals_ascii_case_insensitive(name, b"minmax") {
-            if let Some(value) = parse_grid_minmax(
-                context,
-                property,
-                tokens,
-                BreadthGrammar::Inflexible,
-                BreadthGrammar::Track,
-            ) {
-                return Some(value);
-            }
-            tokens.position = start;
-            return None;
-        }
-        if equals_ascii_case_insensitive(name, b"fit-content") {
-            let mut function_tokens = TokenStream::new(values);
-            let value = parse_grid_fixed_breadth(context, property, &mut function_tokens)?;
-            function_tokens.discard_whitespace();
-            if function_tokens.has_next_token() {
-                tokens.position = start;
-                return None;
-            }
-            let function = StyleValueData::Function(StyleValueBox::new(FunctionPayload {
-                name: CssString::from_utf16(name),
-                value: RetainedStyleValueData::from_owned(value),
-            }));
-            tokens.discard_a_token();
-            return Some(RetainedGridTrackEntry::size(function));
-        }
+    const MINMAX: &[(BreadthGrammar, BreadthGrammar)] = &[(BreadthGrammar::Inflexible, BreadthGrammar::Track)];
+    if let Some((_, arguments)) = next_function(tokens, b"minmax") {
+        return parse_grid_minmax(context, property, tokens, arguments, MINMAX);
     }
-    tokens.position = start;
-    let value = parse_grid_track_breadth(context, property, tokens)?;
-    Some(RetainedGridTrackEntry::size(value))
+    if let Some((name, arguments)) = next_function(tokens, b"fit-content") {
+        return parse_grid_fit_content(context, property, tokens, name, arguments);
+    }
+    parse_grid_track_breadth(context, property, tokens).map(RetainedGridTrackEntry::size)
 }
 
 // https://drafts.csswg.org/css-grid-2/#typedef-fixed-size
@@ -245,33 +230,14 @@ fn parse_grid_fixed_size(
     property: u16,
     tokens: &mut TokenStream<'_>,
 ) -> Option<RetainedGridTrackEntry> {
-    let start = tokens.position;
-    tokens.discard_whitespace();
-    if tokens
-        .next_token()
-        .function()
-        .is_some_and(|(name, _)| equals_ascii_case_insensitive(name, b"minmax"))
-    {
-        if let Some(value) = parse_grid_minmax(context, property, tokens, BreadthGrammar::Fixed, BreadthGrammar::Track)
-        {
-            return Some(value);
-        }
-        tokens.position = start;
-        if let Some(value) = parse_grid_minmax(
-            context,
-            property,
-            tokens,
-            BreadthGrammar::Inflexible,
-            BreadthGrammar::Fixed,
-        ) {
-            return Some(value);
-        }
-        tokens.position = start;
-        return None;
+    const MINMAX: &[(BreadthGrammar, BreadthGrammar)] = &[
+        (BreadthGrammar::Fixed, BreadthGrammar::Track),
+        (BreadthGrammar::Inflexible, BreadthGrammar::Fixed),
+    ];
+    if let Some((_, arguments)) = next_function(tokens, b"minmax") {
+        return parse_grid_minmax(context, property, tokens, arguments, MINMAX);
     }
-    tokens.position = start;
-    let value = parse_grid_fixed_breadth(context, property, tokens)?;
-    Some(RetainedGridTrackEntry::size(value))
+    parse_grid_fixed_breadth(context, property, tokens).map(RetainedGridTrackEntry::size)
 }
 
 // <intrinsic-or-fixed-size> = <fixed-size> | auto | min-content | max-content |
@@ -284,57 +250,17 @@ fn parse_grid_intrinsic_or_fixed_size(
     property: u16,
     tokens: &mut TokenStream<'_>,
 ) -> Option<RetainedGridTrackEntry> {
-    let start = tokens.position;
-    tokens.discard_whitespace();
-    if let Some((name, values)) = tokens.next_token().function() {
-        if equals_ascii_case_insensitive(name, b"minmax") {
-            if let Some(value) =
-                parse_grid_minmax(context, property, tokens, BreadthGrammar::Fixed, BreadthGrammar::Track)
-            {
-                return Some(value);
-            }
-            tokens.position = start;
-            if let Some(value) = parse_grid_minmax(
-                context,
-                property,
-                tokens,
-                BreadthGrammar::Inflexible,
-                BreadthGrammar::Fixed,
-            ) {
-                return Some(value);
-            }
-            tokens.position = start;
-            if let Some(value) = parse_grid_minmax(
-                context,
-                property,
-                tokens,
-                BreadthGrammar::Inflexible,
-                BreadthGrammar::Inflexible,
-            ) {
-                return Some(value);
-            }
-            tokens.position = start;
-            return None;
-        }
-        if equals_ascii_case_insensitive(name, b"fit-content") {
-            let mut function_tokens = TokenStream::new(values);
-            let value = parse_grid_fixed_breadth(context, property, &mut function_tokens)?;
-            function_tokens.discard_whitespace();
-            if function_tokens.has_next_token() {
-                tokens.position = start;
-                return None;
-            }
-            let function = StyleValueData::Function(StyleValueBox::new(FunctionPayload {
-                name: CssString::from_utf16(name),
-                value: RetainedStyleValueData::from_owned(value),
-            }));
-            tokens.discard_a_token();
-            return Some(RetainedGridTrackEntry::size(function));
-        }
+    const MINMAX: &[(BreadthGrammar, BreadthGrammar)] = &[
+        (BreadthGrammar::Fixed, BreadthGrammar::Track),
+        (BreadthGrammar::Inflexible, BreadthGrammar::Inflexible),
+    ];
+    if let Some((_, arguments)) = next_function(tokens, b"minmax") {
+        return parse_grid_minmax(context, property, tokens, arguments, MINMAX);
     }
-    tokens.position = start;
-    let value = parse_grid_inflexible_breadth(context, property, tokens)?;
-    Some(RetainedGridTrackEntry::size(value))
+    if let Some((name, arguments)) = next_function(tokens, b"fit-content") {
+        return parse_grid_fit_content(context, property, tokens, name, arguments);
+    }
+    parse_grid_inflexible_breadth(context, property, tokens).map(RetainedGridTrackEntry::size)
 }
 
 fn parse_track_list_impl(
@@ -414,11 +340,7 @@ fn parse_grid_track_repeat_impl(
     allow_auto: bool,
     track_grammar: TrackGrammar,
 ) -> Option<RetainedGridTrackEntry> {
-    tokens.discard_whitespace();
-    let (name, values) = tokens.next_token().function()?;
-    if !equals_ascii_case_insensitive(name, b"repeat") {
-        return None;
-    }
+    let (_, values) = next_function(tokens, b"repeat")?;
     let arguments = values.split(ComponentValue::is_comma).collect::<Vec<_>>();
     if arguments.len() != 2 {
         return None;
@@ -501,11 +423,7 @@ fn parse_grid_name_repeat(
     property: u16,
     tokens: &mut TokenStream<'_>,
 ) -> Option<RetainedGridTrackEntry> {
-    tokens.discard_whitespace();
-    let (name, values) = tokens.next_token().function()?;
-    if !equals_ascii_case_insensitive(name, b"repeat") {
-        return None;
-    }
+    let (_, values) = next_function(tokens, b"repeat")?;
     let arguments = values.split(ComponentValue::is_comma).collect::<Vec<_>>();
     if arguments.len() != 2 {
         return None;
@@ -553,22 +471,17 @@ fn parse_grid_name_repeat(
 
 // https://drafts.csswg.org/css-grid-2/#typedef-track-list
 // <track-list> = [ <line-names>? [ <track-size> | <track-repeat> ] ]+ <line-names>?
+// https://drafts.csswg.org/css-grid-2/#typedef-explicit-track-list
+// <explicit-track-list> = [ <line-names>? <track-size> ]+ <line-names>?
 fn parse_grid_track_list(
     context: &ParseContext,
     property: u16,
     tokens: &mut TokenStream<'_>,
+    grammar: TrackGrammar,
 ) -> Option<Vec<RetainedGridTrackEntry>> {
     let start = tokens.position;
     let mut entries = Vec::new();
-    if parse_track_list_impl(
-        context,
-        property,
-        tokens,
-        &mut entries,
-        TrackGrammar::TrackSizeOrRepeat,
-        false,
-    ) == 0
-    {
+    if parse_track_list_impl(context, property, tokens, &mut entries, grammar, false) == 0 {
         tokens.position = start;
         return None;
     }
@@ -666,7 +579,7 @@ fn parse_grid_track_size_list(
         }
     }
     tokens.position = start;
-    let entries = parse_grid_track_list(context, property, &mut tokens)?;
+    let entries = parse_grid_track_list(context, property, &mut tokens, TrackGrammar::TrackSizeOrRepeat)?;
     tokens.discard_whitespace();
     tokens.is_empty().then(|| grid_track_list(false, false, entries))
 }
@@ -700,50 +613,31 @@ fn parse_grid_track_placement(
     property: u16,
     values: &[ComponentValue],
 ) -> Option<StyleValueData> {
+    // NB: The span keyword can come first or last. Determine the integer range
+    //     before parsing a calculation so it is clamped when it resolves.
+    let is_span_keyword = |value: &ComponentValue| {
+        value
+            .ident()
+            .is_some_and(|name| equals_ascii_case_insensitive(name, b"span"))
+    };
+    let (values, is_span) = match trim_whitespace(values) {
+        [value] if parse_keyword(value, keyword::AUTO).is_some() => return Some(auto_grid_track_placement()),
+        [first, rest @ ..] if is_span_keyword(first) => (rest, true),
+        [rest @ .., last] if is_span_keyword(last) => (rest, true),
+        values => (values, false),
+    };
+    let range = if is_span {
+        NumericRange::new(1.0, i32::MAX.into())
+    } else {
+        NumericRange::INFINITE
+    };
     let mut tokens = TokenStream::new(values);
     tokens.discard_whitespace();
-    if parse_keyword(tokens.next_token(), keyword::AUTO).is_some() {
-        tokens.discard_a_token();
-        tokens.discard_whitespace();
-        if tokens.is_empty() {
-            return Some(StyleValueData::GridTrackPlacement(StyleValueBox::new(
-                GridTrackPlacementPayload {
-                    kind: 0,
-                    value: RetainedStyleValueData::none(),
-                    has_name: false,
-                    name: crate::css::css_string::CssString::none(),
-                    implicit_start_name: crate::css::css_string::CssString::none(),
-                    implicit_end_name: crate::css::css_string::CssString::none(),
-                },
-            )));
-        }
-        return None;
-    }
-
-    let mut is_span = false;
     let mut parsed_name: Option<Vec<u16>> = None;
     let mut parsed_integer = None;
     while tokens.has_next_token() {
-        if tokens
-            .next_token()
-            .ident()
-            .is_some_and(|identifier| equals_ascii_case_insensitive(identifier, b"span"))
-        {
-            if is_span {
-                return None;
-            }
-            tokens.discard_a_token();
-            tokens.discard_whitespace();
-            // NB: span may follow the integer or name only when it is the final token, not when it
-            //     separates the two.
-            if tokens.has_next_token() && (parsed_name.is_some() || parsed_integer.is_some()) {
-                return None;
-            }
-            is_span = true;
-            continue;
-        }
         if let Some(identifier) = tokens.next_token().ident()
-            && is_valid_custom_ident(identifier, &["auto"])
+            && is_valid_custom_ident(identifier, &["auto", "span"])
         {
             if parsed_name.is_some() {
                 return None;
@@ -754,15 +648,7 @@ fn parse_grid_track_placement(
             continue;
         }
         if parsed_integer.is_none()
-            && let Some(integer) = parse_tree_counting_value(context, tokens.next_token(), 1)
-        {
-            parsed_integer = Some(integer);
-            tokens.discard_a_token();
-            tokens.discard_whitespace();
-            continue;
-        }
-        if parsed_integer.is_none()
-            && let Some(integer) = parse_integer_from_stream(context, property, &mut tokens, NumericRange::INFINITE)
+            && let Some(integer) = parse_integer_from_stream(context, property, &mut tokens, range)
         {
             parsed_integer = Some(integer);
             tokens.discard_whitespace();
@@ -802,10 +688,7 @@ fn parse_grid_track_placement(
             },
         )));
     }
-    if is_span
-        && (parsed_integer.is_some() || has_name)
-        && !matches!(parsed_integer, Some(StyleValueData::Integer { value }) if value <= 0)
-    {
+    if is_span && (parsed_integer.is_some() || has_name) {
         return Some(StyleValueData::GridTrackPlacement(StyleValueBox::new(
             GridTrackPlacementPayload {
                 kind: 1,
@@ -1031,11 +914,12 @@ fn parse_grid_template_area_form(context: &ParseContext, values: &[ComponentValu
     tokens.discard_whitespace();
     let columns = if tokens.has_next_token() && tokens.next_token().is_delim(b'/') {
         tokens.discard_a_token();
-        let start = tokens.position;
-        let columns = parse_grid_track_list(context, property_id::GRID_TEMPLATE_COLUMNS, &mut tokens)?;
-        if tokens.position == start {
-            return None;
-        }
+        let columns = parse_grid_track_list(
+            context,
+            property_id::GRID_TEMPLATE_COLUMNS,
+            &mut tokens,
+            TrackGrammar::TrackSize,
+        )?;
         grid_track_list(false, false, columns)
     } else {
         grid_track_list(false, false, Vec::new())

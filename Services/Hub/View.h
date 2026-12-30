@@ -7,6 +7,7 @@
 #pragma once
 
 #include <Hub/HubClientEndpoint.h>
+#include <Hub/HubServerEndpoint.h>
 #include <LibIPC/ReplyScope.h>
 #include <LibWebView/ViewImplementation.h>
 
@@ -32,6 +33,9 @@ public:
         bool websites_prefer_dark { false };
         // The view of a tab can open others and ask the user about things, unlike that of a Picture-in-Picture window.
         bool is_tab { true };
+        bool wait_for_window_report { false };
+        Optional<u64> restore_extension_values_from {};
+        Optional<TabToDuplicate> duplicate {};
         bool scales_frames_to_fit { false };
         bool is_extension_popup { false };
         Optional<u64> extension_sidebar_window {};
@@ -69,7 +73,7 @@ private:
     virtual void did_change_state() override { push_state_to_ui(); }
     virtual void did_unregister_view_id() override;
     virtual bool supports_discarding() const override { return m_is_tab; }
-    virtual void did_request_discard() override;
+    virtual void did_request_discard(u64 generation) override;
     virtual Web::DevicePixelSize viewport_size() const override { return m_viewport_size; }
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const override { return widget_position; }
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const override { return content_position; }

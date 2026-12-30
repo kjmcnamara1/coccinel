@@ -96,7 +96,7 @@ pub(crate) fn range_exception(exception: RangeException, argument: u32) -> Excep
         RangeException::PreInsertValidity => unreachable!("a range method that inserts answers a RangeOutcome"),
         RangeException::CloneThrew => unreachable!("the slot of the clone holds the exception"),
     };
-    Exception::Dom(name, Utf16String::from_utf8(&message))
+    Exception::dom(name, &message)
 }
 
 /// The DOMException that libweb_rust's answer `outcome` to a range method that changes the tree says to throw, which is
@@ -124,9 +124,16 @@ pub(crate) struct Range {
 
 impl Wrappable for Range {}
 
-impl Inherits<AbstractRange> for Range {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, core) == 0;
+const _: () = {
+    use crate::bindings::interface::Wrapped;
+    assert!(offset_of!(Range, core) == 0);
+    assert!(Wrapped::<Range>::IMPLEMENTATION_OFFSET_IN_CELL == Wrapped::<AbstractRange>::IMPLEMENTATION_OFFSET_IN_CELL);
+};
 
+// SAFETY: Both implementations are transparent over a core that starts with RangeCore.
+unsafe impl crate::bindings::interface::InlineParent<AbstractRange> for Range {}
+
+impl Inherits<AbstractRange> for Range {
     #[inline(always)]
     fn parent(&self) -> &AbstractRange {
         AbstractRange::from_core(self.core.range())
@@ -527,7 +534,7 @@ fn create_contextual_fragment_from_compliant_input(
     //    namespace.
     let element = match element {
         Some(element) if !is_html_element_of_html_document(&element, cx) => element,
-        _ => create_body_element(node)?,
+        _ => create_body_element(node),
     };
 
     // 7. Return the result of invoking the fragment parsing algorithm steps given element, compliantString,

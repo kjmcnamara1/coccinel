@@ -191,6 +191,7 @@ pub struct TreeHost {
     pub create_document_type:
         fn(&mut HostParser<'_>, name: Utf16View<'_>, public_id: Utf16View<'_>, system_id: Utf16View<'_>) -> TreeNode,
     pub create_comment: fn(&mut HostParser<'_>, data: Utf16View<'_>) -> TreeNode,
+    pub create_processing_instruction: fn(&mut HostParser<'_>, target: Utf16View<'_>, data: Utf16View<'_>) -> TreeNode,
     pub insert_text: fn(&mut HostParser<'_>, location: AdjustedInsertionLocation, text: TreeText<'_>),
     pub add_missing_attribute: fn(&mut HostParser<'_>, element: TreeNode, local_name: &HtmlName, value: Utf16View<'_>),
     pub remove_node: fn(&mut HostParser<'_>, node: TreeNode),
@@ -215,6 +216,7 @@ pub struct TreeHost {
     pub set_template_content: fn(&mut HostParser<'_>, element: TreeNode, content: TreeNode),
     pub is_shadow_host: fn(&HostParser<'_>, node: TreeNode) -> bool,
     pub sanitizer_action: fn(&HostParser<'_>, element: TreeNode) -> SanitizerAction,
+    pub sanitizer_allows_processing_instruction_target: fn(&HostParser<'_>, target: Utf16View<'_>) -> bool,
     pub child_at_index: fn(&HostParser<'_>, parent: TreeNode, index: usize) -> Option<TreeNode>,
     pub declarative_shadow_root_attributes: fn(&HostParser<'_>, element: TreeNode) -> u32,
     pub set_script_text_from_parser: fn(&mut HostParser<'_>, element: TreeNode),
@@ -768,6 +770,9 @@ impl<'run> TreeBuilder<'run> {
     }
 
     fn run(&mut self, stop_at_insertion_point: bool) {
+        // SAFETY: The parser owns the tokenizer for the duration of this run.
+        unsafe { self.tokenizer.as_mut().parser_will_run(stop_at_insertion_point) };
+
         // NB: The tokenizer puts every token here, and the rules below read it where it is.
         let mut token = Token::default();
         loop {
@@ -822,13 +827,19 @@ impl<'run> TreeBuilder<'run> {
             if !self.next_token(&mut token, stop_at_insertion_point, cdata_allowed) {
                 break;
             }
+            let is_character = token.token_type == TokenType::Character;
+            // INTEROP: Browsers ignore nulls in HTML data before they can change the insertion
+            //          mode, consume the initial newline of a pre or listing, or close an element.
+            if is_character && token.code_point == 0 && self.should_process_token_using_html_rules(&token) {
+                self.parse_error("U+0000 character token in HTML content");
+                continue;
+            }
             if self.next_line_feed_can_be_ignored {
                 self.next_line_feed_can_be_ignored = false;
-                if token.token_type == TokenType::Character && token.code_point == '\n' as u32 {
+                if is_character && token.code_point == '\n' as u32 {
                     continue;
                 }
             }
-            let is_character = token.token_type == TokenType::Character;
             if !is_character {
                 self.flush_character_insertions();
             }
@@ -932,6 +943,14 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction given (the Document object, null).
+            let document = self.document_node();
+            self.append_processing_instruction_to_node(document, token);
+            return;
+        }
+
         // -> A DOCTYPE token
         if token.token_type == TokenType::Doctype {
             // If the DOCTYPE token's name is not "html", or the token's public identifier is not missing,
@@ -1007,6 +1026,14 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction given (the Document object, null).
+            let document = self.document_node();
+            self.append_processing_instruction_to_node(document, token);
+            return;
+        }
+
         if token.is_start_tag_named(tag_id!("html")) {
             let document = self.document_node();
             self.insert_html_element_for_document(token, document);
@@ -1061,6 +1088,13 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
+            return;
+        }
+
         if token.is_start_tag_named(tag_id!("html")) {
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
@@ -1105,8 +1139,12 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
-        // FIXME: -> A processing instruction token
-        //     Insert a processing instruction.
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
+            return;
+        }
 
         // -> A DOCTYPE token
         if token.token_type == TokenType::Doctype {
@@ -1279,6 +1317,7 @@ impl<'run> TreeBuilder<'run> {
 
         if token.is_parser_whitespace()
             || token.token_type == TokenType::Comment
+            || token.token_type == TokenType::ProcessingInstruction
             || token.is_start_tag_one_of(tag_set!["basefont", "bgsound", "link", "meta", "noframes", "style"])
         {
             self.process_using_the_rules_for(InsertionMode::InHead, token);
@@ -1313,6 +1352,13 @@ impl<'run> TreeBuilder<'run> {
 
         if token.token_type == TokenType::Comment {
             self.insert_comment(token.comment_data(), None);
+            return;
+        }
+
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
             return;
         }
 
@@ -1400,11 +1446,6 @@ impl<'run> TreeBuilder<'run> {
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody
     fn handle_in_body(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Character {
-            if token.code_point == 0 {
-                // Parse error. Ignore the token.
-                self.parse_error("U+0000 character token in in body insertion mode");
-                return;
-            }
             self.reconstruct_the_active_formatting_elements();
             self.insert_character(token.code_point);
             if !token.is_parser_whitespace() {
@@ -1415,6 +1456,13 @@ impl<'run> TreeBuilder<'run> {
 
         if token.token_type == TokenType::Comment {
             self.insert_comment(token.comment_data(), None);
+            return;
+        }
+
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
             return;
         }
 
@@ -2139,7 +2187,12 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
-        // FIXME: -> A processing instruction token
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
+            return;
+        }
 
         // -> A DOCTYPE token
         if token.token_type == TokenType::Doctype {
@@ -2233,7 +2286,12 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
-        // FIXME: -> A processing instruction token
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
+            return;
+        }
 
         // -> A DOCTYPE token
         if token.token_type == TokenType::Doctype {
@@ -2297,6 +2355,13 @@ impl<'run> TreeBuilder<'run> {
 
         if token.token_type == TokenType::Comment {
             self.insert_comment(token.comment_data(), None);
+            return;
+        }
+
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
             return;
         }
 
@@ -2429,11 +2494,6 @@ impl<'run> TreeBuilder<'run> {
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intabletext
     fn handle_in_table_text(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Character {
-            if token.code_point == 0 {
-                // Parse error. Ignore the token.
-                self.parse_error("U+0000 character token in in table text insertion mode");
-                return;
-            }
             if !token.is_parser_whitespace() {
                 self.pending_table_text_contains_non_whitespace = true;
             }
@@ -2472,6 +2532,13 @@ impl<'run> TreeBuilder<'run> {
 
         if token.token_type == TokenType::Comment {
             self.insert_comment(token.comment_data(), None);
+            return;
+        }
+
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
             return;
         }
 
@@ -2851,9 +2918,11 @@ impl<'run> TreeBuilder<'run> {
     fn handle_in_template(&mut self, token: &mut Token) {
         // -> A character token
         // -> A comment token
+        // -> A processing instruction token
         // -> A DOCTYPE token
         if token.token_type == TokenType::Character
             || token.token_type == TokenType::Comment
+            || token.token_type == TokenType::ProcessingInstruction
             || token.token_type == TokenType::Doctype
         {
             // Process the token using the rules for the "in body" insertion mode.
@@ -2987,7 +3056,15 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
-        // FIXME: -> A processing instruction token
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction given (the first element in the stack of open elements (the html
+            // element), null).
+            if let Some(html) = self.stack_of_open_elements.first() {
+                self.append_processing_instruction_to_node(html.handle, token);
+            }
+            return;
+        }
 
         // -> A DOCTYPE token
         if token.token_type == TokenType::Doctype {
@@ -3042,7 +3119,13 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
-        // FIXME: -> A processing instruction token
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction given (the Document object, null).
+            let document = self.document_node();
+            self.append_processing_instruction_to_node(document, token);
+            return;
+        }
 
         // -> A DOCTYPE token
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF), U+000C FORM FEED (FF),
@@ -3080,7 +3163,13 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
-        // FIXME: -> A processing instruction token
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction given (the Document object, null).
+            let document = self.document_node();
+            self.append_processing_instruction_to_node(document, token);
+            return;
+        }
 
         // -> A DOCTYPE token
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF), U+000C FORM FEED (FF),
@@ -3145,7 +3234,12 @@ impl<'run> TreeBuilder<'run> {
             return;
         }
 
-        // FIXME: -> A processing instruction token
+        // -> A processing instruction token
+        if token.token_type == TokenType::ProcessingInstruction {
+            // Insert a processing instruction.
+            self.insert_processing_instruction(token, None);
+            return;
+        }
 
         // -> A DOCTYPE token
         if token.token_type == TokenType::Doctype {
@@ -3324,20 +3418,17 @@ impl<'run> TreeBuilder<'run> {
         {
             return RustFfiHtmlQuirksMode::Yes;
         }
-        if doctype.missing_system_identifier
-            && (public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Frameset//")
-                || public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Transitional//"))
+        if public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Frameset//")
+            || public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Transitional//")
         {
-            return RustFfiHtmlQuirksMode::Yes;
+            return if system_identifier.is_empty() {
+                RustFfiHtmlQuirksMode::Yes
+            } else {
+                RustFfiHtmlQuirksMode::Limited
+            };
         }
         if public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD XHTML 1.0 Frameset//")
             || public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD XHTML 1.0 Transitional//")
-        {
-            return RustFfiHtmlQuirksMode::Limited;
-        }
-        if !doctype.missing_system_identifier
-            && (public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Frameset//")
-                || public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Transitional//"))
         {
             return RustFfiHtmlQuirksMode::Limited;
         }
@@ -4076,6 +4167,45 @@ impl<'run> TreeBuilder<'run> {
             offset: APPEND_CHILD_OFFSET,
         };
         self.insert_comment(data, Some(insertion_location));
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#insert-a-processing-instruction
+    fn insert_processing_instruction(&mut self, token: &Token, insertion_location: Option<AdjustedInsertionLocation>) {
+        // 1. Let piTarget be the target given in the processing instruction token being processed.
+        // 3. Let data be the data given in the processing instruction token being processed.
+        let TokenPayload::ProcessingInstruction { target, data } = &token.payload else {
+            panic!("insert_processing_instruction called with another token");
+        };
+        let (target, data) = (target.as_slice(), data.as_slice());
+
+        // 2. If the parser's parser sanitizer configuration is non-null and the parser's parser sanitizer configuration
+        //    does not allow processing instruction target piTarget, then return.
+        if self.sanitizing && !(self.dom.sanitizer_allows_processing_instruction_target)(&self.host, target) {
+            return;
+        }
+        self.flush_character_insertions();
+
+        // 4. Let (targetParent, referenceChild) be the adjusted insertion location given insertionLocation.
+        let insertion_location = self.limit_nesting_depth(self.adjusted_insertion_location(insertion_location));
+
+        // FIXME: 5. If the parser's fragment parser abort requested is true, or if referenceChild is non-null and
+        //           referenceChild's parent is not targetParent, then return.
+
+        // 6. Let pi be the result of creating a processing instruction node given targetParent's node document,
+        //    piTarget, and data.
+        // NB: The host creates the node in the parser document; insertion adopts it into targetParent's document.
+        let pi = (self.dom.create_processing_instruction)(&mut self.host, target, data);
+
+        // 7. Insert pi into targetParent before referenceChild.
+        self.insert_node_at_insertion_location(insertion_location, pi);
+    }
+
+    fn append_processing_instruction_to_node(&mut self, parent: TreeNode, token: &Token) {
+        let insertion_location = AdjustedInsertionLocation {
+            parent,
+            offset: APPEND_CHILD_OFFSET,
+        };
+        self.insert_processing_instruction(token, Some(insertion_location));
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-a-character
@@ -5192,11 +5322,8 @@ impl PendingText {
     }
 
     fn push_code_point(&mut self, code_point: u32, input: &CodeUnits) {
-        let Some(character) = char::from_u32(code_point) else {
-            return;
-        };
         self.copy_input_run(input);
-        self.code_units.extend_from_slice(character.encode_utf16(&mut [0; 2]));
+        ak::unicode_utils::code_point_to_utf16(code_point, |unit| self.code_units.push(unit));
     }
 
     fn push_input_run(&mut self, run: InputRun, input: &CodeUnits) {
@@ -5941,7 +6068,7 @@ impl TreeConstruction {
             // - textarea
             if tag_name_is_one_of!(context_local_name, "title", "textarea") {
                 // Switch the tokenizer to the RCDATA state.
-                tokenizer.switch_to(State::RCDATA);
+                tokenizer.switch_to_rcdata_for_fragment();
             }
             // - style
             // - xmp

@@ -20,6 +20,7 @@
 //! threads that run.
 
 use crate::render_state::TaskBoundary;
+use ak::thread_qos::{ThreadQoS, set_current_thread_qos};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::marker::PhantomData;
@@ -101,8 +102,12 @@ thread_local! {
 
 static THREAD_SETUP: OnceLock<extern "C" fn()> = OnceLock::new();
 
-/// Runs the setup `stage_thread_set_thread_setup` installed, on a thread that serves the same purpose as a stage thread.
+/// Gives the calling thread the class of a stage thread, and runs the setup `stage_thread_set_thread_setup` installed.
+/// For stage threads and those that serve the same purpose.
 pub(crate) fn run_thread_setup() {
+    // NB: The main thread waits for these threads to produce a frame, so they run at its own class. Below it, any busy
+    //     thread of another process could keep it waiting. They still work at a lower one.
+    let _ = set_current_thread_qos(ThreadQoS::UserInteractive, -1);
     if let Some(setup) = THREAD_SETUP.get() {
         setup();
     }
@@ -801,6 +806,14 @@ impl<R> InFlight<R> {
         R: Flown,
     {
         self.say_stop();
+        self.flight.wait_for_answer()
+    }
+
+    /// Waits for the job as [`Self::join`] does, but has it run to its end: it hears no stop word.
+    pub(crate) fn join_whole(self, _right: R::JoinRight) -> R
+    where
+        R: Flown,
+    {
         self.flight.wait_for_answer()
     }
 

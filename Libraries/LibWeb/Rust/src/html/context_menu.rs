@@ -15,9 +15,9 @@ use crate::dom::box_description::dom_node_of_row;
 use crate::dom::cssom_view::{
     bounding_client_rect_of, document_element, forced_read, range_client_rects_contain_point,
 };
+use crate::dom::dispatch::fire_a_synthetic_pointer_event;
 use crate::dom::editability::is_editable_or_editing_host;
 use crate::dom::event_listeners::has_event_listener_of_type_in;
-use crate::dom::hooks::fire_a_synthetic_pointer_event;
 use crate::dom::language::parent_or_shadow_host_element;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -46,6 +46,8 @@ pub struct ContextMenuPosition {
 pub struct ContextMenuTarget {
     /// The node whose menu is shown.
     pub node: NonNull<NodeCell>,
+    /// The element that a content script in the document may retrieve for this menu.
+    pub target_element: Option<NonNull<NodeCell>>,
     /// The image that the menu acts on, if any.
     pub image: Option<NonNull<NodeCell>>,
     /// The link that the menu acts on, if any.
@@ -101,14 +103,28 @@ pub fn context_menu_target(
     if let Some(position) = position
         && image.is_none()
         && !has_own_context_menu(&main_thread, node)
-        && selected_range_at(cx, document, Some(position.in_layout_viewport)).is_none()
+        && !has_selection_at(cx, document, Some(position))
     {
         image = image_beneath_overlays(&mut main_thread, document, position.in_visual_viewport);
     }
 
+    // Give text the menu target of its parent element. A closed shadow tree exposes only its host.
+    let mut element = if node.is_element() {
+        Some(node)
+    } else {
+        parent_or_shadow_host_element(node)
+    };
+    let mut root = containing_shadow_root(node);
+    while let Some(shadow) = root {
+        if shadow.is_closed_shadow_root() || shadow.is_user_agent_internal_shadow_root() {
+            element = shadow.host();
+        }
+        root = shadow.host().and_then(containing_shadow_root);
+    }
     let cell = |node: NodeRef| NonNull::from(node.cell());
     Some(ContextMenuTarget {
         node: cell(node),
+        target_element: element.map(cell),
         image: image.map(cell),
         link: enclosing_link_element(&main_thread, target).map(cell),
     })
@@ -121,6 +137,25 @@ pub fn selected_range(
     viewport_position: Option<CssPixelPoint>,
 ) -> Option<NonNull<RangeCell>> {
     selected_range_at(cx, main_thread_and_node(cx, document).1, viewport_position)
+}
+
+/// Whether something is selected in `document`, and `position` is in it where one is given.
+pub fn has_selection(cx: impl OnMainThread, document: &NodeCell, position: Option<ContextMenuPosition>) -> bool {
+    has_selection_at(cx, main_thread_and_node(cx, document).1, position)
+}
+
+fn has_selection_at(cx: impl OnMainThread, document: NodeRef, position: Option<ContextMenuPosition>) -> bool {
+    let mut main_thread = MainThread::of(cx);
+    if get_selection(document).is_none_or(|selection| selection.is_composed_collapsed(&main_thread)) {
+        return false;
+    }
+    let Some(position) = position else {
+        return true;
+    };
+    // NB: A selection across shadow roots has no range to take the rects of.
+    selected_range_at(cx, document, Some(position.in_layout_viewport)).is_some()
+        || MouseSelector::new(&mut main_thread, &MouseSelection::idle(), document)
+            .has_selected_text_at(position.in_visual_viewport, position.in_layout_viewport)
 }
 
 fn selected_range_at(

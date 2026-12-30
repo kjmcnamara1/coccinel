@@ -13,7 +13,7 @@ use super::keyframes::{KeyframeOrigin, KeyframeSet};
 use super::timeline_state::{TimelineState, time_unit};
 use super::timing::{self, AnimationEffectPhase, AnimationEffectTiming, FillMode, SpecifiedEffectTiming, TimeValue};
 use super::weak_record_set::WeakRecordSet;
-use crate::css::animation::FfiCompositeOperation;
+use crate::css::animation::{FfiCompositeOperation, IterationCompositeOperation};
 use crate::css::ffi_support::RcRef;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::effect_descriptions::{EffectAnimation, EffectDescription};
@@ -68,7 +68,7 @@ impl EffectFlag {
 
 /// What the host found whether a frame can skip the style update of an effect from, besides the effect itself: the
 /// generations of the style of its target and of the target's subtree, the identity of the target's layout node, and
-/// whether the target was connected.
+/// whether the target was connected and rendered.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PerFrameStyleUpdateSkipKey {
@@ -76,6 +76,7 @@ pub struct PerFrameStyleUpdateSkipKey {
     pub target_subtree_style_generation: u64,
     pub layout_node: usize,
     pub target_is_connected: bool,
+    pub target_is_rendered: bool,
 }
 
 /// Whether a frame can skip the style update of an effect, and what the host found that from.
@@ -86,6 +87,7 @@ struct RememberedPerFrameStyleUpdateSkipDecision {
     target_subtree_style_generation: u64,
     layout_node: usize,
     target_is_connected: bool,
+    target_is_rendered: bool,
     can_skip: bool,
 }
 
@@ -96,6 +98,7 @@ impl RememberedPerFrameStyleUpdateSkipDecision {
             target_subtree_style_generation: self.target_subtree_style_generation,
             layout_node: self.layout_node,
             target_is_connected: self.target_is_connected,
+            target_is_rendered: self.target_is_rendered,
         }
     }
 }
@@ -209,9 +212,7 @@ impl AnimationEffectRecord {
             end_delay: timing.end_delay,
             iteration_duration: timing.iteration_duration,
             description: Arc::new(EffectDescription::new(id)),
-            timing_function_serialization: RetainedUtf16FlyString::from_utf16(
-                &"linear".encode_utf16().collect::<Vec<_>>(),
-            ),
+            timing_function_serialization: RetainedUtf16FlyString::from_fly_string(ak::fly_string!("linear")),
             associated_animation: WeakAnimationHandle::default(),
             target_element: None,
             pseudo_element_serialization: RetainedUtf16FlyString::none(),
@@ -349,8 +350,10 @@ impl AnimationEffectRecord {
     /// Whether the compositor may run all the effect animates.
     #[must_use]
     pub(crate) fn may_run_on_the_compositor(&self) -> bool {
-        self.keyframes()
-            .is_none_or(|keyframes| keyframes.may_run_on_the_compositor())
+        self.iteration_composite() == IterationCompositeOperation::Replace
+            && self
+                .keyframes()
+                .is_none_or(|keyframes| keyframes.may_run_on_the_compositor())
     }
 
     /// Sets the keyframes of the effect, placing those attached to named timeline ranges on the timeline of the
@@ -399,6 +402,17 @@ impl AnimationEffectRecord {
     pub(crate) fn set_composite(&mut self, composite: FfiCompositeOperation) {
         if self.description.composite != composite {
             self.describe().composite = composite;
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn iteration_composite(&self) -> IterationCompositeOperation {
+        self.description.iteration_composite
+    }
+
+    pub(crate) fn set_iteration_composite(&mut self, iteration_composite: IterationCompositeOperation) {
+        if self.description.iteration_composite != iteration_composite {
+            self.describe().iteration_composite = iteration_composite;
         }
     }
 
@@ -521,6 +535,7 @@ impl AnimationEffectRecord {
             target_subtree_style_generation: key.target_subtree_style_generation,
             layout_node: key.layout_node,
             target_is_connected: key.target_is_connected,
+            target_is_rendered: key.target_is_rendered,
             can_skip,
         });
     }

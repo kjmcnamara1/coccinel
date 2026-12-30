@@ -10,10 +10,11 @@
 //! The state and the steps that every SVG element has, which run before those of its own class.
 //! https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
 
-use crate::css::computed_value_views::{ComputedValuesView, StyleRecordGroups};
 use crate::css::parser::positions_shapes_parser::path_value;
 use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
+use crate::css::style::document_style::presentation_attribute_style_changed;
+use crate::css::style::pipeline::Record;
 use crate::css::style_value_arc::StyleValueArc;
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::element::{Element, as_element};
@@ -22,11 +23,14 @@ use crate::dom::entry_node::{EntryNode, LentNode};
 use crate::dom::event_handlers::global_event_handler_attribute_change_steps;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::language::parent_or_shadow_host_element;
+use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
 use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_update};
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_core::DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::editing::document_editing::WeakNode;
+use crate::fast_hash::FastMap;
 use crate::html::html_or_svg_element;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::in_quirks_mode;
@@ -36,7 +40,6 @@ use crate::svg::animation::matrix_value;
 use crate::svg::attribute_parser::parse_svg_transform_matrix;
 use crate::svg::geometry::republish_attribute_facts;
 use crate::svg::path_parser::parse_utf16_path;
-use crate::svg::referrers::{LayoutTreeRebuild, web_svg_request_layout_tree_rebuild};
 use crate::svg::use_element;
 use ak::Utf16StringUnits;
 use core::cell::{OnceCell, RefCell};
@@ -44,7 +47,6 @@ use std::collections::HashMap;
 
 unsafe extern "C" {
     /// Has the changed presentation attribute style of the connected `element` published.
-    fn web_svg_presentation_attribute_style_changed(element: RawNodeRef);
     /// Notes that what the paint servers and the filters of `document` describe may have changed.
     fn web_svg_note_paint_resources_changed(document: RawNodeRef);
     /// Has `document` painted again without a resource element that left it.
@@ -73,26 +75,26 @@ fn state(element: &NodeRef) -> &SvgElementState {
 /// The property that the attribute whose qualified name is `name` sets on an element of the class `class`, if it is a
 /// presentation attribute there.
 /// https://svgwg.org/svg2-draft/styling.html#PresentationAttributes
-fn presentation_attribute_property(class: NodeClassId, name: usize) -> Option<u16> {
+pub(super) fn presentation_attribute_property(class: NodeClassId, name: usize) -> Option<u16> {
     let is_ellipse_or_circle = matches!(class, NodeClassId::SVGCircleElement | NodeClassId::SVGEllipseElement);
     let is_ellipse_or_rect = matches!(class, NodeClassId::SVGEllipseElement | NodeClassId::SVGRectElement);
     let is_gradient = class.is_a(NodeClassId::SVGGradientElement);
     let is_pattern = class == NodeClassId::SVGPatternElement;
-    let is_positioned = matches!(
+    let has_size_presentation_attributes = matches!(
         class,
         NodeClassId::SVGForeignObjectElement
             | NodeClassId::SVGImageElement
             | NodeClassId::SVGRectElement
             | NodeClassId::SVGSVGElement
             | NodeClassId::SVGSymbolElement
-            | NodeClassId::SVGUseElement
     );
+    // INTEROP: On use, width and height size the instance root without setting CSS properties on the host.
+    let is_positioned = has_size_presentation_attributes || class == NodeClassId::SVGUseElement;
     let (property, applies) = match name {
-        // FIXME: The `fill` attribute and CSS `fill` property are not the same! But our support is limited enough that
-        //        they are equivalent for now.
-        ak::fly_string_raw!("fill") => (property_id::FILL, true),
+        ak::fly_string_raw!("fill") => (property_id::FILL, !class.is_a(NodeClassId::SVGAnimationElement)),
         ak::fly_string_raw!("alignment-baseline") => (property_id::ALIGNMENT_BASELINE, true),
         ak::fly_string_raw!("baseline-shift") => (property_id::BASELINE_SHIFT, true),
+        ak::fly_string_raw!("clip") => (property_id::CLIP, true),
         ak::fly_string_raw!("clip-path") => (property_id::CLIP_PATH, true),
         ak::fly_string_raw!("clip-rule") => (property_id::CLIP_RULE, true),
         ak::fly_string_raw!("color") => (property_id::COLOR, true),
@@ -117,7 +119,7 @@ fn presentation_attribute_property(class: NodeClassId, name: usize) -> Option<u1
         ak::fly_string_raw!("font-variant") => (property_id::FONT_VARIANT, true),
         ak::fly_string_raw!("font-weight") => (property_id::FONT_WEIGHT, true),
         ak::fly_string_raw!("font-stretch") => (property_id::FONT_WIDTH, true),
-        ak::fly_string_raw!("height") => (property_id::HEIGHT, is_positioned),
+        ak::fly_string_raw!("height") => (property_id::HEIGHT, has_size_presentation_attributes),
         ak::fly_string_raw!("image-rendering") => (property_id::IMAGE_RENDERING, true),
         ak::fly_string_raw!("letter-spacing") => (property_id::LETTER_SPACING, true),
         ak::fly_string_raw!("marker-end") => (property_id::MARKER_END, true),
@@ -150,16 +152,20 @@ fn presentation_attribute_property(class: NodeClassId, name: usize) -> Option<u1
         ak::fly_string_raw!("text-decoration") => (property_id::TEXT_DECORATION, true),
         ak::fly_string_raw!("text-rendering") => (property_id::TEXT_RENDERING, true),
         ak::fly_string_raw!("text-overflow") => (property_id::TEXT_OVERFLOW, true),
-        // NB: The pattern and gradient elements take patternTransform and gradientTransform instead of the plain
-        //     transform presentation attribute.
-        ak::fly_string_raw!("transform") => (property_id::TRANSFORM, !is_gradient && !is_pattern),
+        // INTEROP: mask and view derive from SVGGraphicsElement internally, but browsers ignore
+        //          their transform attribute.
+        ak::fly_string_raw!("transform") => (
+            property_id::TRANSFORM,
+            class.is_a(NodeClassId::SVGGraphicsElement)
+                && !matches!(class, NodeClassId::SVGMaskElement | NodeClassId::SVGViewElement),
+        ),
         ak::fly_string_raw!("gradientTransform") => (property_id::TRANSFORM, is_gradient),
         ak::fly_string_raw!("patternTransform") => (property_id::TRANSFORM, is_pattern),
         ak::fly_string_raw!("transform-origin") => (property_id::TRANSFORM_ORIGIN, true),
         ak::fly_string_raw!("unicode-bidi") => (property_id::UNICODE_BIDI, true),
         ak::fly_string_raw!("visibility") => (property_id::VISIBILITY, true),
         ak::fly_string_raw!("white-space") => (property_id::WHITE_SPACE, true),
-        ak::fly_string_raw!("width") => (property_id::WIDTH, is_positioned),
+        ak::fly_string_raw!("width") => (property_id::WIDTH, has_size_presentation_attributes),
         ak::fly_string_raw!("word-spacing") => (property_id::WORD_SPACING, true),
         ak::fly_string_raw!("writing-mode") => (property_id::WRITING_MODE, true),
         ak::fly_string_raw!("x") => (property_id::X, is_positioned),
@@ -173,12 +179,13 @@ const MAXIMUM_PARSED_VALUES: usize = 4096;
 const MAXIMUM_LENGTH_OF_KEPT_VALUE: usize = 256;
 
 /// What each text of an attribute parses to, which is nothing if it is invalid.
-type ValuesByText = HashMap<Box<[u16]>, Option<StyleValueArc>>;
+// NB: The page picks the texts, so the hasher is seeded.
+type ValuesByText = HashMap<Box<[u16]>, Option<StyleValueArc>, foldhash::quality::RandomState>;
 
 #[derive(Default)]
 struct ParsedValues {
     /// By the property and whether the document is in quirks mode.
-    by_property: HashMap<(u16, bool), ValuesByText>,
+    by_property: FastMap<(u16, bool), ValuesByText>,
     count: usize,
 }
 
@@ -188,7 +195,7 @@ thread_local! {
 
 /// As parse_presentation_attribute(), sharing the value with the other attributes that hold the same.
 // OPTIMIZATION: Every copy of an icon repeats its presentation attributes.
-fn shared_presentation_attribute_value(quirks: bool, property: u16, value: &[u16]) -> Option<StyleValueArc> {
+pub(super) fn shared_presentation_attribute_value(quirks: bool, property: u16, value: &[u16]) -> Option<StyleValueArc> {
     // NB: A CSS function may parse differently in another document of the same mode.
     let depends_on_document =
         !matches!(property, property_id::D | property_id::TRANSFORM) && value.contains(&u16::from(b'('));
@@ -310,7 +317,7 @@ fn update_presentation_attribute_style(
 }
 
 /// The part of the attribute change steps that runs before the style engine hears of the change.
-pub(crate) fn attribute_change_steps_before_cxx(
+pub(crate) fn attribute_change_steps_before_base(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
@@ -321,8 +328,7 @@ pub(crate) fn attribute_change_steps_before_cxx(
         && update_presentation_attribute_style(main_thread, element, name)
         && element.is_connected()
     {
-        // SAFETY: The element is live.
-        unsafe { web_svg_presentation_attribute_style_changed(element) };
+        presentation_attribute_style_changed(main_thread, element);
     }
 }
 
@@ -346,6 +352,16 @@ pub(crate) fn attribute_change_steps(
         )
     {
         set_needs_layout_update(main_thread, element, LayoutUpdateReason::SVGViewBoxChange);
+    }
+
+    // NB: The width and height of an <svg> element give its box its natural size, also where author style overrides the
+    //     presentational hints they map to, so that no style changes.
+    if !has_namespace
+        && value_changed
+        && element.class_id() == NodeClassId::SVGSVGElement
+        && matches!(local_name, ak::fly_string_raw!("width") | ak::fly_string_raw!("height"))
+    {
+        set_needs_layout_update(main_thread, element, LayoutUpdateReason::SVGNaturalSizeChange);
     }
 
     // NB: The boxes that reference a <mask>, <clipPath> or <marker> are laid out by its area and coordinate systems.
@@ -424,7 +440,9 @@ fn layout_reads_attribute(class: NodeClassId, name: usize) -> bool {
         | ak::fly_string_raw!("textLength")
         | ak::fly_string_raw!("lengthAdjust")
         | ak::fly_string_raw!("href")
-        | ak::fly_string_raw!("startOffset") => true,
+        | ak::fly_string_raw!("startOffset")
+        | ak::fly_string_raw!("path")
+        | ak::fly_string_raw!("side") => true,
         ak::fly_string_raw!("x") | ak::fly_string_raw!("y") => {
             class.is_a(NodeClassId::SVGTextPositioningElement) || class == NodeClassId::SVGMaskElement
         }
@@ -439,6 +457,11 @@ fn layout_reads_attribute(class: NodeClassId, name: usize) -> bool {
 pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
     html_or_svg_element::insertion_steps(main_thread, element);
     use_element::svg_element_inserted(main_thread, element);
+    if is_paint_resource_element(element) {
+        element
+            .document_core()
+            .set_open_flag(DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE, true);
+    }
     note_paint_resource_description_may_have_changed(element);
 }
 
@@ -458,10 +481,11 @@ pub(crate) fn removing_steps(
     // NB: The resource boxes built from this element are in the layout subtrees of the elements that reference it.
     if let Some(elements) = state(&element).resource_box_referencing_elements.get() {
         for referencing_element in elements.take().iter().filter_map(WeakNode::get) {
-            // SAFETY: The element is live.
-            unsafe {
-                web_svg_request_layout_tree_rebuild(referencing_element, LayoutTreeRebuild::ResourceElementRemoved);
-            }
+            set_needs_layout_tree_update(
+                main_thread,
+                referencing_element,
+                LayoutTreeUpdateReason::SVGResourceElementRemoved,
+            );
         }
     }
 
@@ -488,6 +512,7 @@ pub(crate) fn children_changed_steps(
     element: NodeRef,
     _kind: ChildrenChangeKind,
     _removed_child: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     use_element::svg_element_changed(main_thread, element);
     note_paint_resource_description_may_have_changed(element);
@@ -516,21 +541,27 @@ fn inclusive_svg_ancestors(node: NodeRef) -> impl Iterator<Item = NodeRef> {
         .take_while(|node| node.class_id().is_a(NodeClassId::SVGElement))
 }
 
-/// Whether `node` is an SVG element in or under one that describes a paint server or a filter.
-fn describes_paint_resource(node: NodeRef) -> bool {
-    inclusive_svg_ancestors(node).any(|element| {
-        let class = element.class_id();
-        class.is_a(NodeClassId::SVGGradientElement)
-            || matches!(class, NodeClassId::SVGPatternElement | NodeClassId::SVGFilterElement)
-    })
+/// Whether `element` describes a paint server or a filter.
+fn is_paint_resource_element(element: NodeRef) -> bool {
+    let class = element.class_id();
+    class.is_a(NodeClassId::SVGGradientElement)
+        || matches!(class, NodeClassId::SVGPatternElement | NodeClassId::SVGFilterElement)
 }
 
-fn note_paint_resources_changed(document: NodeRef) {
+/// Whether `node` is an SVG element in or under one that describes a paint server or a filter.
+// OPTIMIZATION: Most documents never have such an element, and need no walk over the ancestors.
+fn describes_paint_resource(node: NodeRef) -> bool {
+    node.document_core()
+        .has_open_flag(DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE)
+        && inclusive_svg_ancestors(node).any(is_paint_resource_element)
+}
+
+pub(crate) fn note_paint_resources_changed(document: NodeRef) {
     // SAFETY: The document is live.
     unsafe { web_svg_note_paint_resources_changed(document) };
 }
 
-fn note_paint_resource_description_may_have_changed(element: NodeRef) {
+pub(crate) fn note_paint_resource_description_may_have_changed(element: NodeRef) {
     if describes_paint_resource(element) {
         note_paint_resources_changed(element.document());
     }
@@ -546,17 +577,8 @@ fn resource_box_referencing_elements(element: NodeRef) -> Vec<NodeRef> {
     elements.iter().filter_map(WeakNode::get).collect()
 }
 
-/// Notes that the style of `element` changed, which a paint server or a filter that it is part of may show.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_element_style_changed(element: EntryNode<'_>) {
-    let (_, element) = element.enter();
-    note_paint_resource_description_may_have_changed(element);
-}
-
 /// Whether boxes elsewhere in the document may show `element` while an ancestor of it is display:none.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_element_is_referenceable_in_display_none_subtree(element: EntryNode<'_>) -> bool {
-    let (_, element) = element.enter();
+pub(crate) fn is_referenceable_in_display_none_subtree(element: NodeRef) -> bool {
     if element.class_id().is_a(NodeClassId::SVGGeometryElement)
         && element.element_core().and_then(|core| core.id()).is_some()
     {
@@ -565,6 +587,12 @@ pub extern "C" fn rust_svg_element_is_referenceable_in_display_none_subtree(elem
     core::iter::successors(Some(element), |&element| parent_or_shadow_host_element(element))
         .take_while(|element| element.class_id().is_a(NodeClassId::SVGElement))
         .any(is_resource_element)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_svg_element_is_referenceable_in_display_none_subtree(element: EntryNode<'_>) -> bool {
+    let (_, element) = element.enter();
+    is_referenceable_in_display_none_subtree(element)
 }
 
 /// Notes that the layout subtree of `referencing_element` holds a resource box built from `element`.
@@ -585,39 +613,37 @@ pub extern "C" fn rust_svg_element_register_resource_box_referencing_element(
 
 /// Has the layout subtrees built again that hold a resource box built from `element`, an SVG element, or from an SVG
 /// element it is in.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_rebuild_resource_boxes(element: EntryNode<'_>) {
-    let (_, element) = element.enter();
+pub(crate) fn rebuild_resource_boxes(main_thread: &mut MainThread<'_>, element: NodeRef) {
     for element in inclusive_svg_ancestors(element) {
         for referencing_element in resource_box_referencing_elements(element) {
-            // SAFETY: The element is live.
-            unsafe {
-                web_svg_request_layout_tree_rebuild(referencing_element, LayoutTreeRebuild::ResourceContentChange);
-            }
+            set_needs_layout_tree_update(
+                main_thread,
+                referencing_element,
+                LayoutTreeUpdateReason::SVGResourceContentChange,
+            );
         }
     }
 }
 
 /// Updates the boxes that a clip path with `element` in it clips, after the style of the element changed from `old` to
 /// `new`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_update_boxes_clipped_by_enclosing_clip_path(
-    element: EntryNode<'_>,
+pub(crate) fn update_boxes_clipped_by_enclosing_clip_path(
+    _: &mut MainThread<'_>,
+    element: NodeRef,
     read: &BegunRead,
-    old: Option<&StyleRecordGroups>,
-    new: Option<&StyleRecordGroups>,
+    old: Option<&Record>,
+    new: Option<&Record>,
 ) {
     let (Some(old), Some(new)) = (old, new) else {
         return;
     };
-    let clip_inputs = |groups| {
-        let style = ComputedValuesView::of_record_groups(groups);
+    let clip_inputs = |record: &Record| {
+        let style = record.computed_values();
         (style.visibility(), style.inherited_svg().clip_rule)
     };
     if clip_inputs(old) == clip_inputs(new) {
         return;
     }
-    let (_, element) = element.enter();
     for clip_path in
         inclusive_svg_ancestors(element).filter(|element| element.class_id() == NodeClassId::SVGClipPathElement)
     {

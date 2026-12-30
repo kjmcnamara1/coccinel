@@ -5,14 +5,13 @@ set(SOURCES
     AudioServerActivity.cpp
     AudioServerControlClient.cpp
     AuthenticationStore.cpp
-    Authenticator.cpp
-    AuthenticatorManager.cpp
     BluetoothAdvertScanner.cpp
     Autocomplete.cpp
     AutocompleteMuxer.cpp
     AutocompleteRanker.cpp
     AutocompleteService.cpp
     BlobURLStore.cpp
+    BookmarkStore.cpp
     BrowsingSession.cpp
     CameraServerControlClient.cpp
     CanonicalBrowsingContext.cpp
@@ -28,21 +27,23 @@ set(SOURCES
     CompositorPresentationClient.cpp
     CookieJar.cpp
     CrashReport.cpp
-    CrashReportDiagnostics.cpp
     CrashReportOutbox.cpp
     CrashReportReview.cpp
     CrashReportStore.cpp
     CrashReportSubmission.cpp
     DisplayCaptureManager.cpp
-    DownloadSegmentation.cpp
+    DownloadRequestContext.cpp
     DownloadStore.cpp
     Extension.cpp
     ExtensionActions.cpp
     ExtensionBackgroundPage.cpp
+    ExtensionBookmarks.cpp
+    ExtensionBrowsingData.cpp
     ExtensionContentScripts.cpp
     ExtensionCookies.cpp
     ExtensionDownloads.cpp
     ExtensionIdentity.cpp
+    ExtensionIdle.cpp
     ExtensionPlaces.cpp
     ExtensionPopup.cpp
     ExtensionPorts.cpp
@@ -50,6 +51,7 @@ set(SOURCES
     ExtensionSidebar.cpp
     ExtensionMenus.cpp
     ExtensionNativeApplication.cpp
+    ExtensionOmnibox.cpp
     ExtensionTabs.cpp
     ExtensionToolbarIcons.cpp
     ExtensionWebNavigation.cpp
@@ -64,8 +66,6 @@ set(SOURCES
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
-    HostDisplay.cpp
-    HybridSession.cpp
     HSTSStore.cpp
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
@@ -86,6 +86,8 @@ set(SOURCES
     PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
+    Passkeys.cpp
+    PendingFileRemovals.cpp
     PermissionManager.cpp
     PlatformAuthenticatorBackend.cpp
     PlatformFeatureDecisions.cpp
@@ -93,7 +95,6 @@ set(SOURCES
     ProcessManager.cpp
     ProcessResponsiveness.cpp
     ProcessSnapshot.cpp
-    SecurityKey.cpp
     TabDiscarder.cpp
     TabIndicators.cpp
     TabPerformanceStats.cpp
@@ -119,6 +120,7 @@ set(SOURCES
     SessionHistory.cpp
     SessionHistoryTraversalQueue.cpp
     Settings.cpp
+    SharedWorkerScriptFetch.cpp
     SiteCompatibility.cpp
     IndexedDBRegistry.cpp
     IndexedDBStore.cpp
@@ -173,7 +175,7 @@ elseif (LINUX)
 endif()
 
 if (NOT WIN32)
-    list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
+    list(APPEND SOURCES TerminalWebView.cpp)
 else()
     list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp MediaSessionPlatformBackendWindows.cpp ZoneIdentifierWindows.cpp)
 endif()
@@ -245,6 +247,9 @@ ladybird_lib(LibWebView webview EXPLICIT_SYMBOL_EXPORT)
 add_dependencies(LibWebView generate_build_information)
 if (LADYBIRD_ENABLE_UPDATE_CHECK)
     target_compile_definitions(LibWebView PUBLIC LADYBIRD_HAS_UPDATE_CHECK)
+
+    set(LADYBIRD_ATTESTATION_PUBLIC_KEY "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERzejaRKImZCpzlASDV0p2pQaZwXwp9349G1N6AMPKujD2NsFtd3t3RoKe5iEQd9w+4QcakMw2mtzlpb4zTZO2g==" CACHE STRING "The public ECDSA key, in base64, that the attestations of releases are signed with")
+    target_compile_definitions(LibWebView PRIVATE LADYBIRD_ATTESTATION_PUBLIC_KEY="${LADYBIRD_ATTESTATION_PUBLIC_KEY}")
 endif()
 
 target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
@@ -263,10 +268,22 @@ endif()
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust LINKS_AK)
 
 get_target_property(_libwebview_rust_lib libwebview_rust IMPORTED_LOCATION)
-set_property(SOURCE Authenticator.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
-set_property(SOURCE AuthenticatorManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
-set_property(SOURCE HybridSession.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
-set_property(SOURCE SecurityKey.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE AuthenticationStore.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE CrashReport.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE CrashReportReview.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE CrashReportSubmission.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE FileDownloader.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE Passkeys.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE PermissionManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE ReportSubmission.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE Settings.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE SystemDescription.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE TerminalWebView.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE UpdateCheck.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE Utilities.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE WebCompatReport.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE WebUI/CrashReportsUI.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE WebUI/SettingsUI.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 if (LINUX)
     set_property(SOURCE PlatformAuthenticatorBackendLinux.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 endif()

@@ -47,6 +47,7 @@
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/Site.h>
+#include <LibUnicode/TimeZone.h>
 #include <LibWebCommon/CSS/PropertyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
@@ -70,7 +71,9 @@
 #include <LibWebView/ExtensionCookies.h>
 #include <LibWebView/ExtensionDownloads.h>
 #include <LibWebView/ExtensionIdentity.h>
+#include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionNativeApplication.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -88,6 +91,7 @@
 #include <LibWebView/NoOpCaptureAuthorizer.h>
 #include <LibWebView/NoOpDefaultBrowser.h>
 #include <LibWebView/NoOpNotificationBackend.h>
+#include <LibWebView/NotificationManager.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
@@ -105,6 +109,7 @@
 #include <LibWebView/TabDiscarder.h>
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/Translator.h>
+#include <LibWebView/UIRequestSession.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/UserAgent.h>
@@ -174,6 +179,7 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void appearance_changed() override
     {
         Application::the().appearance_changed({});
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void new_tab_page_url_changed() override
@@ -184,6 +190,7 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void tab_settings_changed() override
     {
         Application::the().tab_settings_changed({});
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void languages_changed() override
@@ -194,6 +201,7 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void global_privacy_control_changed() override
     {
         Application::the().global_privacy_control_changed({});
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void dns_settings_changed() override
@@ -209,6 +217,7 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void content_blocker_settings_changed() override
     {
         Application::the().content_blocker_settings_changed({});
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void permission_settings_changed(Web::Permissions::PermissionName) override
@@ -355,6 +364,17 @@ Application::ExitingHelpers::~ExitingHelpers()
 }
 #endif
 
+SystemPromptScope::SystemPromptScope()
+{
+    Application::the().did_open_system_prompt();
+}
+
+SystemPromptScope::~SystemPromptScope()
+{
+    if (Application::is_initialized())
+        Application::the().did_close_system_prompt();
+}
+
 Application::~Application()
 {
     close_all_extension_popups();
@@ -413,7 +433,6 @@ Application::~Application()
 #endif
     }
     m_process_manager = nullptr;
-    m_browser_process = nullptr;
 
     s_the = nullptr;
 }
@@ -847,7 +866,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     // Test results must not depend on the languages of the machine running the tests.
     auto platform_languages = m_web_content_options.is_test_mode == IsTestMode::Yes ? Vector<String> {} : platform_preferred_languages();
 
-    m_settings = make<Settings>(Settings::create(LexicalPath::join(profile().paths().config, "Settings.json"sv).string(), move(platform_languages)));
+    m_settings = adopt_own(*new Settings(Settings::create(LexicalPath::join(profile().paths().config, "Settings.json"sv).string(), platform_languages)));
     // A browser that crashed left a report that was recovered before the settings were read.
     if (m_settings->crash_report_sending() == CrashReportSending::NeverSend)
         CrashReportOutbox::the().discard_all();
@@ -919,6 +938,9 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         m_update_checker = make<UpdateChecker>(LexicalPath::join(m_instance_data_directory, "UpdateCheck.json"sv).string());
         m_update_checker->on_result = [this](UpdateCheckResult const& result, UpdateCheckTrigger trigger) {
             display_update_check_result(result, trigger);
+        };
+        m_update_checker->on_download_finished = [this](String const& version, UpdateDownloadResult result, ByteString path) {
+            finish_update_download(version, result, move(path));
         };
         if (!profile().is_temporary())
             m_update_checker->start();
@@ -997,18 +1019,74 @@ void Application::initialize_extensions(ProfileOwnership ownership)
     }
 }
 
+// Use the same ExtensionInfo as management.get(), including for disabled packages. Take the snapshot
+// before removal, while the registry still knows about the extension.
+static Optional<JsonObject> management_info(StringView id)
+{
+    auto& registry = Application::extension_registry();
+    for (auto const& observer : registry.extensions()) {
+        if (!observer->is_loaded() || observer->id() == id || !observer->has_api_permission("management"sv))
+            continue;
+        JsonArray arguments;
+        arguments.must_append(MUST(String::from_utf8(id)));
+        auto answer = registry.management_request(*observer, "get"sv, arguments.serialized());
+        if (answer.error.has_value())
+            return {};
+        auto info = JsonValue::from_string(answer.result_json);
+        if (!info.is_error() && info.value().is_object())
+            return move(info.release_value().as_object());
+        break;
+    }
+    return {};
+}
+
+static void fire_management_event(String const& name, Optional<JsonObject> info)
+{
+    if (!info.has_value())
+        return;
+    auto id = info->get_string("id"sv).value();
+    JsonArray arguments;
+    arguments.must_append(info.release_value());
+    auto json = arguments.serialized();
+    for (auto const& observer : Application::extension_registry().extensions()) {
+        if (!observer->is_loaded() || observer->id() == id || !observer->has_api_permission("management"sv))
+            continue;
+        WebContentPage::for_each_extension_document(*observer, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, name, json); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+    }
+}
+
 ErrorOr<NonnullRefPtr<Extension>, String> Application::load_extension(StringView directory)
 {
     auto extension = TRY(m_extension_registry->load(directory));
-    did_load_extension(extension);
+    did_load_extension(extension, ExtensionLoadEvent::Installed);
     return extension;
 }
 
 ErrorOr<NonnullRefPtr<Extension>, String> Application::load_extension_with_new_id_for_testing(StringView directory)
 {
     auto extension = TRY(m_extension_registry->load_with_new_id_for_testing(directory));
-    did_load_extension(extension);
+    did_load_extension(extension, ExtensionLoadEvent::Installed);
     return extension;
+}
+
+ErrorOr<void, String> Application::disable_extension(StringView id)
+{
+    // Capture the manifest while the extension is still loaded.
+    auto info = management_info(id);
+    TRY(unload_extension(id));
+    if (info.has_value()) {
+        info->set("enabled"sv, false);
+        info->set("disabledReason"sv, "unknown"sv);
+        fire_management_event("management.onDisabled"_string, move(info));
+    }
+    return {};
+}
+
+ErrorOr<void, String> Application::enable_extension_for_testing(StringView id)
+{
+    auto extension = TRY(m_extension_registry->load_again(id));
+    did_load_extension(extension, ExtensionLoadEvent::Enabled);
+    return {};
 }
 
 ErrorOr<void, String> Application::unload_extension(StringView id)
@@ -1037,14 +1115,19 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     // NB: What waits for the extension fails before its pages go away, as a page that closes would settle some of it as
     //     if it had been answered.
     ExtensionIdentity::cancel_for_extension(uuid);
+    NotificationManager::the().close_extension_notifications(*extension);
+    ExtensionPlaces::extension_did_unload(*extension);
     ExtensionPorts::extension_did_unload(uuid);
     WebContentPage::extension_did_unload(uuid);
     deny_extension_permission_prompts_if([&](auto const& pending) { return pending.extension == extension; });
     // NB: A frame of the extension in a page of another origin stays, and the process that hosts it no longer acts with
     //     the permissions of the extension.
     WebContentClient::for_each_client([&](WebContentClient& client) {
-        if (client.is_open())
+        if (client.is_open()) {
             client.async_extension_did_unload(extension->load_serial(), client.hosted_extension_uuid() == uuid);
+            if (extension->user_script_serial())
+                client.async_extension_did_unload(extension->user_script_serial(), false);
+        }
         return IterationDecision::Continue;
     });
     ExtensionWebRequests::extension_did_unload(*extension);
@@ -1062,7 +1145,7 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     // NB: The settings that the extension controlled go back to what they were without it.
     extension_settings_may_have_changed();
     ExtensionWebRequests::listeners_may_have_changed();
-    ExtensionWebRequests::start_hold_may_have_ended();
+    ExtensionWebRequests::hold_may_have_ended();
     // NB: A page of the extension cannot keep its tab open, with a beforeunload handler or with a script that does not
     //     stop, as it could no longer work. The tab goes at once, and its page closes without a prompt to unload, or is
     //     made to exit after a while.
@@ -1139,7 +1222,7 @@ ErrorOr<void, String> Application::reload_extension(StringView id)
         warnln("Unable to load the extension {} again: {}", id, extension.error());
         return extension.release_error();
     }
-    did_load_extension(extension.value());
+    did_load_extension(extension.value(), ExtensionLoadEvent::Installed);
     return {};
 }
 
@@ -1161,14 +1244,16 @@ ErrorOr<NonnullRefPtr<Extension>, String> Application::forget_extension_and_load
     if (!extension)
         return MUST(String::formatted("No extension with the ID {} is loaded", id));
     auto uuid = extension->uuid();
+    auto info = management_info(id);
     TRY(unload_extension(id));
     auto forgotten = m_extension_registry->forget(id);
     clear_site_data_of_forgotten_extensions();
     if (forgotten.is_error())
         return forgotten.release_error();
+    fire_management_event("management.onUninstalled"_string, move(info));
     TRY(m_extension_registry->pin_uuid_for_testing(id, uuid));
     auto loaded = TRY(m_extension_registry->load_again(id));
-    did_load_extension(loaded);
+    did_load_extension(loaded, ExtensionLoadEvent::Installed);
     return loaded;
 }
 
@@ -1181,7 +1266,7 @@ ErrorOr<void, String> Application::start_extension_background_page_for_testing(S
     return {};
 }
 
-void Application::did_load_extension(NonnullRefPtr<Extension> const& extension)
+void Application::did_load_extension(NonnullRefPtr<Extension> const& extension, ExtensionLoadEvent event)
 {
     // NB: An extension that loads again sets the URL anew, if it sets one.
     m_uninstall_urls_of_removed_extensions.remove(extension->id());
@@ -1210,6 +1295,12 @@ void Application::did_load_extension(NonnullRefPtr<Extension> const& extension)
     }
     ExtensionWebRequests::listeners_may_have_changed();
     extensions_did_change();
+    if (m_loads_extensions_at_start)
+        return;
+    if (event == ExtensionLoadEvent::Installed)
+        fire_management_event("management.onInstalled"_string, management_info(extension->id()));
+    else if (event == ExtensionLoadEvent::Enabled)
+        fire_management_event("management.onEnabled"_string, management_info(extension->id()));
 }
 
 // NB: The user is told what went wrong in one short sentence. The details, which may name paths and IDs, go to the
@@ -1339,6 +1430,22 @@ void Application::deny_extension_permission_prompts_if(Function<bool(PendingExte
     }
 }
 
+void Application::set_user_scripts_allowed(Badge<ExtensionsUI>, StringView id, bool from_folder, bool allowed)
+{
+    auto extension = m_extension_registry->find_by_id(id);
+    auto folders = m_extension_registry->folder_extensions();
+    bool is_folder = any_of(folders, [&](auto const& row) { return row.get_string("id"sv) == id; });
+    if (extension && extension->is_loaded() && is_folder == from_folder && extension->manifest_version() == 3
+        && extension->has_api_permission("userScripts"sv) != allowed) {
+        auto permissions = R"({"permissions":["userScripts"],"origins":[]})"_string;
+        if (extension_permissions_did_change(*extension, permissions, allowed ? "permissions.onAdded"sv : "permissions.onRemoved"sv))
+            return;
+    } else if (!from_folder) {
+        m_extension_registry->store_user_scripts_allowed(id, allowed);
+    }
+    ExtensionsUI::installed_extensions_changed();
+}
+
 bool Application::remove_extension_permissions(Extension& extension, String const& permissions_json)
 {
     return extension_permissions_did_change(extension, permissions_json, "permissions.onRemoved"sv);
@@ -1358,6 +1465,8 @@ void Application::answer_next_extension_permission_prompt_for_testing(String ext
 //     of the pages they create from now on with them too, and the open pages hear of the change and rebuild theirs.
 bool Application::extension_permissions_did_change(Extension& extension, String const& permissions_json, StringView event_name)
 {
+    auto user_script_serial = extension.user_script_serial();
+    auto had_user_scripts = extension.has_api_permission("userScripts"sv);
     auto had_side_panel_permission = extension.has_side_panel_permission();
     auto changed = m_extension_registry->change_granted_permissions(extension, permissions_json, event_name == "permissions.onAdded"sv);
     if (changed.is_error())
@@ -1365,15 +1474,28 @@ bool Application::extension_permissions_did_change(Extension& extension, String 
     if (changed.value().is_empty())
         return true;
     WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (client.is_open() && user_script_serial && !extension.user_script_serial())
+            client.async_extension_did_unload(user_script_serial, false);
         if (client.is_open() && client.hosted_extension() == &extension)
             client.async_set_hosted_extension(extension.uuid(), extension.api_bootstrap_json(client.is_private()));
         return IterationDecision::Continue;
     });
+    if (user_script_serial && !extension.user_script_serial()) {
+        auto context_id = extension.user_script_context_id();
+        ExtensionPorts::user_scripts_revoked(context_id);
+        WebContentPage::user_scripts_revoked(context_id);
+    }
     if (!extension.has_api_permission("identity"sv))
         ExtensionIdentity::cancel_for_extension(extension.uuid());
+    if (!extension.has_api_permission("idle"sv))
+        ExtensionIdle::permission_revoked(extension);
+    if (!extension.has_api_permission("notifications"sv))
+        NotificationManager::the().close_extension_notifications(extension);
     if (!extension.has_api_permission("nativeMessaging"sv))
         ExtensionPorts::close_native_ports(extension.uuid(), "The extension no longer has the nativeMessaging permission"sv);
     ExtensionWebRequests::extension_permissions_did_change(extension);
+    if (had_user_scripts != extension.has_api_permission("userScripts"sv))
+        ExtensionsUI::installed_extensions_changed();
     if (had_side_panel_permission != extension.has_side_panel_permission()) {
         if (!extension.has_sidebar())
             m_extension_sidebars_to_open_on_activation.remove_all_matching([&](auto, auto const& id) { return id == extension.id(); });
@@ -1419,6 +1541,7 @@ void Application::answer_extension_install(u64 request_id, bool accepted)
         return;
     case InstalledExtensionChange::Done:
         // NB: A new install is always enabled, so this is an update of an extension that the user disabled.
+        fire_management_event("management.onInstalled"_string, management_info(answer.value().id));
         show_extension_notice("Extension updated"_string, "It’s still disabled. You can enable it in about:extensions."_string);
         return;
     case InstalledExtensionChange::UnloadNow:
@@ -1433,17 +1556,17 @@ void Application::answer_extension_install(u64 request_id, bool accepted)
         (void)unload_extension(answer.value().id);
         [[fallthrough]];
     case InstalledExtensionChange::LoadNow:
-        load_installed_extension(answer.value().id, "Extension installed, but it couldn’t start"_string);
+        load_installed_extension(answer.value().id, "Extension installed, but it couldn’t start"_string, ExtensionLoadEvent::Installed);
         return;
     }
 }
 
-void Application::load_installed_extension(StringView id, String const& error_title)
+void Application::load_installed_extension(StringView id, String const& error_title, ExtensionLoadEvent event)
 {
     if (auto extension = m_extension_registry->load_installed(id); extension.is_error())
         show_extension_error(*this, error_title, extension.error());
     else
-        did_load_extension(extension.value());
+        did_load_extension(extension.value(), event);
 }
 
 void Application::set_installed_extension_enabled(StringView id, bool enabled)
@@ -1455,9 +1578,9 @@ void Application::set_installed_extension_enabled(StringView id, bool enabled)
         return;
     }
     if (change.value() == InstalledExtensionChange::LoadNow)
-        load_installed_extension(id, "Couldn’t start extension"_string);
+        load_installed_extension(id, "Couldn’t start extension"_string, ExtensionLoadEvent::Enabled);
     else if (change.value() == InstalledExtensionChange::UnloadNow)
-        (void)unload_extension(id);
+        (void)disable_extension(id);
 }
 
 void Application::allow_unsigned_extensions_setting_changed(Badge<ApplicationSettingsObserver>)
@@ -1469,7 +1592,7 @@ void Application::allow_unsigned_extensions_setting_changed(Badge<ApplicationSet
     Core::deferred_invoke([this] {
         auto ids = m_extension_registry->disable_blocked_unsigned();
         for (auto const& id : ids)
-            (void)unload_extension(id);
+            (void)disable_extension(id);
         ExtensionsUI::installed_extensions_changed();
     });
 }
@@ -1504,6 +1627,7 @@ ErrorOr<void, String> Application::did_change_private_browsing_allowed(StringVie
 void Application::remove_installed_extension(StringView id)
 {
     ScopeGuard update_pages = [] { ExtensionsUI::installed_extensions_changed(); };
+    auto info = management_info(id);
     auto change = m_extension_registry->remove_installed(id);
     // NB: A loaded extension stops first, so that what it keeps can be deleted with it. Only a running extension can
     //     have set the URL to open once it is removed, as in other browsers.
@@ -1526,6 +1650,7 @@ void Application::remove_installed_extension(StringView id)
     // NB: A removal that waits for the next start, as in a browser that does not own the profile, opens nothing.
     if (change.value() != InstalledExtensionChange::Done)
         return;
+    fire_management_event("management.onUninstalled"_string, move(info));
     // NB: The Hub checked that the URL is an http or https URL as it was set. The tab is never private.
     auto url = uninstall_url.has_value() ? URL::Parser::basic_parse(*uninstall_url) : Optional<URL::URL> {};
     if (!url.has_value())
@@ -1688,24 +1813,7 @@ static ErrorOr<IPC::File> create_read_only_file(ReadonlyBytes bytes)
     TRY(Core::System::fcntl(file.fd(), F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL));
     return file;
 #elif defined(AK_OS_WINDOWS)
-    // Filled through a view that is gone before any other process gets the memory, and handed out by a handle that can
-    // only map it for reading.
-    auto section_size = static_cast<u64>(max(bytes.size(), 1uz));
-    HANDLE writable_section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(section_size >> 32), static_cast<DWORD>(section_size & 0xFFFFFFFF), nullptr);
-    if (!writable_section)
-        return Error::from_windows_error();
-    ScopeGuard close_writable_section = [&] { CloseHandle(writable_section); };
-    if (!bytes.is_empty()) {
-        void* view = MapViewOfFile(writable_section, FILE_MAP_WRITE, 0, 0, bytes.size());
-        if (!view)
-            return Error::from_windows_error();
-        bytes.copy_to({ static_cast<u8*>(view), bytes.size() });
-        UnmapViewOfFile(view);
-    }
-    HANDLE read_only_section = nullptr;
-    if (!DuplicateHandle(GetCurrentProcess(), writable_section, GetCurrentProcess(), &read_only_section, FILE_MAP_READ, FALSE, 0))
-        return Error::from_windows_error();
-    return IPC::File::adopt_handle(Core::Handle::adopt(read_only_section));
+    return IPC::File::create_immutable(bytes);
 #else
     // A descriptor that was opened read-only, for a file that nobody else can open. The pages of a mapped file, unlike
     // those of shared memory, do not count against every process that maps them.
@@ -1810,12 +1918,7 @@ void Application::send_content_blockers(WebContentClient& client)
 
 HashTable<String> Application::sites_without_content_blocking() const
 {
-    HashTable<String> sites;
-    for (auto const& site : m_settings->content_blocker_disabled_sites()) {
-        if (auto host = Web::canonical_content_blocking_host(site); host.has_value())
-            sites.set(host.release_value());
-    }
-    return sites;
+    return m_settings->content_blocker_disabled_sites();
 }
 
 void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrigger trigger, Optional<StringView> requested_identifier)
@@ -1835,7 +1938,7 @@ void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrig
         auto updated_at = content_blocker_list_last_updated_at(list.identifier);
         if (trigger == ContentBlockerListUpdateTrigger::Automatic && updated_at.has_value() && UnixDateTime::now() - *updated_at < AK::Duration::from_seconds(24 * 60 * 60))
             continue;
-        m_pending_content_blocker_list_updates.append({ list.identifier, list.name, *list.url, content_blocker_list_path(list.identifier), trigger });
+        m_pending_content_blocker_list_updates.append({ list.identifier, list.name, *list.url, content_blocker_list_path(list.identifier), trigger, list.url->scheme() == "http"sv });
     }
 
     if (!m_active_content_blocker_list_update.has_value())
@@ -1860,14 +1963,9 @@ void Application::start_next_content_blocker_list_update()
     auto request_headers = HTTP::HeaderList::create();
     request_headers->set({ "User-Agent"sv, Web::default_user_agent });
 
-    auto client = request_server_client();
-    if (client.is_error()) {
-        warnln("Unable to launch RequestServer: {}", client.error());
-        finish_current_content_blocker_list_update();
-        return;
-    }
-    m_content_blocker_list_update_request = client.value()->start_request(
-        "GET"sv, update.url, {}, *request_headers, {}, HTTP::CacheMode::NoStore,
+    UIRequestSession session { IsPrivate::No };
+    m_content_blocker_list_update_request = session.start_request(
+        "GET"sv, update.url, *request_headers, {}, HTTP::CacheMode::NoStore,
         HTTP::Cookie::IncludeCredentials::No);
     if (!m_content_blocker_list_update_request) {
         warnln("Unable to start update request for {}", update.name);
@@ -1899,7 +1997,10 @@ void Application::start_next_content_blocker_list_update()
                 auto update = *m_active_content_blocker_list_update;
                 auto location = headers->get("Location"sv);
                 auto url = location.has_value() ? URL::Parser::basic_parse(*location, update.url) : Optional<URL::URL> {};
-                if (url.has_value() && (url->scheme() == "https"sv || (url->scheme() == "http"sv && update.url.scheme() == "http"sv)) && update.redirect_count < 20) {
+                if (url.has_value() && (url->scheme() == "https"sv || (url->scheme() == "http"sv && update.may_redirect_to_http)) && update.redirect_count < 20) {
+                    // A relative URL has the scheme of the request, which can come from an upgrade.
+                    if (auto absolute_url = URL::Parser::basic_parse(*location); absolute_url.has_value() && absolute_url->scheme() == "https"sv)
+                        update.may_redirect_to_http = false;
                     update.url = url.release_value();
                     ++update.redirect_count;
                     m_pending_content_blocker_list_updates.prepend(move(update));
@@ -1992,7 +2093,7 @@ ErrorOr<void> Application::import_local_content_blocker_list(String name, String
     if (contents.bytes().size() > maximum_content_blocker_list_size)
         return Error::from_string_literal("Content blocker list exceeds 64 MiB");
 
-    auto identifier = m_settings->add_content_blocker_list(move(name));
+    auto identifier = m_settings->add_local_content_blocker_list(name);
     auto result = save_content_blocker_list(content_blocker_list_path(identifier), contents.bytes());
     if (result.is_error()) {
         m_settings->remove_content_blocker_list(identifier);
@@ -2197,16 +2298,18 @@ void Application::prompt_for_credentials(ViewImplementation& view, NonnullRefPtr
 
 bool Application::request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const& context) const
 {
+    // NB: The UI process makes requests with cookies only through clients that are bound to a site.
     if (m_unrestricted_request_server_clients.contains(client_id))
-        return true;
-
-    if (auto instance = RequestServerManager::the().instance_for_client(client_id); instance && instance->has_navigation_client(client_id))
-        return context.has_value() && instance->navigation_client_may_use_cookies_under(client_id, context->top_level_site);
+        return false;
 
     // NB: A bound client makes a request without a context for a document under a top-level document with an opaque
     //     origin. That is a third-party context of no site, which has no cookies.
     if (!context.has_value())
         return false;
+
+    auto instance = RequestServerManager::the().instance_for_client(client_id);
+    if (instance && instance->has_navigation_client(client_id))
+        return instance->navigation_client_may_use_cookies_under(client_id, context->top_level_site);
 
     bool may_use_cookies = false;
     auto check_bindings = [&](RequestServerSiteBindings& bindings) {
@@ -2636,11 +2739,11 @@ void Application::commit_synchronized_resize(u64 remote_layer_id, u64 token, IPC
     m_compositor_client->async_commit_synchronized_resize(remote_layer_id, token, move(on_reply));
 }
 
-Compositing::ScreenshotRequestId Application::request_screenshot(WebContentPage& page, Function<void(Optional<Gfx::ShareableBitmap>)> callback)
+Compositing::ScreenshotRequestId Application::request_screenshot(WebContentPage& page, Function<void(Optional<Gfx::ShareableBitmap>)> callback, Optional<Web::CompositorContextId> required_context_id, Optional<Gfx::IntSize> required_viewport_size)
 {
     auto& web_content_client = page.client();
     auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
-    m_pending_screenshots.set(request_id, { web_content_client.make_weak_ptr<WebContentClient>(), page.id(), move(callback) });
+    m_pending_screenshots.set(request_id, { web_content_client.make_weak_ptr<WebContentClient>(), page.id(), required_context_id, required_viewport_size, move(callback) });
     // A process that is not connected to the Compositor yet has its screenshots asked for once it is.
     if (auto web_content_connection_id = web_content_client.compositor_connection_id({}); web_content_connection_id.has_value())
         ask_compositor_for_screenshot(request_id, *web_content_connection_id);
@@ -2653,11 +2756,12 @@ void Application::ask_compositor_for_screenshot(Compositing::ScreenshotRequestId
     if (!can_send_compositor_process_ipc(m_compositor_client))
         return;
     auto request = make<IPC::ReplyScope>();
-    m_compositor_client->async_take_screenshot(web_content_connection_id, request_id, request->track([this, request_id](IPC::ReplyOr<Optional<Gfx::ShareableBitmap>> screenshot) {
+    auto& pending = m_pending_screenshots.get(request_id).value();
+    m_compositor_client->async_take_screenshot(web_content_connection_id, request_id, pending.required_context_id, pending.required_viewport_size, request->track([this, request_id](IPC::ReplyOr<Optional<Gfx::ShareableBitmap>> screenshot) {
         if (!screenshot.is_error())
             did_take_screenshot(request_id, screenshot.release_value());
     }));
-    m_pending_screenshots.get(request_id)->request = move(request);
+    pending.request = move(request);
     (void)m_compositor_client->try_wait_for_earlier_messages();
 }
 
@@ -2812,6 +2916,7 @@ ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPriv
         web_content_client = TRY(create_web_content_client(session_for_new_view(IsPrivate::Yes), allocate_page_id()));
     } else if (m_spare_web_content_process) {
         web_content_client = m_spare_web_content_process.release_nonnull();
+        send_system_time_zone_to(*web_content_client);
         launch_spare_web_content_process();
     } else {
         launch_spare_web_content_process();
@@ -2952,6 +3057,8 @@ static void notify_devtools_of_storage_change(StorageJar& jar, StorageChange con
         return IterationDecision::Continue;
     });
 }
+
+static constexpr auto video_decoder_capabilities_startup_delay = AK::Duration::from_seconds(1);
 
 ErrorOr<void> Application::launch_services()
 {
@@ -3100,6 +3207,7 @@ ErrorOr<void> Application::launch_services()
         m_download_store = DownloadStore::create_disabled();
     }
 
+    m_default_session->cookie_jar->set_lax_allowing_unsafe(m_browser_options.lax_allowing_unsafe_cookies);
     m_default_session->cookie_jar->set_on_cookie_change([](HTTP::Cookie::Cookie const& cookie, CookieChange change) {
         ExtensionCookies::cookie_did_change(cookie, change, IsPrivate::No);
     });
@@ -3147,25 +3255,35 @@ ErrorOr<void> Application::launch_services()
         } else {
             m_time_zone_watcher = time_zone_watcher.release_value();
 
-            m_time_zone_watcher->on_time_zone_changed = [] {
-                WebContentClient::for_each_client([&](WebView::WebContentClient& client) {
-                    client.async_system_time_zone_changed();
-                    return IterationDecision::Continue;
-                });
-            };
+            m_time_zone_watcher->on_time_zone_changed = [this] { system_time_zone_did_change(); };
         }
     }
 
     m_image_decoder_manager = make<ImageDecoderManager>();
     TRY(launch_request_server());
     if (prepare_platform_features() == CompositorLaunch::Now) {
-        TRY(launch_compositor_process());
+        auto generation = m_compositor_generation;
+        if (auto result = launch_compositor_process(); result.is_error()) {
+            // A launch leaves the generation unchanged if its process can't be started at all, which trying again won't fix.
+            if (m_compositor_generation == generation)
+                return result.release_error();
+            retry_compositor_launch_later(result.error());
+        }
     } else {
         // Pages opened in the meantime are attached to the Compositor once it is up, as after a crash.
         when_platform_features_are_current([this] {
             bring_up_compositor_process();
         });
     }
+
+    // The first page to play media should not have to wait for this, and the first frames, which are painted once the GPU
+    // is known, should not have to compete with it.
+    m_video_decoder_capabilities_startup_timer = Core::Timer::create_single_shot(video_decoder_capabilities_startup_delay, [this] {
+        update_video_decoder_capabilities();
+    });
+    when_compositor_gpu_device_is_known([this](auto const&) {
+        m_video_decoder_capabilities_startup_timer->start();
+    });
 
     if (m_browser_options.devtools_port.has_value()) {
         // Defer launching devtools until the entire application is initialized.
@@ -3305,6 +3423,11 @@ void Application::reevaluate_platform_features()
 {
     m_platform_feature_decisions = PlatformFeatureDecisions::evaluate(m_system_facts, m_feature_overrides, m_feature_runtime_failures);
     SupportUI::platform_features_changed();
+
+    // The features decide which decoders a VideoDecoderServer hosts. They change when the facts arrive after the startup
+    // deadline, by when others have been used, and when a feature fails at runtime.
+    if (m_video_decoder_capabilities.has_value())
+        update_video_decoder_capabilities();
 }
 
 JsonArray Application::platform_features_json(Optional<FeatureProcess> process) const
@@ -3449,6 +3572,9 @@ void Application::compositor_reported_gpu_device(CompositorGpuDevice device)
     auto callbacks = move(m_callbacks_awaiting_compositor_gpu_device);
     for (auto& callback : callbacks)
         callback(device);
+
+    if (m_video_decoder_capabilities.has_value())
+        update_video_decoder_capabilities();
 }
 
 void Application::when_compositor_gpu_device_is_known(CompositorGpuDeviceCallback callback)
@@ -3458,6 +3584,86 @@ void Application::when_compositor_gpu_device_is_known(CompositorGpuDeviceCallbac
         return;
     }
     m_callbacks_awaiting_compositor_gpu_device.append(move(callback));
+}
+
+Optional<ByteBuffer> Application::video_decoder_capabilities() const
+{
+    return m_video_decoder_capabilities.map([](auto const& known) { return known.capabilities; });
+}
+
+Application::VideoDecoderEnvironment Application::video_decoder_environment() const
+{
+    return { *m_compositor_gpu_device, platform_features_for(FeatureProcess::VideoDecoderServer).to_byte_string() };
+}
+
+void Application::request_video_decoder_capabilities(IPC::Reply<Optional<ByteBuffer>> reply)
+{
+    m_video_decoder_capabilities_requests.append(move(reply));
+    update_video_decoder_capabilities();
+}
+
+void Application::update_video_decoder_capabilities()
+{
+    when_compositor_gpu_device_is_known([this](auto const&) {
+        when_platform_features_are_current([this] {
+            if (Core::EventLoop::current().was_exit_requested())
+                return;
+
+            auto environment = video_decoder_environment();
+            if (m_video_decoder_capabilities.has_value()) {
+                if (m_video_decoder_capabilities->environment == environment) {
+                    answer_video_decoder_capabilities_requests();
+                    return;
+                }
+                // What a server could decode on another GPU or with other features is not known to hold for these, so
+                // the MediaServers forget it at once, and their questions wait for the new answer.
+                set_video_decoder_capabilities({});
+            }
+
+            if (exchange(m_is_querying_video_decoder_capabilities, true))
+                return;
+            auto result = query_video_decoder_capabilities(environment.gpu_device.identity, environment.gpu_device.render_node, [this, environment](IPC::ReplyOr<ByteBuffer> reply) {
+                m_is_querying_video_decoder_capabilities = false;
+                // The GPU or the features may have changed in the meantime. An answer for the old ones is not kept, and
+                // the requests wait for a server that answers for the current ones.
+                if (environment != video_decoder_environment()) {
+                    update_video_decoder_capabilities();
+                    return;
+                }
+                // A server that was lost is replaced only for a request that waits, for as long as new ones are launched.
+                auto server_was_lost = reply.is_error() && reply.error() == IPC::ReplyError::PeerDisconnected;
+                if (server_was_lost && !m_video_decoder_capabilities_requests.is_empty()) {
+                    update_video_decoder_capabilities();
+                    return;
+                }
+                if (!reply.is_error())
+                    set_video_decoder_capabilities(VideoDecoderCapabilities { environment, reply.release_value() });
+                answer_video_decoder_capabilities_requests();
+            });
+            if (result.is_error()) {
+                warnln("Unable to ask a VideoDecoderServer what it can decode: {}", result.error());
+                m_is_querying_video_decoder_capabilities = false;
+                answer_video_decoder_capabilities_requests();
+            }
+        });
+    });
+}
+
+void Application::set_video_decoder_capabilities(Optional<VideoDecoderCapabilities> capabilities)
+{
+    m_video_decoder_capabilities = move(capabilities);
+    m_process_manager->for_each_process([&](Process& process) {
+        if (process.type() != ProcessType::MediaServer)
+            return;
+        if (auto media_server = process.client<MediaClient::MediaServerControllerClient>())
+            media_server->async_set_video_decoder_capabilities(video_decoder_capabilities());
+    });
+}
+
+void Application::answer_video_decoder_capabilities_requests()
+{
+    for (auto const& reply : exchange(m_video_decoder_capabilities_requests, {}))
+        reply(video_decoder_capabilities());
 }
 
 void Application::platform_scrollbar_track_press_behavior_changed()
@@ -3532,17 +3738,20 @@ void Application::recover_compositor_process()
     if (counts_as_crash && MonotonicTime::now() - m_compositor_launch_time >= m_compositor_stable_uptime)
         m_compositor_restart_count = 0;
 
+    if (counts_as_crash)
+        relaunch_compositor_process_after_failure();
+    else
+        relaunch_compositor_process(false);
+}
+
+void Application::relaunch_compositor_process_after_failure()
+{
     // A Compositor started from cached facts may have died because the system changed. Wait for the probe or the
     // startup deadline, and only count a crash if the features are the same.
-    if (counts_as_crash && m_platform_features_startup_timer) {
-        when_platform_features_are_current([this] {
-            auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string();
-            relaunch_compositor_process(features == m_compositor_launched_features);
-        });
-        return;
-    }
-
-    relaunch_compositor_process(counts_as_crash);
+    when_platform_features_are_current([this] {
+        auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string();
+        relaunch_compositor_process(features == m_compositor_launched_features);
+    });
 }
 
 void Application::relaunch_compositor_process(bool counts_as_crash)
@@ -3575,20 +3784,25 @@ void Application::relaunch_compositor_process(bool counts_as_crash)
     bring_up_compositor_process();
 }
 
+void Application::retry_compositor_launch_later(Error const& error)
+{
+    warnln("Unable to launch Compositor process: {}", error);
+    // The launch is tried again as a crash, so a Compositor that never launches ends as one that keeps crashing does.
+    m_compositor_relaunch_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(1), [this] {
+        m_compositor_relaunch_timer = nullptr;
+        if (!m_compositor_client)
+            relaunch_compositor_process_after_failure();
+    });
+    m_compositor_relaunch_timer->start();
+}
+
 void Application::bring_up_compositor_process()
 {
     if (Core::EventLoop::current().was_exit_requested())
         return;
 
     if (auto result = launch_compositor_process(); result.is_error()) {
-        warnln("Unable to launch Compositor process: {}", result.error());
-        // The launch is tried again as a crash, so a Compositor that never launches ends as one that keeps crashing does.
-        m_compositor_relaunch_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(1), [this] {
-            m_compositor_relaunch_timer = nullptr;
-            if (!m_compositor_client)
-                relaunch_compositor_process(true);
-        });
-        m_compositor_relaunch_timer->start();
+        retry_compositor_launch_later(result.error());
         return;
     }
 
@@ -3640,11 +3854,10 @@ void Application::bring_up_compositor_process()
     WorkerAgentManager::the().notify_compositor_process_reconnected(m_compositor_generation);
 }
 
-static Function<void()> post_report_through_request_server(URL::URL const& url, Vector<HTTP::Header> headers, ByteString body, Function<void(ReportSubmission::PostResponse)> on_response)
+static Function<void()> post_report_through_request_server(URL::URL url, Vector<HTTP::Header> headers, ByteString body, Function<void(ReportSubmission::PostResponse)> on_response)
 {
-    RefPtr<Requests::Request> request;
-    if (auto client = Application::request_server_client(); !client.is_error())
-        request = client.value()->start_request("POST"sv, url, {}, *HTTP::HeaderList::create(move(headers)), body.bytes(), HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No);
+    UIRequestSession session { IsPrivate::No };
+    auto request = session.start_request("POST"sv, url, *HTTP::HeaderList::create(move(headers)), body.bytes(), HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No);
     if (!request) {
         on_response({ .had_network_error = true, .response_code = {}, .headers = {}, .body = {} });
         return {};
@@ -3669,7 +3882,7 @@ ErrorOr<void> Application::launch_request_server()
     ReportSubmission::set_post_function(post_report_through_request_server);
 
     if (m_browser_options.dns_settings.has_value())
-        m_settings->set_dns_settings(m_browser_options.dns_settings.value(), true);
+        m_settings->set_dns_settings_of_command_line(m_browser_options.dns_settings.value());
 
     return {};
 }
@@ -3718,7 +3931,14 @@ static Optional<Utf16String> authentication_partition(Optional<HTTP::Cookie::Par
     return partition_context.map([](auto const& context) { return context.top_level_site; });
 }
 
-void Application::configure_request_server_control_client(Requests::RequestControlClient& control_client)
+// Whether the URL is of a serialized site, leaving aside the scheme: The page of a site may still be an insecure one.
+static bool is_of_site(URL::URL const& url, Utf16String const& site)
+{
+    auto site_url = URL::Parser::basic_parse(site.to_utf8());
+    return site_url.has_value() && url.origin().is_schemelessly_same_site(site_url->origin());
+}
+
+void Application::configure_request_server_control_client(Requests::RequestControlClient& control_client, RequestServerInstance& instance)
 {
     // NB: Each RequestServer counts the IDs of its webRequest decisions from its own start.
     static u64 s_next_request_server_id = 0;
@@ -3731,24 +3951,37 @@ void Application::configure_request_server_control_client(Requests::RequestContr
             on_died();
     };
 
-    control_client.on_store_response_cookies_and_hsts_policy = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, Vector<HTTP::Cookie::ParsedCookie> const& cookies, Optional<HTTP::HSTS::ParsedHSTSPolicy> const& hsts_policy) {
-        auto session = the().session_for_request_server_client(client_id);
+    // A RequestServer only speaks for its own clients, whichever client a message names.
+    auto session_of_client = [weak_instance = instance.make_weak_ptr()](int client_id) -> RefPtr<BrowsingSession> {
+        auto instance = weak_instance.strong_ref();
+        if (!instance || !instance->has_client_or_ui_client(client_id))
+            return {};
+        return the().session_for_request_server_client(client_id);
+    };
+
+    control_client.on_store_response_cookies_and_hsts_policy = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, Vector<HTTP::Cookie::ParsedCookie> const& cookies, Optional<HTTP::HSTS::ParsedHSTSPolicy> const& hsts_policy) {
+        auto session = session_of_client(client_id);
         if (!session)
             return;
 
         // NB: The client must be bound to the context that it names before the Hub may give it another one.
-        if (the().request_server_client_may_use_cookies_in(client_id, partition_context)) {
+        auto is_bound_to_context = the().request_server_client_may_use_cookies_in(client_id, partition_context);
+        auto is_first_party = is_bound_to_context && is_of_site(url, partition_context->top_level_site);
+        if (is_bound_to_context) {
             use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context);
             for (auto const& cookie : cookies)
                 session->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::Http, partition_context, same_site_context);
         }
 
-        if (hsts_policy.has_value() && url.host().has_value() && url.host()->is_domain())
+        // https://www.rfc-editor.org/rfc/rfc6797#section-8.1
+        // AD-HOC: The RFC has the UA note the host of any response with a valid header field as a Known HSTS Host. We
+        //         do so only for the site that the user is visiting, so that no site decides how another one is loaded.
+        if (is_first_party && hsts_policy.has_value() && url.host().has_value() && url.host()->is_domain())
             session->hsts_store->store_policy(url.host()->get<String>(), *hsts_policy);
     };
 
-    control_client.on_retrieve_http_cookie = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context) -> String {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_retrieve_http_cookie = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context) -> String {
+        auto session = session_of_client(client_id);
         if (!session)
             return {};
         // NB: The client must be bound to the context that it names before the Hub may give it another one.
@@ -3768,8 +4001,8 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         return cookie;
     };
 
-    control_client.on_retrieve_authorization = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, Optional<u64> entry_id) -> Optional<Requests::RequestControlClient::Authorization> {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_retrieve_authorization = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, Optional<u64> entry_id) -> Optional<Requests::RequestControlClient::Authorization> {
+        auto session = session_of_client(client_id);
         auto top_level_site = authentication_partition(partition_context);
         if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return {};
@@ -3779,24 +4012,24 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         return authorization.map([](auto& authorization) { return Requests::RequestControlClient::Authorization { move(authorization.value), authorization.entry }; });
     };
 
-    control_client.on_reject_authentication_entry = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, u64 entry_id) {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_reject_authentication_entry = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, u64 entry_id) {
+        auto session = session_of_client(client_id);
         auto top_level_site = authentication_partition(partition_context);
         if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return;
         session->authentication_store.remove_rejected_entry(*top_level_site, url, realm, entry_id);
     };
 
-    control_client.on_look_up_authentication_entry = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) -> Optional<u64> {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_look_up_authentication_entry = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) -> Optional<u64> {
+        auto session = session_of_client(client_id);
         auto top_level_site = authentication_partition(partition_context);
         if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return {};
         return session->authentication_store.entry_for_realm(*top_level_site, url, realm);
     };
 
-    control_client.on_prompt_for_credentials = [](int client_id, u64 page_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, IPC::Reply<Optional<u64>> reply) {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_prompt_for_credentials = [session_of_client](int client_id, u64 page_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, IPC::Reply<Optional<u64>> reply) {
+        auto session = session_of_client(client_id);
         if (!session || !partition_context.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return reply({});
 
@@ -3813,46 +4046,46 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         prompt_for_credentials(*view, session.release_nonnull(), partition_context->top_level_site, url, realm, move(reply));
     };
 
-    control_client.on_store_url_credentials = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_store_url_credentials = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) {
+        auto session = session_of_client(client_id);
         auto top_level_site = authentication_partition(partition_context);
         if (!session || !top_level_site.has_value() || !url.includes_credentials() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
             return;
         session->authentication_store.set_credentials(*top_level_site, url, realm, AuthenticationStore::credentials_of(url));
     };
 
-    control_client.on_web_request_will_start = [request_server_id](int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<Vector<ByteString>> request_body_form_data, Optional<ByteBuffer> request_body_bytes, u64 request_body_size, Optional<ByteString> request_body_error, Requests::RequestControlClient::DecideWebRequest decide) {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_web_request_will_start = [request_server_id, session_of_client](int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<Vector<ByteString>> request_body_form_data, Optional<ByteBuffer> request_body_bytes, u64 request_body_size, Optional<ByteString> request_body_error, Requests::RequestControlClient::DecideWebRequest decide) {
+        auto session = session_of_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
         auto frame = ExtensionWebRequests::frame_of_request(client_id, page_id, document_namespace_id, document_local_id);
         Optional<ExtensionWebRequestBody> request_body;
         if (request_body_form_data.has_value() || request_body_bytes.has_value() || request_body_error.has_value())
             request_body = ExtensionWebRequestBody { .form_data = move(request_body_form_data), .bytes = move(request_body_bytes), .size = request_body_size, .error = move(request_body_error) };
-        ExtensionWebRequests::will_start_request(session, client_id, { request_server_id, web_request_id }, web_request_chain_id, { .id = 0, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id), .request_body = move(request_body) }, move(decide));
+        ExtensionWebRequests::will_start_request(session, client_id, { request_server_id, web_request_id }, web_request_chain_id, { .id = 0, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .document_id = frame.document_id, .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id), .request_body = move(request_body) }, move(decide));
     };
-    control_client.on_web_request_will_send_headers = [request_server_id](int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Vector<HTTP::Header> const& request_headers, Requests::RequestControlClient::DecideWebRequest decide) {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_web_request_will_send_headers = [request_server_id, session_of_client](int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Vector<HTTP::Header> const& request_headers, Requests::RequestControlClient::DecideWebRequest decide) {
+        auto session = session_of_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
         auto frame = ExtensionWebRequests::frame_of_request(client_id, page_id, document_namespace_id, document_local_id);
-        ExtensionWebRequests::will_send_headers(session, { request_server_id, web_request_id }, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .parent_document_url = move(frame.parent_document_url), .request_headers = request_headers, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id) }, move(decide));
+        ExtensionWebRequests::will_send_headers(session, { request_server_id, web_request_id }, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .document_id = frame.document_id, .parent_document_url = move(frame.parent_document_url), .request_headers = request_headers, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id) }, move(decide));
     };
-    control_client.on_web_request_headers_received = [request_server_id](int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, ByteString const& status_line, ByteString const& ip, Vector<HTTP::Header> const& response_headers, bool from_cache, bool takes_supplied_credentials, Requests::RequestControlClient::DecideWebRequest decide) {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_web_request_headers_received = [request_server_id, session_of_client](int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, ByteString const& status_line, ByteString const& ip, Vector<HTTP::Header> const& response_headers, bool from_cache, bool takes_supplied_credentials, Requests::RequestControlClient::DecideWebRequest decide) {
+        auto session = session_of_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
         auto frame = ExtensionWebRequests::frame_of_request(client_id, page_id, document_namespace_id, document_local_id);
-        ExtensionWebRequests::headers_received(session, { request_server_id, web_request_id }, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = status_code, .status_line = status_line, .ip = ip, .response_headers = response_headers, .from_cache = from_cache, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id) }, takes_supplied_credentials, move(decide));
+        ExtensionWebRequests::headers_received(session, { request_server_id, web_request_id }, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .document_id = frame.document_id, .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = status_code, .status_line = status_line, .ip = ip, .response_headers = response_headers, .from_cache = from_cache, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id) }, takes_supplied_credentials, move(decide));
     };
-    control_client.on_web_request_finished = [request_server_id](int client_id, Optional<u64> page_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, ByteString const& status_line, ByteString const& ip, Vector<HTTP::Header> const& response_headers, Optional<Requests::NetworkError> network_error, bool was_stopped, u64 awaited_web_request_id, bool from_cache) {
-        auto session = the().session_for_request_server_client(client_id);
+    control_client.on_web_request_finished = [request_server_id, session_of_client](int client_id, Optional<u64> page_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, ByteString const& status_line, ByteString const& ip, Vector<HTTP::Header> const& response_headers, Optional<Requests::NetworkError> network_error, bool was_stopped, u64 awaited_web_request_id, bool from_cache) {
+        auto session = session_of_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
         auto frame = ExtensionWebRequests::frame_of_request(client_id, page_id, document_namespace_id, document_local_id);
         Optional<u32> response_status_code;
         if (status_code != 0)
             response_status_code = status_code;
-        ExtensionWebRequests::request_did_finish(session, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = response_status_code, .status_line = status_line, .ip = ip, .response_headers = response_headers, .from_cache = from_cache, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id) }, network_error, was_stopped ? ExtensionWebRequests::WasStopped::Yes : ExtensionWebRequests::WasStopped::No, { request_server_id, awaited_web_request_id });
+        ExtensionWebRequests::request_did_finish(session, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .document_id = frame.document_id, .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = response_status_code, .status_line = status_line, .ip = ip, .response_headers = response_headers, .from_cache = from_cache, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id) }, network_error, was_stopped ? ExtensionWebRequests::WasStopped::Yes : ExtensionWebRequests::WasStopped::No, { request_server_id, awaited_web_request_id });
     };
 
-    TabPerformanceMonitor::configure(control_client);
+    TabPerformanceMonitor::configure(control_client, instance);
 }
 
 ErrorOr<void> Application::launch_devtools_server()
@@ -3920,8 +4153,8 @@ static NonnullRefPtr<Core::Timer> load_page_for_screenshot_and_exit(Core::EventL
 
 static void load_page_for_info_and_exit(Core::EventLoop& event_loop, HeadlessWebView& view, URL::URL const& url, WebView::PageInfoType type)
 {
-    view.on_load_finish = [&view, &event_loop, url, type](auto const& loaded_url) {
-        if (!url.equals(loaded_url, URL::ExcludeFragment::Yes))
+    view.on_load_finish = [&view, &event_loop, type](auto const&) {
+        if (view.traversable().active_document().is_initial_about_blank())
             return;
 
         view.request_internal_page_info(type)
@@ -4106,7 +4339,7 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
         if (auto client = process.client<WebContentClient>()) {
             if (m_spare_web_content_process == client)
                 m_spare_web_content_process = nullptr;
-            client->did_lose_process();
+            client->process_did_exit({});
             if (!report_name.is_empty())
                 client->did_save_crash_report(report_name);
             m_web_content_clients.remove(client.release_nonnull());
@@ -4126,44 +4359,15 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
     CrashReportOutbox::the().reports_changed();
 }
 
-static bool download_path_is_available(LexicalPath const& path)
+ErrorOr<ByteString> Application::default_download_directory() const
 {
-    if (FileSystem::exists(path.string()))
-        return false;
-
-    for (auto const& download : Application::the().file_downloader().downloads()) {
-        if (FileDownloader::status_is_active(download.status) && download.destination.string() == path.string())
-            return false;
-    }
-
-    return true;
-}
-
-static LexicalPath unique_download_path(ByteString const& downloads_directory, String const& file)
-{
-    auto destination = LexicalPath::join(downloads_directory, file);
-    if (download_path_is_available(destination))
-        return destination;
-
-    auto file_bytes = file.to_byte_string();
-    for (u64 index = 1;; ++index) {
-        auto candidate_filename = Web::numbered_download_filename(file_bytes, index);
-        auto candidate = LexicalPath::join(downloads_directory, candidate_filename.view());
-        if (download_path_is_available(candidate))
-            return candidate;
-    }
+    return ensure_downloads_directory();
 }
 
 ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file) const
 {
-    auto downloads_directory = Core::StandardPaths::downloads_directory();
-
-    if (!FileSystem::is_directory(downloads_directory)) {
-        dbgln("Unable to find download folder, please ensure {} is a directory or use the XDG_DOWNLOAD_DIR environment variable to set a new download directory", downloads_directory);
-        return Error::from_errno(ENOENT);
-    }
-
-    return unique_download_path(downloads_directory, Web::sanitize_suggested_download_filename(file));
+    auto downloads_directory = TRY(default_download_directory());
+    return m_file_downloader.free_destination(downloads_directory, Web::sanitize_suggested_download_filename(file));
 }
 
 NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(ByteString const& file) const
@@ -4176,12 +4380,12 @@ NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(
     }
 
     // NB: Suggest an absolute path whose name is free in the downloads directory, so that accepting the suggestion does
-    //     not replace an existing file, and so that the dialog opens in the directory that was checked.
-    auto suggested_file = Web::sanitize_suggested_download_filename(file).to_byte_string();
-    if (auto download_path = default_path_for_downloaded_file(file); !download_path.is_error()) {
-        if (auto absolute_path = FileSystem::absolute_path(download_path.value().string()); !absolute_path.is_error())
-            suggested_file = absolute_path.release_value();
-    }
+    //     not replace an existing file, and so that the dialog opens in the directory that was checked. A missing
+    //     directory is not created for a suggestion, as the user may cancel or choose another one.
+    auto suggested_filename = Web::sanitize_suggested_download_filename(file);
+    auto suggested_file = suggested_filename.to_byte_string();
+    if (auto downloads_directory = existing_downloads_directory(); !downloads_directory.is_error())
+        suggested_file = m_file_downloader.free_destination(downloads_directory.value(), suggested_filename).string();
 
     return ask_user_for_download_path(suggested_file)->map<LexicalPath>([](auto& download_path) {
         return LexicalPath { download_path };
@@ -4298,17 +4502,8 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
     RefPtr<Core::Promise<Empty>> promise;
     bool did_change_history = false;
 
-    if (options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes) {
-        promise = m_request_server_manager->clear_cache(options.since);
-
-        // FIXME: Maybe we should forward the "since" parameter to the WebContent process, but the in-memory cache is
-        //        transient anyways, so just assuming they were all accessed in the last hour is fine for now.
-        ViewImplementation::for_each_view([](ViewImplementation& view) {
-            // FIXME: This should be promoted from a debug request to a proper endpoint.
-            view.debug_request("clear-cache"sv);
-            return IterationDecision::Continue;
-        });
-    }
+    if (options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes)
+        promise = m_request_server_manager->clear_cache(options.since, { .all_private_sessions = true });
 
     if (options.delete_history == ClearBrowsingDataOptions::Delete::Yes) {
         if (auto result = CrashReportStore::the().remove_websites_saved_since(options.since); result.is_error())
@@ -4317,8 +4512,10 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
         did_change_history = true;
     }
 
-    if (options.delete_download_history == ClearBrowsingDataOptions::Delete::Yes)
-        m_file_downloader.remove_inactive_downloads_created_since(options.since);
+    if (options.delete_download_history == ClearBrowsingDataOptions::Delete::Yes) {
+        if (!m_file_downloader.remove_inactive_downloads_created_since(options.since, { .all_private_sessions = true }))
+            display_error_dialog("Could not clear all finished downloads from the list."sv);
+    }
 
     if (options.delete_site_data == ClearBrowsingDataOptions::Delete::Yes) {
         m_default_session->cookie_jar->expire_cookies_accessed_since(options.since);
@@ -4372,8 +4569,8 @@ void Application::initialize_page_options()
 void Application::set_preferred_contrast(Web::CSS::PreferredContrast contrast)
 {
     m_contrast = contrast;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_contrast(m_contrast);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_contrast_changed();
         return IterationDecision::Continue;
     });
 }
@@ -4383,8 +4580,8 @@ void Application::platform_contrast_preference_changed()
     // Only Auto follows the platform.
     if (m_contrast != Web::CSS::PreferredContrast::Auto)
         return;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_contrast(m_contrast);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_contrast_changed();
         return IterationDecision::Continue;
     });
 }
@@ -4392,8 +4589,8 @@ void Application::platform_contrast_preference_changed()
 void Application::set_preferred_motion(Web::CSS::PreferredMotion motion)
 {
     m_motion = motion;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_motion(m_motion);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_motion_changed();
         return IterationDecision::Continue;
     });
     send_motion_preference_to_compositor();
@@ -4404,8 +4601,8 @@ void Application::platform_motion_preference_changed()
     // Only Auto follows the platform.
     if (m_motion != Web::CSS::PreferredMotion::Auto)
         return;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_motion(m_motion);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_motion_changed();
         return IterationDecision::Continue;
     });
     send_motion_preference_to_compositor();
@@ -4487,12 +4684,8 @@ void Application::dump_cookies() const
 }
 
 // The options every page hosting the tab's document runs with.
-void Application::apply_view_options(Badge<ViewImplementation>, ViewImplementation& view, WebContentPage& page)
+void Application::apply_view_options(Badge<ViewImplementation>, WebContentPage& page)
 {
-    view.set_preferred_color_scheme(m_color_scheme);
-    view.set_preferred_contrast(m_contrast);
-    view.set_preferred_motion(m_motion);
-
     apply_content_blocking_policy(page);
 
     page.async_debug_request("set-line-box-borders"sv, m_shows_line_box_borders ? "on"sv : "off"sv);
@@ -4633,7 +4826,7 @@ void Application::extension_settings_may_have_changed()
 {
     if (!m_extension_registry)
         return;
-    auto changed = m_extension_registry->take_changed_settings(settings().new_tab_page_url());
+    auto changed = m_extension_registry->take_changed_settings();
     if (changed.is_empty())
         return;
     if (auto enabled = ExtensionRegistry::network_prediction_enabled(); enabled != m_network_prediction_enabled) {
@@ -4698,14 +4891,12 @@ void Application::update_website_color_scheme()
 {
     auto const& appearance = m_settings->appearance();
     auto color_scheme = preferred_color_scheme_for(appearance.website_color_scheme);
-    if (color_scheme == Web::CSS::PreferredColorScheme::Auto)
-        color_scheme = preferred_color_scheme_for(appearance.interface_theme);
     if (color_scheme == m_color_scheme)
         return;
     m_color_scheme = color_scheme;
 
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_color_scheme(m_color_scheme);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_color_scheme_changed();
         return IterationDecision::Continue;
     });
 }
@@ -4929,6 +5120,61 @@ void Application::refresh_tab_list()
     if (!m_devtools)
         return;
     m_devtools->refresh_tab_list();
+}
+
+Optional<Application::TimeZoneFile> Application::system_time_zone_file()
+{
+#if defined(AK_OS_WINDOWS)
+    return {};
+#else
+    if (Core::Environment::has("TZ"sv))
+        return {};
+    auto path = FileSystem::real_path("/etc/localtime"sv);
+    if (path.is_error())
+        return {};
+    auto status = Core::System::stat(path.value());
+    if (status.is_error())
+        return {};
+    return TimeZoneFile {
+        .path = path.release_value(),
+        .device = static_cast<u64>(status.value().st_dev),
+        .inode = static_cast<u64>(status.value().st_ino),
+        .changed_at = static_cast<i64>(status.value().st_ctime),
+    };
+#endif
+}
+
+void Application::send_system_time_zone_to(WebContentClient& client)
+{
+    // A process started with a time zone of its own keeps that one.
+    if (web_content_options().default_time_zone.has_value())
+        return;
+
+    // We aren't told of every change, so look again for each process. But if /etc/localtime is a copy, finding its name
+    // takes a search through every time zone file of the system, so don't repeat that for an unchanged file.
+    auto time_zone_file = system_time_zone_file();
+    if (!time_zone_file.has_value() || time_zone_file != m_system_time_zone_file)
+        system_time_zone_did_change();
+
+    client.async_set_system_time_zone(*m_system_time_zone);
+}
+
+void Application::system_time_zone_did_change()
+{
+    if (web_content_options().default_time_zone.has_value())
+        return;
+
+    m_system_time_zone_file = system_time_zone_file();
+    Unicode::clear_system_time_zone_cache();
+    auto time_zone = Unicode::current_time_zone();
+    if (m_system_time_zone == time_zone)
+        return;
+
+    m_system_time_zone = move(time_zone);
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        client.async_set_system_time_zone(*m_system_time_zone);
+        return IterationDecision::Continue;
+    });
 }
 
 Optional<Core::TimeZoneWatcher&> Application::time_zone_watcher()

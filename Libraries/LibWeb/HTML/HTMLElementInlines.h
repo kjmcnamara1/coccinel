@@ -30,18 +30,6 @@ inline bool has_category(HTMLElement const& element, u8 category)
     return ladybird_html_element_categories.data()[to_underlying(element.node_class_id())] & category;
 }
 
-enum class ContentEditableState : u8 {
-    True,
-    False,
-    PlaintextOnly,
-    Inherit,
-};
-
-inline ContentEditableState content_editable_state(HTMLElement const& element)
-{
-    return static_cast<ContentEditableState>(element.html_element_state() & DOM::RustFFI::HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK);
-}
-
 inline bool popover_is_showing(HTMLElement const& element)
 {
     return element.html_element_state() & DOM::RustFFI::HTML_ELEMENT_STATE_POPOVER_SHOWING;
@@ -63,11 +51,9 @@ inline bool is_submittable(HTMLElement const& element)
 }
 
 WEB_API void click_element(HTMLElement&);
-HTMLFormElement* form_owner(HTMLElement const&);
 WEB_API bool is_mutable(HTMLElement const&);
 WEB_API Utf16String form_value(HTMLElement const&);
 bool uses_button_layout(HTMLElement const&);
-bool is_devolvable_widget(HTMLElement const&);
 WEB_API Utf16String get_the_text_steps(HTMLElement&);
 GC::Ptr<DOM::Element> scroll_parent(HTMLElement const&);
 
@@ -75,7 +61,7 @@ GC::Ptr<DOM::Element> scroll_parent(HTMLElement const&);
 bool show_validation_message(HTMLElement&);
 void read_rendered_text_box(void const* read, DOM::Node*, DOM::RustFFI::RenderedTextBox*);
 bool run_offset_parent_step(void const* read, DOM::Node*, DOM::RustFFI::OffsetParentStep);
-void run_inertness_step(DOM::Node*, DOM::RustFFI::InertnessStep);
+void keyboard_scroll_editability_changed(DOM::Node* document);
 
 WEB_API GC::Ref<DOM::DocumentFragment> template_contents(HTMLTemplateElement const&);
 

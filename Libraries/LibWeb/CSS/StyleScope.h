@@ -66,14 +66,12 @@ public:
     // Calls the callback with each of those sheets, then with each adopted sheet.
     WEB_API void for_each_css_and_adopted_style_sheet(Function<void(StyleSheetState&)> const&) const;
 
-    // What the scope holds that is about the program rather than about any element, which Rust collects and keeps, or
-    // null for nothing.
-    [[nodiscard]] StyleEngineFFI::StyleRuleCache const* rule_cache() const;
-
     void invalidate_style_cache() const;
 
     void invalidate_user_style_sheet() const;
     [[nodiscard]] StyleSheetState* user_style_sheet() const;
+    [[nodiscard]] StyleSheetState* content_blocker_sheet() const;
+    [[nodiscard]] StyleSheetState* site_compatibility_sheet() const;
 
     // Style sheets that are added to a document from outside of it, such as by a WebExtension. They take part in the
     // cascade with their origin, but are not in any StyleSheetList and no script of the document can reach them. Those
@@ -104,16 +102,10 @@ public:
     static WEB_API void for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, NamespaceStyleSheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const&);
 
     void build_user_style_sheet_if_needed() const;
-    void build_rule_cache_if_needed() const;
-
-    [[nodiscard]] TreeScopeID style_engine_tree_scope() const;
 
     void for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const;
 
     void invalidate_counter_style_cache() const;
-    u64 counter_style_environment_identity(Layout::BegunRead const& read) const;
-    // Whether the marker text of a list item with this `list-style-type` value differs between counter values.
-    bool list_style_type_depends_on_counter_value(StyleValueFFI::StyleValueData const* list_style_type) const;
 
 private:
     void injected_user_style_sheets_did_change() const;

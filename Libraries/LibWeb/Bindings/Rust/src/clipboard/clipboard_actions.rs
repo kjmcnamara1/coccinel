@@ -11,23 +11,28 @@
 use core::ffi::c_void;
 use std::rc::Rc;
 
-use ak::{Base64Alphabet, Utf16FlyString, Utf16String, encode_base64};
+use ak::base64;
+use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Utf16View, Vm};
+use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::key_input::{self, ClipboardAction, EventHandlerRef, EventResult, UserKeyPressOrPaste};
+use libweb_rust::html::key_input_hooks::ClipboardHooks;
+use libwebcommon_rust::html::serialization_records::{
+    DecodeError, DecodedString, RecordDecoder, RecordEncoder, SerializationType,
+};
 use libwebcommon_rust::infra::strings::normalize_newlines;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::event_target::{current_high_resolution_time_of_node_document, web_bindings_dispatch_event};
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::cell_into_abi;
 use crate::bindings::lent_string::LentUtf16String;
 use crate::clipboard::clipboard::{SystemClipboardRepresentation, insert_system_clipboard_item};
 use crate::clipboard::clipboard_event::ClipboardEvent;
-use crate::dom::document::CppDocument;
+use crate::dom::document::{CppDocument, document_of};
 use crate::dom::event::EventInit;
+use crate::dom::event_target;
 use crate::html::data_transfer::DataTransfer;
 use crate::html::drag_data_store::{DragDataStore, FileBytes, Mode, NativeFileBytes};
 
@@ -45,8 +50,6 @@ unsafe extern "C" {
 /// https://w3c.github.io/clipboard-apis/#fire-a-clipboard-event
 fn fire_a_clipboard_event(target: &NodeCell, event_name: &str, store: &Rc<DragDataStore>) -> bool {
     let vm = Vm::of_this_thread();
-    let time_stamp = current_high_resolution_time_of_node_document(target);
-    let target = core::ptr::from_ref(target).cast_mut().cast();
     let event_init = EventInit {
         bubbles: true,
         cancelable: true,
@@ -54,28 +57,17 @@ fn fire_a_clipboard_event(target: &NodeCell, event_name: &str, store: &Rc<DragDa
     };
     let event = ClipboardEvent::create(
         vm,
-        time_stamp,
         &Utf16String::from_utf8(event_name),
         &event_init,
         Some(DataTransfer::create(vm, store.clone())),
     );
-    // SAFETY: The target and the event are live.
-    unsafe { web_bindings_dispatch_event(target, cell_into_abi(event)) }
+    event_target::dispatch(vm, dom_bindings::event_target_of_node(target), event.into())
 }
 
-/// Whether script may write to the clipboard, which it may do while its window has transient activation.
-///
-/// # Safety
-///
-/// The call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_clipboard_script_may_access_clipboard(
-    document: &LentCppCell<cpp_class::Document>,
-) -> bool {
-    CppDocument::from_lent(document)
-        .window()
-        .is_some_and(|window| window.has_transient_activation())
-}
+pub(crate) const HOOKS: ClipboardHooks = ClipboardHooks {
+    fire_copy_or_cut_event,
+    write_selected_contents,
+};
 
 fn representation(name: &str, data: &Utf16String) -> SystemClipboardRepresentation {
     SystemClipboardRepresentation {
@@ -84,63 +76,93 @@ fn representation(name: &str, data: &Utf16String) -> SystemClipboardRepresentati
     }
 }
 
-/// Writes what is selected in the document, which is fully active, to the clipboard, as markup and as text, each unless
-/// it is empty.
-///
-/// # Safety
-///
-/// The call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_clipboard_write_selected_contents(
-    document: &LentCppCell<cpp_class::Document>,
-    html: LentUtf16String<'_>,
-    text: LentUtf16String<'_>,
-) {
-    let window = CppDocument::from_lent(document)
+/// Clipboard::web_custom_data_format of LibWebCommon/Clipboard/SystemClipboard.h.
+const WEB_CUSTOM_DATA_FORMAT: &str = "application/x-ladybird-web-custom-data";
+
+fn encode_web_custom_data(items: &[(Utf16FlyString, Utf16String)]) -> Vec<u8> {
+    let mut encoder = RecordEncoder::new(SerializationType::Storage);
+    encoder.encode_u64(items.len() as u64);
+    for (type_string, data) in items {
+        encoder.encode_utf16_string(type_string.as_units());
+        encoder.encode_utf16_string(data.as_units());
+    }
+    encoder.into_bytes()
+}
+
+// NB: A platform can hand clipboard data over with bytes after its end, so what follows the last item is ignored.
+fn decode_web_custom_data(bytes: &[u8]) -> Result<Vec<(Utf16FlyString, Utf16String)>, DecodeError> {
+    let decoder = RecordDecoder::new(SerializationType::Storage, bytes)?;
+    (0..decoder.decode_u64()?)
+        .map(|_| {
+            let type_string = match decoder.decode_utf16_string()? {
+                DecodedString::Latin1(bytes) => Utf16FlyString::from_latin1(bytes),
+                string => Utf16FlyString::from_utf16_string(&Utf16String::from(string)),
+            };
+            let data = Utf16String::from(decoder.decode_utf16_string()?);
+            Ok((type_string, data))
+        })
+        .collect()
+}
+
+fn write_selected_contents(document: &NodeCell, html: &Utf16String, text: &Utf16String) {
+    let window = document_of(Vm::of_this_thread(), document)
         .window()
         .expect("a fully active document has a window");
-    let representations: Vec<_> = [
-        ("text/html", html.to_utf16_string()),
-        ("text/plain", text.to_utf16_string()),
-    ]
-    .into_iter()
-    .filter(|(_, data)| !data.is_empty())
-    .map(|(name, data)| representation(name, &data))
-    .collect();
+    let representations: Vec<_> = [("text/html", html), ("text/plain", text)]
+        .into_iter()
+        .filter(|(_, data)| !data.is_empty())
+        .map(|(name, data)| representation(name, data))
+        .collect();
     insert_system_clipboard_item(&window, &representations, "unspecified");
 }
 
 /// https://w3c.github.io/clipboard-apis/#write-content-to-the-clipboard
 fn write_content_to_the_clipboard(window: &CppWindow, store: &DragDataStore) {
-    let representations: Vec<_> = (0..store.len())
-        .filter_map(|index| {
-            let (is_file, type_string, data) = store.item(index);
-            let name = ["text/plain", "text/html"]
-                .into_iter()
-                .find(|name| Utf16View::of_fly_string(&type_string) == *name)?;
-            (!is_file).then(|| representation(name, &data))
-        })
-        .collect();
+    let mut representations = Vec::new();
+    let mut web_custom_data = Vec::new();
+
+    // 1. If the items list is not empty, then
+    //     1. Clear the clipboard
+    //     NB: The representations replace all that the system clipboard holds.
+    //     2. For each part in the list,
+    for index in 0..store.len() {
+        let (is_file, type_string, data) = store.item(index);
+        if is_file {
+            continue;
+        }
+        let well_known_name = ["text/plain", "text/html"]
+            .into_iter()
+            .find(|name| Utf16View::of_fly_string(&type_string) == *name);
+        match well_known_name {
+            // 1. If data type is text/plain, then
+            // 2. Else, if data is of a type listed in the mandatory data types list, then
+            //     1. Place part on clipboard with the appropriate OS clipboard format description
+            Some(name) => representations.push(representation(name, &data)),
+            // 3. Else
+            //     1. This is left to the implementation...
+            // INTEROP: A paste event gets the data back under the same type, while other applications and
+            //          navigator.clipboard don't see it.
+            None => web_custom_data.push((type_string, data)),
+        }
+    }
+    if !web_custom_data.is_empty() {
+        representations.push(SystemClipboardRepresentation {
+            name: WEB_CUSTOM_DATA_FORMAT.to_owned(),
+            data: encode_web_custom_data(&web_custom_data),
+        });
+    }
     if !representations.is_empty() {
         insert_system_clipboard_item(window, &representations, "unspecified");
     }
 }
 
-/// Fires the event of the copy or cut action at `target`, a node of `document`. Where the event is canceled, the script
-/// may access the clipboard, and the document is still fully active, writes the content that the listeners left to the
-/// clipboard. Answers whether the event was not canceled.
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread. Runs script.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_clipboard_fire_copy_or_cut_event(
+fn fire_copy_or_cut_event(
     target: &NodeCell,
-    document: &LentCppCell<cpp_class::Document>,
+    document: &NodeCell,
     action: ClipboardAction,
     may_access_clipboard: bool,
 ) -> bool {
-    let document = CppDocument::from_lent(document);
+    let document = document_of(Vm::of_this_thread(), document);
     let store = DragDataStore::create();
     store.set_mode(Mode::ReadWrite);
     let event_name = match action {
@@ -185,6 +207,11 @@ unsafe extern "C" fn add_data_to_paste(store: *const c_void, name: ak::Span<'_, 
             let data = FileBytes::Rust(data.as_slice().to_vec());
             store.add_file_data(type_string, data, Utf16String::from_utf8("image.png"), None);
         }
+        WEB_CUSTOM_DATA_FORMAT => {
+            for (type_string, data) in decode_web_custom_data(data.as_slice()).unwrap_or_default() {
+                store.add_text(type_string, data);
+            }
+        }
         _ => {}
     }
 }
@@ -212,18 +239,17 @@ fn content_to_insert(store: &DragDataStore) -> (Utf16String, Option<Utf16String>
     let mut plain_text = Utf16String::default();
     let mut html = None;
     for index in 0..store.len() {
-        let (_, type_string, data) = store.item(index);
-        match String::from_utf16_lossy(&Utf16String::from(&type_string).to_utf16()).as_str() {
-            "text/html" => html = Some(data),
-            "text/plain" => plain_text = data,
-            image_type if image_type.starts_with("image/") => {
-                let base64 = store.with_file_data(index, |data| encode_base64(data, Base64Alphabet::Base64, false));
-                let base64 = String::from_utf16_lossy(&base64.to_utf16());
-                html = Some(Utf16String::from_utf8(&format!(
-                    "<img src=\"data:{image_type};base64,{base64}\" />"
-                )));
-            }
-            _ => {}
+        let (is_file, type_string, data) = store.item(index);
+        let mime_type = Utf16View::of_fly_string(&type_string);
+        if mime_type == "text/html" {
+            html = Some(data);
+        } else if mime_type == "text/plain" {
+            plain_text = data;
+        } else if is_file && mime_type.starts_with(Utf16View::Ascii(b"image/")) {
+            let prefix = format!("<img src=\"data:{};base64,", mime_type.to_utf8());
+            html = store.with_file_data(index, |data| {
+                base64::encode_with_affixes(&prefix, data, "\" />", libjs_rust::api::max_js_string_length())
+            });
         }
     }
     (plain_text, html)

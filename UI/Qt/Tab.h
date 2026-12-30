@@ -25,6 +25,7 @@
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/NotificationBar.h>
 #include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
@@ -48,7 +49,6 @@ class BookmarkPopover;
 class BrowserWindow;
 enum class ChromeIcon;
 class MessagePopover;
-class NotificationBar;
 class PagePrompts;
 
 class HyperlinkLabel final : public QLabel {
@@ -73,9 +73,17 @@ struct DeferredTab {
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
     Optional<WebView::SessionHistorySnapshot> history;
     Optional<u64> discarded_tab_state_id;
+    bool allow_scripts_to_close { false };
     // A tab that the user just opened has no history yet, so it goes to its URL, or starts the navigation that opened
     // it, instead.
     Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
+    RefPtr<SavedSessionValues> extension_values {};
+};
+
+struct InitialTabState {
+    bool wait_for_window_report { false };
+    RefPtr<SavedSessionValues> extension_values {};
+    Optional<Hub::TabToDuplicate> duplicate {};
 };
 
 class Popover;
@@ -88,7 +96,7 @@ class Tab final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {});
+    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {}, InitialTabState = {});
     Tab(BrowserWindow* window, DeferredTab);
     virtual ~Tab() override;
 
@@ -104,11 +112,17 @@ public:
     }
 
     bool is_loaded() const { return m_view != nullptr; }
+    RefPtr<SavedSessionValues> deferred_extension_values() const { return m_deferred_tab.has_value() ? m_deferred_tab->extension_values : m_extension_values_for_retry; }
     bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
 
     URL::URL url() const;
+    bool is_new_tab_page() const;
+    bool is_new_tab_page_url(URL::URL const&) const;
+
+    // The Hub keeps a discarded tab's state under the ID of its last view.
+    Optional<u64> last_view_id() const { return is_loaded() ? Optional<u64> { view().view_id() } : m_deferred_tab->discarded_tab_state_id; }
 
     Optional<SessionTabId> session_tab_id() const;
     void set_session_tab_id(SessionTabId);
@@ -119,8 +133,11 @@ public:
     bool has_had_real_size() const { return m_has_had_real_size; }
     void did_get_real_size() { m_has_had_real_size = true; }
 
+    // The address that the hidden page was laid out for. The view reports it only once its load has started.
+    Optional<URL::URL> const& hidden_page_destination() const { return m_hidden_page_destination; }
+    void set_hidden_page_destination(URL::URL destination) { m_hidden_page_destination = AK::move(destination); }
+
     void navigate(URL::URL const&);
-    void load_html(StringView);
 
     void open_file();
 
@@ -142,6 +159,7 @@ public:
     }
     bool has_pending_close_request() const;
     void request_window_close_preflight(Function<void(bool)> on_complete);
+    bool is_window_close_preflight_current() const;
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
 
@@ -160,6 +178,7 @@ public:
     bool needs_attention() const { return m_needs_attention; }
     void clear_attention() { m_needs_attention = false; }
     void set_needs_attention(bool needs_attention) { m_needs_attention = needs_attention; }
+    QString const& page_title() const { return m_title; }
     QString title() const;
 
     QMenu* context_menu() const { return m_context_menu; }
@@ -219,12 +238,15 @@ signals:
 private:
     void create_tab_shell();
     void create_tab_context_menu();
-    void initialize(Optional<u64> hub_view_id);
+    void initialize(Optional<u64> hub_view_id, InitialTabState);
     FindInPageWidget& ensure_find_in_page();
 
-    void dismiss_host_suggestion();
+    void did_start_user_navigation();
+    void dismiss_location_bar_notification();
+    void show_location_bar_notification(QString const&, Vector<NotificationBar::Button>, Function<void()> on_link = {});
     void show_host_suggestion(URL::URL const&);
-    void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
+    void show_location_bar_error(QString const&);
+    void location_edit_return_pressed(String input, WebView::OmniboxDestination);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
     virtual void showEvent(QShowEvent*) override;
@@ -247,6 +269,8 @@ private:
     void position_private_session_popover();
     QWidget& site_settings_anchor() const;
     void hide_hover_label();
+    // The user sees the address of the page while answering what the browser asks for it.
+    void leave_fullscreen_to_ask_user();
     bool hover_text_belongs_on_right(QPoint pointer) const;
     QImage render_hover_text(QString const&) const;
     void set_loading(bool);
@@ -272,7 +296,7 @@ private:
     };
     Optional<SingleWordSearch> m_single_word_search;
     WebView::SingleWordHostLookup m_host_lookup;
-    NotificationBar* m_host_suggestion { nullptr };
+    NotificationBar* m_location_bar_notification { nullptr };
     FindInPageWidget* m_find_in_page { nullptr };
     Optional<WakeLock::DisplaySleepInhibitor> m_screen_display_sleep_inhibitor;
     BrowserWindow* m_window { nullptr };
@@ -296,6 +320,7 @@ private:
     QElapsedTimer m_load_started_clock;
     QElapsedTimer m_load_finished_clock;
     bool m_has_had_real_size { false };
+    Optional<URL::URL> m_hidden_page_destination;
     bool m_is_updating_chrome_style { false };
 
     QMenu* m_context_menu { nullptr };
@@ -315,6 +340,7 @@ private:
 
     Optional<SessionTabId> m_session_tab_id;
     Optional<DeferredTab> m_deferred_tab;
+    RefPtr<SavedSessionValues> m_extension_values_for_retry;
 };
 
 }

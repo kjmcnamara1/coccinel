@@ -41,8 +41,6 @@ set(TEST_SOURCES
     TestSessionHistoryEntry.cpp
     TestSharedCompiledStyleSheet.cpp
     TestSimpleRealm.cpp
-    TestSourceHighlighter.cpp
-    TestStyleEngineBridge.cpp
     TestWindowProxyWorld.cpp
     TestWrapperWorld.cpp
 )
@@ -52,17 +50,17 @@ if (NOT WIN32)
         # These call Rust FFI symbols directly, which the lagom-web DLL does not export.
         TestCSSSyntaxParser.cpp
         TestCSSPixelsParity.cpp
-        TestStylePropertyMetadataParity.cpp
         TestStructuredSerializeCorpus.cpp
         TestStructuredSerializeDurability.cpp
         TestStructuredSerializeFormat.cpp
         TestStructuredSerializeHardening.cpp
         TestStructuredSerializeSharedArrayBuffer.cpp
+        TestStyleEngineBridge.cpp
     )
 endif()
 
 target_sources(TestLibWeb PRIVATE ${TEST_SOURCES})
-target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCrypto LibFileSystem LibGC LibGfx LibHTTP LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
+target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCrypto LibFileSystem LibGC LibGfx LibHTTP LibImageDecoderClient LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
 
 set_property(SOURCE TestFontPluginWithoutInstalledFonts.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_SOURCE_DIR="${LADYBIRD_SOURCE_DIR}")
 

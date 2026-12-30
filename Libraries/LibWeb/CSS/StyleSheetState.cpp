@@ -14,7 +14,6 @@
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -36,6 +35,7 @@ void web_css_style_sheet_set_owners(void* sheet, void* parent_style_sheet, void*
 extern "C" {
 void* web_css_create_constructed_style_sheet(void* document, Parser::ValueParserFFI::MediaList const* media, FlatPtr const* base_url);
 size_t web_css_sheet_state_external_memory_size(void const* companion);
+bool web_css_sheet_state_in_quirks_mode(void const* companion);
 bool web_css_sheet_state_location(void const* companion, size_t* location);
 Parser::ValueParserFFI::NativeRule const* web_css_sheet_state_parse_rule(void const* companion, FlatPtr rule);
 Parser::ValueParserFFI::NativeRuleList const* web_css_sheet_state_parse_rules(void const* companion, FlatPtr text);
@@ -77,6 +77,12 @@ void* web_css_create_constructed_style_sheet(void* document_cell, Parser::ValueP
 size_t web_css_sheet_state_external_memory_size(void const* companion)
 {
     return state_from_companion(companion).external_memory_size();
+}
+
+bool web_css_sheet_state_in_quirks_mode(void const* companion)
+{
+    auto document = state_from_companion(companion).document_for_parsing();
+    return document && document->in_quirks_mode();
 }
 
 bool web_css_sheet_state_location(void const* companion, size_t* location)
@@ -223,18 +229,6 @@ RustRuleList StyleSheetState::parse_rules(Utf16View text) const
     return Parser::Parser { make_parsing_params() }.parse_as_stylesheet_contents(text);
 }
 
-void StyleSheetState::for_each_effective_rule_data(TraversalOrder order, Function<void(RustRuleView const&, Utf16View)> const& callback) const
-{
-    Parser::ValueParserFFI::rust_style_sheet_visit_effective_rule_data(
-        m_native_sheet.handle(),
-        order == TraversalOrder::Preorder ? Parser::ValueParserFFI::FfiRuleTraversalOrder::Preorder : Parser::ValueParserFFI::FfiRuleTraversalOrder::Postorder,
-        &callback,
-        [](void const* context, Parser::ValueParserFFI::NativeRuleView const* rule, Parser::ValueParserFFI::FfiUtf16View prefix) {
-            (*static_cast<Function<void(RustRuleView const&, Utf16View)> const*>(context))(
-                RustRuleView { *rule }, { reinterpret_cast<char16_t const*>(prefix.utf16), prefix.length });
-        });
-}
-
 void StyleSheetState::set_disabled(bool disabled)
 {
     StyleEngineFFI::rust_sheet_set_disabled(m_native_sheet.handle(), disabled);
@@ -315,9 +309,7 @@ void StyleSheetState::recalculate_rule_caches()
     m_import_rules.clear();
     auto previous_imports = move(m_imports);
 
-    auto document = owning_document();
-    if (!document)
-        document = m_parsing_document;
+    auto document = document_for_parsing();
 
     auto const& rules = m_native_sheet.rules();
     Vector<u64> import_identities;
@@ -430,10 +422,17 @@ void StyleSheetState::check_if_loading_completed()
     }
 }
 
+GC::Ptr<DOM::Document> StyleSheetState::document_for_parsing() const
+{
+    if (auto document = owning_document())
+        return document;
+    return m_parsing_document;
+}
+
 Parser::ParsingParams StyleSheetState::make_parsing_params() const
 {
     Parser::ParsingParams parsing_params;
-    if (auto document = owning_document())
+    if (auto document = document_for_parsing())
         parsing_params = Parser::ParsingParams { *document };
 
     parsing_params.declared_namespaces = declared_namespaces();
@@ -521,13 +520,6 @@ void StyleSheetState::set_parent_css_style_sheet(StyleSheetState* parent)
 namespace Web {
 
 // NB: What the style elements ask of C++, see Rust/src/html/style_element.rs.
-bool DOM::RustFFI::web_html_style_element_inline_behavior_is_blocked_by_csp(DOM::Node* element, size_t source_text)
-{
-    using ContentSecurityPolicy::Directives::Directive;
-    auto source = Utf16String::from_raw(source_text);
-    return ContentSecurityPolicy::should_elements_inline_type_behavior_be_blocked_by_content_security_policy(as<DOM::Element>(*element), Directive::InlineType::Style, source.utf16_view()) == Directive::Result::Blocked;
-}
-
 void* DOM::RustFFI::web_html_style_element_parse_a_style_sheet(DOM::Node* element, size_t text)
 {
     auto source = Utf16String::from_raw(text);

@@ -11,7 +11,8 @@ use core::cell::Cell;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
-use libweb_rust::computed_style_read::{ComputedStyleDeclarations, inline_style};
+use libweb_rust::computed_style_read::ComputedStyleDeclarations;
+use libweb_rust::dom::inline_style;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::is_accepted_position_try_property;
 use libweb_rust::sheet_input::{flush_deferred_style_change_events, rule_declarations_changed};
@@ -50,7 +51,7 @@ impl ComputedDeclarations {
         self.declarations
             .property_value(on_main_thread(), self.element(), property_id, name)
             .map_or_else(Utf16String::default, |value| {
-                RetainedStyleValue::serialize(&value, SERIALIZATION_MODE_RESOLVED_VALUE)
+                RetainedStyleValue::serialize_for_property(&value, SERIALIZATION_MODE_RESOLVED_VALUE, name)
             })
     }
 }
@@ -108,12 +109,21 @@ impl DeclaredDeclarations {
     }
 
     fn in_quirks_mode(&self) -> bool {
-        self.owner_node()
-            .is_some_and(|element| inline_style::in_quirks_mode(on_main_thread(), element))
+        if let Some(element) = self.owner_node() {
+            return inline_style::in_quirks_mode(on_main_thread(), element);
+        }
+        self.parent_rule()
+            .and_then(|rule| rule.parent_sheet())
+            .is_some_and(|sheet| sheet.in_quirks_mode())
     }
 
-    pub(crate) fn parse_value(&self, property_id: u16, text: &Utf16String) -> Option<RetainedStyleValue> {
-        libweb_rust::typed_om::parse_declaration_value(property_id, text, self.in_quirks_mode())
+    pub(crate) fn parse_value(
+        &self,
+        property_id: u16,
+        name: &Utf16String,
+        text: &Utf16String,
+    ) -> Option<RetainedStyleValue> {
+        libweb_rust::typed_om::parse_declaration_value(property_id, name, text, self.in_quirks_mode())
     }
 
     /// Runs the change between the steps that LibWeb runs before the declarations change and after they changed.
@@ -174,7 +184,7 @@ impl DeclaredDeclarations {
         // 2. If property is not a custom property, follow these substeps:
         //    1. Let property be property converted to ASCII lowercase.
         //    2. If property is not a case-sensitive match for a supported CSS property, then return.
-        let Some((name, property_id)) = property_from_name(property) else {
+        let Some((_, property_id)) = property_from_name(property) else {
             return;
         };
 
@@ -186,7 +196,7 @@ impl DeclaredDeclarations {
         {
             return;
         }
-        self.set_supported_property(property_id, &name, &value, priority);
+        self.set_supported_property(property_id, property, &value, priority);
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
@@ -212,7 +222,7 @@ impl DeclaredDeclarations {
 
         // 5. Let component value list be the result of parsing value for property property.
         // 6. If component value list is null, then return.
-        let Some(component_value_list) = self.parse_value(property_id, value) else {
+        let Some(component_value_list) = self.parse_value(property_id, name, value) else {
             return;
         };
 
@@ -235,9 +245,9 @@ impl DeclaredDeclarations {
     // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertyvalue
     fn property_value(&self, property_id: u16, name: &Utf16String) -> Utf16String {
         self.block
-            .cssom_declaration(property_id, name)
-            .map_or_else(Utf16String::default, |(value, _)| {
-                value.serialize(SERIALIZATION_MODE_NORMAL)
+            .cssom_value(property_id, name)
+            .map_or_else(Utf16String::default, |value| {
+                value.serialize_for_property(SERIALIZATION_MODE_NORMAL, name)
             })
     }
 }
@@ -279,10 +289,6 @@ fn flush_deferred_style_change_events_for_rule(rule: AnyCSSRule) {
     if let Some(sheet) = rule.parent_sheet() {
         flush_deferred_style_change_events(on_main_thread(), sheet.native());
     }
-}
-
-fn no_modification_allowed(message: &str) -> Exception {
-    Exception::Dom("NoModificationAllowedError", Utf16String::from_utf8(message))
 }
 
 impl CSSStyleDeclaration {
@@ -386,7 +392,7 @@ impl CSSStyleDeclaration {
             return rule.native_rule().descriptor_property_value(*at_rule, &name);
         }
         let (_, property_id) = property_from_name(&name).expect("the bindings know the property");
-        self.get_by_id(CSSPropertyID(property_id))
+        self.supported_property_value(property_id, &name)
     }
 
     /// Sets the property or descriptor, whose name is one the bindings know.
@@ -394,9 +400,18 @@ impl CSSStyleDeclaration {
         self.set_property_impl(Utf16String::from_utf8(name), value, Utf16String::default())
     }
 
+    // NB: Legacy aliases can have different syntax from the standard property.
+    fn alias_name(name: &'static str) -> Utf16String {
+        if name.starts_with('-') {
+            Utf16String::from_utf8(name)
+        } else {
+            Utf16String::default()
+        }
+    }
+
     /// The value of the CSS property `property`, of a declaration that is a CSSStyleProperties.
-    pub(crate) fn get_by_id(&self, property: CSSPropertyID) -> Utf16String {
-        self.supported_property_value(property.0, &Utf16String::default())
+    pub(crate) fn get_by_id(&self, property: CSSPropertyID, name: &'static str) -> Utf16String {
+        self.supported_property_value(property.0, &Self::alias_name(name))
     }
 
     /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertyvalue
@@ -410,13 +425,19 @@ impl CSSStyleDeclaration {
     }
 
     /// Sets the CSS property `property`, of a declaration that is a CSSStyleProperties.
-    pub(crate) fn set_by_id(&self, property: CSSPropertyID, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_by_id(
+        &self,
+        property: CSSPropertyID,
+        name: &'static str,
+        value: Utf16String,
+    ) -> WebIdlResult<()> {
         // 1. If the computed flag is set, then throw a NoModificationAllowedError exception.
         let Some(declared) = self.declared() else {
-            return Err(no_modification_allowed(COMPUTED_STYLE_MESSAGE));
+            return Err(Exception::dom("NoModificationAllowedError", COMPUTED_STYLE_MESSAGE));
         };
         // NB: Step 2 has nothing to do for a property that the caller names by its ID.
-        declared.set_supported_property(property.0, &Utf16String::default(), &value, &Utf16String::default());
+        let name = Self::alias_name(name);
+        declared.set_supported_property(property.0, &name, &value, &Utf16String::default());
         Ok(())
     }
 
@@ -425,7 +446,7 @@ impl CSSStyleDeclaration {
         match self {
             Self::Descriptors(rule, at_rule) => Self::set_descriptor(*rule, *at_rule, property, value, priority),
             // 1. If the computed flag is set, then throw a NoModificationAllowedError exception.
-            Self::Computed(_) => return Err(no_modification_allowed(COMPUTED_STYLE_MESSAGE)),
+            Self::Computed(_) => return Err(Exception::dom("NoModificationAllowedError", COMPUTED_STYLE_MESSAGE)),
             Self::Declared(declared) => declared.set_property(&property, value, &priority),
         }
         Ok(())
@@ -462,7 +483,8 @@ impl CSSStyleDeclaration {
         }
         // 1. If the readonly flag is set, then throw a NoModificationAllowedError exception.
         let Some(declared) = self.declared() else {
-            return Err(no_modification_allowed(
+            return Err(Exception::dom(
+                "NoModificationAllowedError",
                 "Cannot modify properties: CSSStyleProperties is read-only.",
             ));
         };
@@ -510,8 +532,8 @@ impl CSSStyleDeclaration {
             return Ok(rule.native_rule().descriptor_property_value(*at_rule, &property));
         }
         Ok(
-            property_from_name(&property).map_or_else(Utf16String::default, |(name, id)| {
-                self.supported_property_value(id, &name)
+            property_from_name(&property).map_or_else(Utf16String::default, |(_, id)| {
+                self.supported_property_value(id, &property)
             }),
         )
     }
@@ -523,12 +545,15 @@ impl CSSStyleDeclaration {
         property: Utf16String,
     ) -> WebIdlResult<Utf16String> {
         // NB: Computed style declarations never have the !important flag set.
-        // AD-HOC: It's not valid for descriptors to be !important.
-        let important = self.declared().is_some_and(|declared| {
-            property_from_name(&property)
-                .and_then(|(name, id)| declared.block.cssom_declaration(id, &name))
-                .is_some_and(|(_, important)| important)
-        });
+        let important = if let Self::Descriptors(rule, at_rule) = self {
+            rule.native_rule().descriptor_is_important(*at_rule, &property)
+        } else {
+            self.declared().is_some_and(|declared| {
+                property_from_name(&property)
+                    .and_then(|(name, id)| declared.block.cssom_declaration(id, &name))
+                    .is_some_and(|(_, important)| important)
+            })
+        };
         Ok(if important {
             Utf16String::from_utf8("important")
         } else {
@@ -556,14 +581,15 @@ impl CSSStyleDeclaration {
         match self {
             Self::Descriptors(rule, at_rule) => Ok(Self::remove_descriptor(*rule, *at_rule, property)),
             // 1. If the readonly flag is set, then throw a NoModificationAllowedError exception.
-            Self::Computed(_) => Err(no_modification_allowed(
+            Self::Computed(_) => Err(Exception::dom(
+                "NoModificationAllowedError",
                 "Cannot remove property: CSSStyleProperties is read-only.",
             )),
             // 2. If property is not a custom property, let property be property converted to ASCII lowercase.
             // NB: The spec doesn't reject invalid property names, it just lets them pass through. Attempting to remove
             //     a non-existent property is a no-op.
             Self::Declared(declared) => Ok(property_from_name(&property)
-                .map_or_else(Utf16String::default, |(name, id)| declared.remove_property(id, &name))),
+                .map_or_else(Utf16String::default, |(_, id)| declared.remove_property(id, &property))),
         }
     }
 

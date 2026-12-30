@@ -14,7 +14,6 @@ use crate::css::calc::{
     resolve_calculated_number_without_context, resolve_calculated_percentage_without_context,
     simplify_parsed_calculation,
 };
-use crate::css::math_functions::math_function_from_name;
 use crate::css::style_compute::px_length_unit;
 use crate::css::style_value::{
     ConicGradientPayload, ImagePayload, ImageSetPayload, LightDarkPayload, LinearGradientPayload,
@@ -29,7 +28,7 @@ use crate::css::parser::color_parser::{
 };
 use crate::css::parser::component_value::{ComponentKind, ComponentValue};
 use crate::css::parser::positions_shapes_parser::{
-    center_position, edge, parse_position_from_stream, parse_radial_size, position,
+    center_position, edge, parse_position_from_stream, parse_radial_gradient_size, parse_radial_size, position,
 };
 use crate::css::parser::token_stream::TokenStream;
 use crate::css::property_metadata::property_id;
@@ -40,11 +39,12 @@ use crate::css::style_value::{
 
 use super::value_parser::{
     NumericRange, ParseContext, ParseOutcome, equals_ascii_case_insensitive, parse_angle_from_stream,
-    parse_angle_percentage_from_stream, parse_calculated_numeric_value_with_ranges,
-    parse_length_percentage_from_stream, parse_number_from_stream, parse_percentage_value,
-    parse_resolution_from_stream, parse_url_value,
+    parse_length_percentage_from_stream, parse_number_from_stream, parse_numeric_from_stream,
+    parse_numeric_or_percentage_from_stream, parse_url_value,
 };
-use crate::css::value_codes::{COLOR_SYNTAX_LEGACY, VALUE_TYPE_LENGTH, VALUE_TYPE_PERCENTAGE};
+use crate::css::value_codes::{
+    COLOR_SYNTAX_LEGACY, VALUE_TYPE_ANGLE, VALUE_TYPE_LENGTH, VALUE_TYPE_PERCENTAGE, VALUE_TYPE_RESOLUTION,
+};
 
 fn retained(value: StyleValueData) -> RetainedStyleValueData {
     RetainedStyleValueData::from_owned(value)
@@ -134,8 +134,13 @@ fn parse_image_set(context: &ParseContext, property: u16, arguments: &[Component
             }
             let mut resolution_tokens = tokens.clone();
             if resolution.is_none()
-                && let Some(parsed) =
-                    parse_resolution_from_stream(context, property, &mut resolution_tokens, NumericRange::NON_NEGATIVE)
+                && let Some(parsed) = parse_numeric_from_stream(
+                    context,
+                    property,
+                    &mut resolution_tokens,
+                    VALUE_TYPE_RESOLUTION,
+                    NumericRange::NON_NEGATIVE,
+                )
             {
                 tokens = resolution_tokens;
                 resolution = Some(parsed);
@@ -195,10 +200,11 @@ fn parse_color_stop_element(
                 tokens.discard_a_token();
                 return Some(StyleValueData::Angle { value: 0.0, unit: 0 });
             }
-            parse_angle_percentage_from_stream(
+            parse_numeric_or_percentage_from_stream(
                 context,
                 property,
                 tokens,
+                VALUE_TYPE_ANGLE,
                 NumericRange::INFINITE,
                 NumericRange::INFINITE,
             )
@@ -541,18 +547,6 @@ fn parse_ending_shape(tokens: &mut TokenStream<'_>) -> Option<u8> {
     Some(shape)
 }
 
-fn radial_size_shape(size: &StyleValueData) -> Option<(u8, bool)> {
-    let StyleValueData::RadialSize(radial_size_payload) = size else {
-        return None;
-    };
-    let RadialSizePayload {
-        component_count,
-        is_extent_0,
-        ..
-    } = &**radial_size_payload;
-    Some((*component_count, *is_extent_0))
-}
-
 // https://compat.spec.whatwg.org/#css-gradients-webkit-radial-gradient
 // https://www.w3.org/TR/2011/WD-css3-images-20110217/#radial-gradients
 fn parse_webkit_radial_gradient(
@@ -638,7 +632,7 @@ fn parse_webkit_radial_gradient(
     } else {
         default_radial_size()
     };
-    let has_radii = radial_size_shape(&size)?.0 == 2;
+    let has_radii = matches!(&size, StyleValueData::RadialSize(payload) if payload.component_count == 2);
     tokens.discard_whitespace();
     if has_shape_or_size || has_radii {
         if !tokens.next_token().is_comma() {
@@ -715,27 +709,26 @@ fn parse_radial_gradient(
     if !tokens.has_next_token() {
         return None;
     }
-    let mut expect_comma = false;
     let mut interpolation_method = parse_color_interpolation_method(&mut tokens);
     tokens.discard_whitespace();
     let mut ending_shape = parse_ending_shape(&mut tokens);
-    let mut size = parse_radial_size(context, property, &mut tokens);
+    let size = parse_radial_gradient_size(context, property, &mut tokens);
     if ending_shape.is_none() && size.is_some() {
         ending_shape = parse_ending_shape(&mut tokens);
     }
-    if size.is_some() {
-        expect_comma = true;
-    }
-    let size = size.take().unwrap_or_else(default_radial_size);
-    let (component_count, first_is_extent) = radial_size_shape(&size)?;
-    let ending_shape = if let Some(shape) = ending_shape {
-        expect_comma = true;
-        if (shape == 0 && component_count != 1) || (shape == 1 && component_count != 2 && !first_is_extent) {
-            return None;
-        }
-        shape
-    } else {
-        u8::from(component_count != 1 || first_is_extent)
+    let mut expect_comma = size.is_some() || ending_shape.is_some();
+    let size = size.unwrap_or_else(default_radial_size);
+    let StyleValueData::RadialSize(radii) = &size else {
+        unreachable!()
+    };
+    // https://drafts.csswg.org/css-images-3/#radial-gradients
+    // INTEROP: Browsers use the Level 3 grammar for gradient sizes.
+    // <radial-size> = <radial-extent> | <length [0,∞]> | <length-percentage [0,∞]>{2}
+    let ending_shape = match radii.component_count {
+        1 if radii.is_extent_0 => ending_shape.unwrap_or(1),
+        1 if ending_shape != Some(1) => 0,
+        2 if !radii.is_extent_0 && !radii.is_extent_1 && ending_shape != Some(0) => 1,
+        _ => return None,
     };
     tokens.discard_whitespace();
     if !tokens.has_next_token() {
@@ -810,32 +803,6 @@ fn resolve_percentage(value: &StyleValueData) -> Option<f64> {
     }
 }
 
-fn parse_percentage_from_stream(
-    context: &ParseContext,
-    property: u16,
-    tokens: &mut TokenStream<'_>,
-) -> Option<StyleValueData> {
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_PERCENTAGE,
-            None,
-            NumericRange::INFINITE,
-            name,
-            values,
-        )
-    } else {
-        parse_percentage_value(value, NumericRange::INFINITE)
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
-}
-
 /// One coordinate of a -webkit-gradient() point. Keywords become percentages, and numbers are pixels.
 #[derive(Clone, Copy)]
 enum WebKitGradientCoordinate {
@@ -903,7 +870,13 @@ fn parse_webkit_gradient_coordinate(
         *tokens = number_tokens;
         return Some(WebKitGradientCoordinate::Number(resolve_number(&number)?));
     }
-    let percentage = resolve_percentage(&parse_percentage_from_stream(context, property, tokens)?)?;
+    let percentage = resolve_percentage(&parse_numeric_from_stream(
+        context,
+        property,
+        tokens,
+        VALUE_TYPE_PERCENTAGE,
+        NumericRange::INFINITE,
+    )?)?;
     Some(WebKitGradientCoordinate::Percentage(percentage))
 }
 
@@ -1049,7 +1022,8 @@ fn parse_webkit_gradient_stop_offset(
             ]),
         )));
     }
-    let percentage = parse_percentage_from_stream(context, property, tokens)?;
+    let percentage =
+        parse_numeric_from_stream(context, property, tokens, VALUE_TYPE_PERCENTAGE, NumericRange::INFINITE)?;
     if let Some(value) = resolve_percentage(&percentage) {
         return Some(WebKitGradientStopOffset::Fraction(value / 100.0));
     }
@@ -1257,7 +1231,8 @@ fn parse_webkit_gradient(
     )))
 }
 
-fn parse_gradient(
+/// Parses a gradient function or image(), an image that needs no fetching.
+pub(crate) fn parse_generated_image(
     context: &ParseContext,
     property: u16,
     name: &[u16],
@@ -1265,6 +1240,9 @@ fn parse_gradient(
 ) -> Option<StyleValueData> {
     if equals_ascii_case_insensitive(name, b"-webkit-gradient") {
         return parse_webkit_gradient(context, property, arguments);
+    }
+    if equals_ascii_case_insensitive(name, b"image") {
+        return parse_color_image(context, property, arguments);
     }
     parse_linear_gradient(context, property, name, arguments)
         .or_else(|| parse_conic_gradient(context, property, name, arguments))
@@ -1292,7 +1270,7 @@ pub(crate) fn parse_image_value(
         return Some(parsed);
     }
     if let Some((name, arguments)) = tokens.next_token().function()
-        && let Some(parsed) = parse_gradient(context, property, name, arguments)
+        && let Some(parsed) = parse_generated_image(context, property, name, arguments)
     {
         tokens.discard_a_token();
         return Some(parsed);
@@ -1307,6 +1285,16 @@ pub(crate) fn parse_image_value(
     None
 }
 
+// https://drafts.csswg.org/css-images-4/#image-notation
+fn parse_color_image(context: &ParseContext, property: u16, arguments: &[ComponentValue]) -> Option<StyleValueData> {
+    // image() = image( <image-tags>? [ <image-src>? , <color>? ]! )
+    // NB: Like other engines, this only supports a color, without a source or a comma.
+    let mut tokens = TokenStream::new(arguments);
+    let color = parse_color_value(context, property, &mut tokens, false)?;
+    tokens.discard_whitespace();
+    (!tokens.has_next_token()).then(|| StyleValueData::ColorImage { color: retained(color) })
+}
+
 // https://drafts.csswg.org/css-color-5/#light-dark
 fn parse_light_dark_image(
     context: &ParseContext,
@@ -1315,15 +1303,29 @@ fn parse_light_dark_image(
     allow_image_set: bool,
 ) -> Option<StyleValueData> {
     // <light-dark-image> = light-dark( [ <image> | none ] , [ <image> | none ] )
-    // FIXME: Support none, which computes to image(transparent).
+    // NB: none computes to image(transparent), see absolutize_a_style_value().
+    let parse_branch = |tokens: &mut TokenStream<'_>| {
+        tokens.discard_whitespace();
+        if tokens
+            .next_token()
+            .ident()
+            .is_some_and(|identifier| equals_ascii_case_insensitive(identifier, b"none"))
+        {
+            tokens.discard_a_token();
+            return Some(StyleValueData::Keyword {
+                keyword: crate::css::css_enums::keyword::NONE,
+            });
+        }
+        parse_image_value(context, property, tokens, allow_image_set)
+    };
     let mut tokens = TokenStream::new(arguments);
-    let light = parse_image_value(context, property, &mut tokens, allow_image_set)?;
+    let light = parse_branch(&mut tokens)?;
     tokens.discard_whitespace();
     if !tokens.next_token().is_comma() {
         return None;
     }
     tokens.discard_a_token();
-    let dark = parse_image_value(context, property, &mut tokens, allow_image_set)?;
+    let dark = parse_branch(&mut tokens)?;
     tokens.discard_whitespace();
     if tokens.has_next_token() {
         return None;
@@ -1341,6 +1343,7 @@ fn parse_light_dark_image(
 
 pub(crate) fn is_image_function_name(name: &[u16]) -> bool {
     [
+        "image",
         "image-set",
         "-webkit-image-set",
         "linear-gradient",

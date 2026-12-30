@@ -14,12 +14,12 @@
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, EVENT_INIT_CANCELABLE, INVALID, RESET, fire_an_event};
 use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::time::Instant;
 
 use libgc_api::Trace;
 use libgc_api::WeakImpl;
+use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use crate::css::state_invalidation::invalidate_after_default_state_change;
 use crate::dom::attributes::set_an_attribute_value;
@@ -27,6 +27,9 @@ use crate::dom::collection;
 use crate::dom::collection::CollectionCell;
 use crate::dom::collection::CollectionFilter;
 use crate::dom::collection::cached_collection;
+use crate::dom::dispatch;
+use crate::dom::dispatch::fire_submit_event;
+use crate::dom::document::serialized_document_url;
 use crate::dom::element::as_element;
 use crate::dom::element_core::FORM_CONSTRUCTING_ENTRY_LIST;
 use crate::dom::element_core::FORM_FIRING_SUBMISSION_EVENTS;
@@ -52,11 +55,9 @@ use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
-use crate::dom::hooks::FormStep;
-use crate::dom::hooks::FormString;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::hooks::TokenListAttribute;
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_object_hooks;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rooted_nodes::RootedNodes;
@@ -65,7 +66,7 @@ use crate::dom::slots::NodeListField;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal;
-use crate::dom::trace::WrappableMember;
+use crate::dom::trace::{InterfaceObjectMember, InterfaceObjectRef};
 use crate::html::constraint_validation::is_candidate_for_constraint_validation;
 use crate::html::constraint_validation::satisfies_its_constraints;
 use crate::html::dialog;
@@ -79,12 +80,13 @@ use crate::html::form_owner::is_form_associated_custom_element;
 use crate::html::form_owner::is_listed;
 use crate::html::form_owner::reset_form_owner;
 use crate::html::form_submission;
-use crate::html::html_element;
+use crate::html::hyperlink::cannot_navigate;
 use crate::html::input_state;
 use crate::html::navigable::UserNavigationInvolvement;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
+use crate::html::reflected_token_lists::TokenListAttribute;
 use crate::html::select;
 use crate::html::text_control;
 use crate::stage::MainThread;
@@ -157,7 +159,7 @@ impl PastNamesField {
 #[repr(C)]
 pub struct FormCore {
     /// The DOMTokenList of the relList IDL attribute, from the first time it is read.
-    rel_list: WrappableMember,
+    rel_list: InterfaceObjectMember,
     /// Whether default_button_for_style was set yet.
     #[gc(untraced = "a flag holds no cells")]
     default_button_for_style_initialized: Cell<bool>,
@@ -178,7 +180,7 @@ impl RustPayload for FormCore {
     #[inline(always)]
     fn new() -> Self {
         Self {
-            rel_list: WrappableMember::null(),
+            rel_list: InterfaceObjectMember::null(),
             default_button_for_style_initialized: Cell::new(false),
             past_names: PastNamesField(Cell::new(core::ptr::null_mut())),
             default_button_for_style: Cell::new(None),
@@ -246,15 +248,6 @@ fn is_submittable(element: NodeRef) -> bool {
         || is_form_associated_custom_element(element)
 }
 
-/// Whether `element` cannot navigate, `element` being no a element.
-/// https://html.spec.whatwg.org/multipage/links.html#cannot-navigate
-fn cannot_navigate(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
-    // An element element cannot navigate if one of the following is true:
-    // - element's node document is not fully active
-    // - element is not an a element and is not connected.
-    !hooks::is_fully_active(main_thread, element.document()) || !element.is_connected()
-}
-
 /// Pushes the submittable elements whose form owner is `form`, in tree order, to `list`.
 pub(super) fn collect_submittable_elements(form: NodeRef, list: &mut RootedNodes<'_>) {
     let Some(elements) = associated_elements(form) else {
@@ -318,7 +311,7 @@ pub(crate) fn removing_steps(
 
 /// The attribute change steps of form elements.
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    _: &mut MainThread<'_>,
     form: NodeRef,
     name: &QualifiedNameImpl,
     _old_value: Option<BorrowedString>,
@@ -328,12 +321,12 @@ pub(crate) fn attribute_change_steps(
         && name.local_name().raw_identity() == ak::fly_string_raw!("rel")
         && let Some(list) = form_core(form).rel_list.get()
     {
-        hooks::dom_token_list_attribute_changed(main_thread, list);
+        (node_object_hooks::hooks().dom_token_list_attribute_changed)(list);
     }
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
-pub(crate) fn implicitly_submit_form(main_thread: &mut MainThread<'_>, form: NodeRef) {
+pub(crate) fn implicitly_submit_form(main_thread: &mut MainThread<'_>, form: NodeRef, modifiers: u32) {
     // If the user agent supports letting the user submit a form implicitly (for example, on some platforms hitting the
     // "enter" key while a text control is focused implicitly submits the form), then doing so for a form, whose default
     // button has activation behavior and is not disabled, must cause the user agent to fire a click event at that
@@ -342,7 +335,13 @@ pub(crate) fn implicitly_submit_form(main_thread: &mut MainThread<'_>, form: Nod
         if element_steps::activation_behavior_of(main_thread, default_button).is_some()
             && !is_disabled_form_control(main_thread, default_button)
         {
-            html_element::click(main_thread, default_button);
+            dispatch::fire_a_synthetic_pointer_event(
+                main_thread,
+                default_button,
+                ak::fly_string_raw!("click"),
+                false,
+                modifiers,
+            );
         }
         return;
     }
@@ -532,7 +531,7 @@ pub(crate) fn submit_form(
     user_involvement: UserNavigationInvolvement,
 ) {
     // 1. If form cannot navigate, then return.
-    if cannot_navigate(main_thread, form) {
+    if cannot_navigate(form) {
         return;
     }
 
@@ -545,7 +544,11 @@ pub(crate) fn submit_form(
     let form_document = form.document();
 
     // 4. If form document's active sandboxing flag set has its sandboxed forms browsing context flag set, then return.
-    if hooks::form_step(main_thread, form_document, FormStep::IsSandboxedForms, None) {
+    if form_document
+        .document_core()
+        .active_sandboxing_flag_set()
+        .contains(SandboxingFlagSet::SANDBOXED_FORMS)
+    {
         return;
     }
 
@@ -599,7 +602,7 @@ pub(crate) fn submit_form(
         // 6. Let shouldContinue be the result of firing an event named submit at form using SubmitEvent, with the
         //    submitter attribute initialized to submitterButton, the bubbles attribute initialized to true, and the
         //    cancelable attribute initialized to true.
-        let should_continue = hooks::form_step(main_thread, form, FormStep::FireSubmitEvent, submitter_button);
+        let should_continue = fire_submit_event(main_thread, form, submitter_button);
 
         // 7. Set form's firing submission events to false.
         set_flag(form, FORM_FIRING_SUBMISSION_EVENTS, false);
@@ -611,7 +614,7 @@ pub(crate) fn submit_form(
 
         // 9. If form cannot navigate, then return.
         // NOTE: Cannot navigate is run again as dispatching the submit event could have changed the outcome.
-        if cannot_navigate(main_thread, form) {
+        if cannot_navigate(form) {
             return;
         }
     }
@@ -627,7 +630,7 @@ pub(crate) fn submit_form(
     // 9. If form cannot navigate, then return.
     // NOTE: Cannot navigate is run again as dispatching the formdata event in constructing the entry list could have
     //       changed the outcome.
-    if cannot_navigate(main_thread, form) {
+    if cannot_navigate(form) {
         return;
     }
 
@@ -673,7 +676,7 @@ pub(crate) fn submit_form(
 
     // 13. If action is the empty string, let action be the URL of the form document.
     if action.is_empty() {
-        action = hooks::form_string(main_thread, form_document, FormString::DocumentUrl).unwrap_or_default();
+        action = serialized_document_url(form_document);
     }
 
     let encoding_type = encoding_type_of(main_thread, form, submitter);
@@ -854,7 +857,7 @@ fn interactively_validate_constraints(main_thread: &mut MainThread<'_>, form: No
             //      agents may report a script error.
             for index in 0..unhandled_invalid_controls.len() {
                 let control = unhandled_invalid_controls.get(index);
-                if hooks::form_step(main_thread, control, FormStep::ShowValidationMessage, None) {
+                if hooks::show_validation_message(main_thread, control) {
                     break;
                 }
             }
@@ -883,12 +886,12 @@ pub(crate) fn report_validity(main_thread: &mut MainThread<'_>, form: NodeRef) -
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-rellist
-pub(crate) fn rel_list(main_thread: &mut MainThread<'_>, form: NodeRef) -> NonNull<c_void> {
+pub(crate) fn rel_list(form: NodeRef) -> InterfaceObjectRef {
     // The relList IDL attribute must reflect the rel content attribute.
     if let Some(list) = form_core(form).rel_list.get() {
         return list;
     }
-    let list = hooks::create_dom_token_list(main_thread, form, TokenListAttribute::Rel);
+    let list = (node_object_hooks::hooks().create_dom_token_list)(form.cell(), TokenListAttribute::Rel);
     form_core(form).rel_list.set(list);
     list
 }
@@ -929,7 +932,7 @@ pub(crate) fn action(main_thread: &mut MainThread<'_>, form: NodeRef) -> ak::Utf
     let action = attribute_in_no_namespace(as_element(main_thread, form), ak::fly_string_raw!("action"))
         .filter(|action| !action.is_empty());
     let Some(action) = action else {
-        return hooks::form_string(main_thread, form.document(), FormString::DocumentUrl).unwrap_or_default();
+        return serialized_document_url(form.document());
     };
     form.document_object()
         .encoding_parse_and_serialize_url(action.units())
@@ -953,7 +956,7 @@ pub(crate) fn form_action(main_thread: &mut MainThread<'_>, element: NodeRef) ->
     )
     .filter(|form_action| !form_action.is_empty());
     let Some(form_action) = form_action else {
-        return hooks::form_string(main_thread, element.document(), FormString::DocumentUrl).unwrap_or_default();
+        return serialized_document_url(element.document());
     };
     element
         .document_object()
@@ -1097,7 +1100,11 @@ pub(crate) fn remove_past_names_of_associated_element(form: NodeRef, element: No
 }
 
 /// Whether `name` is a supported property name of `form`.
-fn is_supported_property_name(main_thread: &MainThread<'_>, form: NodeRef, name: ak::Utf16StringUnits<'_>) -> bool {
+pub(crate) fn is_supported_property_name(
+    main_thread: &MainThread<'_>,
+    form: NodeRef,
+    name: ak::Utf16StringUnits<'_>,
+) -> bool {
     // OPTIMIZATION: This finds whether supported_property_names() has the name without sorting or allocating.
     if let Some(elements) = associated_elements(form) {
         for index in 0..elements.len() {
@@ -1118,7 +1125,7 @@ fn is_supported_property_name(main_thread: &MainThread<'_>, form: NodeRef, name:
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#the-form-element:supported-property-names
-fn supported_property_names(main_thread: &MainThread<'_>, form: NodeRef) -> Vec<ak::Utf16FlyString> {
+pub(crate) fn supported_property_names(main_thread: &MainThread<'_>, form: NodeRef) -> Vec<ak::Utf16FlyString> {
     // The supported property names consist of the names obtained from the following algorithm, in the order obtained
     // from this algorithm:
 
@@ -1294,41 +1301,4 @@ fn as_form(form: NodeRef) -> NodeRef {
 pub extern "C" fn rust_html_form_set_planned_navigation(form: EntryNode<'_>, task_id: u64) {
     let (_, form) = form.enter();
     set_planned_navigation(as_form(form), task_id);
-}
-
-/// Whether the fly string whose raw word is `name` is a supported property name of `node`, a node of a shell class with
-/// named properties, for its Bindings::Wrappable override.
-///
-/// # Safety
-///
-/// The node and the string must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_supported_property_name(node: EntryNode<'_>, name: usize) -> bool {
-    let (main_thread, node) = node.enter();
-    // NB: The form element is the only shell class with named properties.
-    let form = as_form(node);
-    // SAFETY: The caller lends the string for the call.
-    let name = unsafe { ak::Utf16FlyString::from_raw_borrowed(name) };
-    is_supported_property_name(&main_thread, form, name.as_units())
-}
-
-/// Calls `append` with `names` and the raw word of each supported property name of `node`, a node of a shell class
-/// with named properties, in order, for its Bindings::Wrappable override, which takes a reference to each.
-///
-/// # Safety
-///
-/// The node must be live, `append` must be callable with `names`, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_supported_property_names(
-    node: EntryNode<'_>,
-    names: *mut c_void,
-    append: unsafe extern "C" fn(names: *mut c_void, name: usize),
-) {
-    let (main_thread, node) = node.enter();
-    // NB: The form element is the only shell class with named properties.
-    let form = as_form(node);
-    for name in supported_property_names(&main_thread, form) {
-        // SAFETY: Guaranteed by the caller, and the string lives for the call.
-        unsafe { append(names, name.raw_identity()) };
-    }
 }

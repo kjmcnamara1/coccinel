@@ -419,6 +419,16 @@ impl<'t> Deref for SyntaxTree<'t> {
 }
 
 impl SyntaxTree<'_> {
+    /// The name that the source gives itself with a sourceURL comment.
+    pub(crate) fn source_url(&self) -> Option<Utf16String> {
+        let (start, end) = self.view.source_url?;
+        Some(
+            Utf16View::of_string(&self.source)
+                .substring_view(start as usize, (end - start) as usize)
+                .to_utf16_string(),
+        )
+    }
+
     fn range(&self, offset: u32) -> SourceRange {
         let position = self.script.positions.position(offset);
         SourceRange {
@@ -452,7 +462,7 @@ impl SyntaxTree<'_> {
         let mut text = Utf16StringBuilder::new();
         text.append_ascii("#");
         text.append(self.name_text(name));
-        text.to_utf16_string()
+        text.into_utf16_string()
     }
 
     fn identifier(&self, name: Name, offset: u32) -> Identifier<'_> {

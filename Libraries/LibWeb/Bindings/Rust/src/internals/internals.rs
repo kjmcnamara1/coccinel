@@ -22,9 +22,8 @@ use libcompositing_rust::scrolling::{
 };
 use libjs_rust::api::{
     Array, DEFAULT_ATTRIBUTES, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, GcRefCell,
-    MarkedVec, Object, PrimitiveString, PropertyKey, Realm, Strict, Throw, Trace, Utf16View, Value, Vm,
-    can_be_held_weakly, compile_function_now as js_compile_function_now,
-    functions_share_code as js_functions_share_code, wrappable_of,
+    MarkedVec, Object, PropertyKey, Realm, Strict, Throw, Trace, Utf16View, Value, Vm, can_be_held_weakly,
+    compile_function_now as js_compile_function_now, functions_share_code as js_functions_share_code, wrappable_of,
 };
 use libweb_rust::dom::bindings::{self as dom_bindings, AccessibilityReport, EventCell, HookException, MediaFlag};
 use libweb_rust::dom::node::NodeCell;
@@ -33,27 +32,24 @@ use libweb_rust::html::pointer_input;
 
 use crate::animations::animation::{Animation, existing_animation_object};
 use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record};
+use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::{
-    BufferSource, ByteString, CppInterface, UsvString, window_proxy_cell, window_proxy_from_object,
-};
+use crate::bindings::conversions::{BufferSource, ByteString, CppInterface, UsvString, window_proxy_from_object};
 use crate::bindings::cpp_cell::vm_of_cell;
-use crate::bindings::dom_node::{
-    DomNode, dom_exception, hook_exception, wrap_node_in_realm, wrap_wrappable, wrapped_cpp_object,
-};
+use crate::bindings::dom_node::{DomNode, hook_exception, wrap_node_in_realm, wrap_wrappable, wrapped_cpp_object};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::global_object::{
     CppWindow, realm_window_associated_document, window_cell_of_global_object, window_from_global_object,
 };
 use crate::bindings::interface::{
-    Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
-    wrap,
+    InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context, wrap,
 };
 use crate::bindings::promise::{OnceSteps, promise_from_abi, promise_object};
 use crate::bindings::world::{
     self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue, ValueOfOtherWorlds, with_call_context,
 };
-use crate::bindings::world_realms::principal_realm_of_window;
+use crate::bindings::world_realms::{principal_realm_of_window, realm_execution_context_of_world_for_window};
+use crate::bindings::wrapper_world::extension_world;
 use crate::css::font_computer::FontComputerRef;
 use crate::css::font_face::FontFace;
 use crate::dom::document::CppDocument;
@@ -70,17 +66,17 @@ use crate::geometry::dom_rect::DOMRect;
 use crate::html::animation_frame_callbacks::web_html_global_scope_has_animation_frame_callbacks;
 use crate::html::console_input_completion;
 use crate::html::devtools_object_table::{DebuggerObjectProperties, LoggedObjects, OwnedObjectTable, PropertiesError};
-use crate::html::environments::realm_execution_context_of_cell;
 use crate::html::message_port::MessagePort;
 use crate::html::navigable::CppBrowsingContext;
 use crate::html::scripts::javascript_state_of;
 use crate::html::timers::{GlobalTimersRef, timers_of, timers_of_window_if_any, unsafe_shared_current_time};
-use crate::html::window_proxy::web_html_window_proxy_window;
+use crate::html::window_proxy::{window_in_this_process, window_proxy_core};
 use crate::infra::json::utf16_string_of_utf8;
 use crate::internals::byte_stream::stream_of_bytes;
 use crate::internals::internal_animation_timeline::InternalAnimationTimeline;
 use crate::internals::internal_gamepad::InternalGamepad;
 use crate::internals::session_history;
+use crate::loader::source_highlighter::highlight_source;
 use crate::media_capture::media_stream_track::AnyMediaStreamTrack;
 use crate::media_session::media_session::MediaSessionAction;
 use crate::notifications_api::notification::Notification;
@@ -235,10 +231,6 @@ unsafe extern "C" {
         on_answer: unsafe extern "C" fn(*mut c_void, usize),
     );
 
-    /// The RealmExecutionContext cell of the realm that the window of the Internals object has in the world of the
-    /// name, which the window keeps alive.
-    fn web_internals_world_realm_execution_context(window: *mut c_void, world_name: usize) -> NonNull<c_void>;
-
     /// A classic script of the source, an AK::Utf16String that the caller gives up, of the realm, which the global
     /// object of the settings object has in a wrapper world other than the main one.
     fn web_internals_create_world_script(
@@ -254,9 +246,6 @@ unsafe extern "C" {
         document: *mut c_void,
         relevant_settings_object: *mut c_void,
     ) -> bool;
-
-    /// The HTML::Window of the HTML::WindowProxy, if it is not null, or else the wrappable if it is a Window, or null.
-    fn web_internals_window_of(window_proxy: *mut c_void, wrappable: *mut c_void) -> *mut c_void;
 
     /// Whether the wrappable, a global object, is a Window whose associated document has been destroyed.
     fn web_internals_window_has_destroyed_document(global: NonNull<c_void>) -> bool;
@@ -341,8 +330,6 @@ unsafe extern "C" {
     fn web_internals_drag_image_rect(window: *mut c_void) -> usize;
     /// The color of the pixel of the drag image, an AK::Utf16String that the callee gives up, or 0 for none.
     fn web_internals_drag_image_pixel(window: *mut c_void, x: i32, y: i32) -> usize;
-    /// The theme color, an AK::Utf16String that the callee gives up.
-    fn web_internals_theme_color(window: *mut c_void) -> usize;
     /// The text a copy would place on the clipboard, an AK::Utf16String that the callee gives up.
     fn web_internals_selected_text_for_clipboard(window: *mut c_void) -> usize;
     fn web_internals_find_in_page(
@@ -439,7 +426,6 @@ unsafe extern "C" {
     fn web_internals_flush_session_history_traversal_queue(window: *mut c_void) -> *mut c_void;
     fn web_internals_exhaust_navigation_rate_limit(window: *mut c_void);
     fn web_internals_document_source(document: *mut c_void) -> usize;
-    fn web_internals_highlighted_source(document: *mut c_void) -> usize;
     fn web_internals_debugger_sources(
         document: *mut c_void,
         sources: *mut c_void,
@@ -466,7 +452,6 @@ unsafe extern "C" {
         wakeup_is_armed: &mut bool,
         observation_is_armed: &mut bool,
     );
-    fn web_internals_style_update_statistics(window: *mut c_void, statistics: &mut StyleUpdateStatistics);
     /// Hands `append` the active document of each local navigable of the document of the window and its descendants.
     fn web_internals_for_each_active_document_of_frames(
         window: *mut c_void,
@@ -509,7 +494,6 @@ unsafe extern "C" {
     fn web_internals_screen_wake_lock_active(window: *mut c_void) -> bool;
     fn web_internals_needs_repaint(window: *mut c_void) -> bool;
     fn web_internals_needs_display_list_record(window: *mut c_void) -> bool;
-    fn web_internals_update_style(window: *mut c_void);
     fn web_internals_set_user_style(window: *mut c_void, source: usize);
     fn web_internals_set_preferred_color_scheme(window: *mut c_void, color_scheme: usize);
     fn web_internals_set_page_focus(window: *mut c_void, has_focus: bool);
@@ -518,6 +502,7 @@ unsafe extern "C" {
     fn web_internals_viewport_overflow_x(window: *mut c_void) -> usize;
     fn web_internals_dictionary_lookup_at(window: *mut c_void, x: f64, y: f64) -> usize;
     safe fn web_internals_gc();
+    safe fn web_internals_gc_young();
     safe fn web_internals_disconnect_image_decoder();
     safe fn web_internals_release_memory();
     fn web_internals_gc_async(move_cells: bool, promise: *mut c_void);
@@ -725,7 +710,7 @@ fn define_on_report(cx: &BrandedCallContext<'_>, object: Gc<Object>, name: &str,
 }
 
 fn js_text(cx: &BrandedCallContext<'_>, text: &str) -> Value {
-    Value::from_string(PrimitiveString::create(cx.vm(), Utf16String::from_utf8(text)))
+    Value::from_utf16_string(cx.vm(), Utf16String::from_utf8(text))
 }
 
 /// An object of a report with the names and the numbers as its properties.
@@ -841,19 +826,20 @@ fn properties_text<F: FnMut(&DebuggerObjectProperties) -> PropertiesError>(
     }
 }
 
-/// The HTML::Window of the object, a WindowProxy or a Window, if it has one.
-fn window_of_object(object: Gc<Object>) -> Option<NonNull<c_void>> {
-    let window_proxy = window_proxy_from_object(object).map_or(core::ptr::null_mut(), window_proxy_cell);
-    let wrappable = wrappable_of(&object).map_or(core::ptr::null_mut(), NonNull::as_ptr);
-    // SAFETY: The object keeps its WindowProxy or its wrappable alive.
-    NonNull::new(unsafe { web_internals_window_of(window_proxy, wrappable) })
+/// The Window of the object, a WindowProxy or a Window, if it has one.
+fn window_of_object(object: Gc<Object>) -> Option<CppWindow> {
+    let Some(window_proxy) = window_proxy_from_object(object) else {
+        return window_from_global_object(object);
+    };
+    // SAFETY: The WindowProxy keeps its Window alive.
+    window_proxy_core(&window_proxy)
+        .window()
+        .map(|window| unsafe { CppWindow::from_raw(window.as_ptr()) })
 }
 
 /// The timers of the window of the object, a WindowProxy or a Window, if it has one that armed any.
 fn timers_of_window_object(vm: &Vm, object: Gc<Object>) -> Option<GlobalTimersRef> {
-    let window = window_of_object(object)?;
-    // SAFETY: The object keeps its window alive.
-    timers_of_window_if_any(vm, &unsafe { CppWindow::from_raw(window.as_ptr()) })
+    timers_of_window_if_any(vm, &window_of_object(object)?)
 }
 
 /// The timers of the Window of the Internals object.
@@ -1142,22 +1128,6 @@ fn layout_tree_dump(node: &NodeCell) -> Utf16String {
     }
 }
 
-/// The statistics of the style updates of a document, laid out as InternalsStyleUpdateStatistics in Internals.cpp.
-#[repr(C)]
-#[derive(Default)]
-struct StyleUpdateStatistics {
-    reaction_batch_runs: u64,
-    reaction_elements: u64,
-    published_reactions: u64,
-    transaction_setups: u64,
-    transaction_setup_microseconds: u64,
-    update_microseconds: u64,
-    submission_microseconds: u64,
-    bridge_microseconds: u64,
-    apply_microseconds: u64,
-    remainder_microseconds: u64,
-}
-
 struct DisplayListDumpForChanges {
     document_id: i64,
     jsonl: Utf16String,
@@ -1199,12 +1169,7 @@ impl Internals {
         define_on_report(cx, report, "matches", Value::from_bool(matches));
         if !matches {
             for (name, dump) in [("incremental", incremental), ("full", full)] {
-                define_on_report(
-                    cx,
-                    report,
-                    name,
-                    Value::from_string(PrimitiveString::create(cx.vm(), dump)),
-                );
+                define_on_report(cx, report, name, Value::from_utf16_string(cx.vm(), dump));
             }
         }
         Ok(of_world_of_call(cx, report))
@@ -1212,9 +1177,7 @@ impl Internals {
 
     pub(crate) fn style_engine_counters<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         let counters = render_state_testing::style_engine_counters(&*cx, associated_document(cx));
-        let mut statistics = StyleUpdateStatistics::default();
-        // SAFETY: The window is live.
-        unsafe { web_internals_style_update_statistics(self.window.as_ptr(), &mut statistics) };
+        let statistics = render_state_testing::style_update_statistics(&*cx, associated_document(cx));
         let statistics = [
             ("styleEngineReactionBatchRuns", statistics.reaction_batch_runs),
             ("styleEngineReactionElements", statistics.reaction_elements),
@@ -1776,17 +1739,16 @@ impl Internals {
         source: Utf16String,
     ) -> WebIdlResult<ValueOfOtherWorlds> {
         let vm = cx.vm();
-        // SAFETY: The window is live, and the name is lent for the call.
-        let cell =
-            unsafe { web_internals_world_realm_execution_context(self.window.as_ptr(), world_name.raw_identity()) };
-        // SAFETY: LibWeb returns the RealmExecutionContext cell of the world, which the window of the Internals object
-        // keeps
-        //         alive.
-        let execution_context = unsafe { realm_execution_context_of_cell(cell) };
-        // SAFETY: The window keeps the context and its realm alive.
-        let realm = unsafe { execution_context.as_ref() }
-            .realm()
-            .expect("a realm execution context has a realm");
+        // SAFETY: The window is live.
+        let realm_execution_context = unsafe {
+            realm_execution_context_of_world_for_window(
+                vm,
+                extension_world(vm, &world_name),
+                NonNull::new_unchecked(self.window.as_ptr()),
+            )
+        };
+        let execution_context = realm_execution_context.context();
+        let realm = realm_execution_context.realm();
         // NB: The script is a classic script of the world, as the content script of an extension is, which is the
         //     referencing script of what it imports.
         let settings_object = settings_object_of_realm(vm, realm);
@@ -1868,8 +1830,8 @@ impl Internals {
     ) -> WebIdlResult<bool> {
         let collection = match &collection {
             AnyHTMLCollection::HTMLCollection(collection) => collection.collection(),
-            AnyHTMLCollection::HTMLFormControlsCollection(collection) => collection.parent().collection(),
-            AnyHTMLCollection::HTMLOptionsCollection(collection) => collection.parent().collection(),
+            AnyHTMLCollection::HTMLFormControlsCollection(collection) => collection.collection(),
+            AnyHTMLCollection::HTMLOptionsCollection(collection) => collection.collection(),
         };
         Ok(has_valid_cache(cx, collection))
     }
@@ -1906,8 +1868,7 @@ impl Internals {
         _cx: &BrandedCallContext<'_>,
         window: CppInterface,
     ) -> WebIdlResult<bool> {
-        // SAFETY: The WindowProxy object keeps its WindowProxy alive.
-        Ok(!unsafe { web_html_window_proxy_window(window_proxy_cell(window)) }.is_null())
+        Ok(window_in_this_process(window_proxy_core(&window)).is_some())
     }
 
     pub(crate) fn force_parallel_layout(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
@@ -2113,9 +2074,23 @@ impl Internals {
         action: Utf16String,
         json: Utf16String,
     ) -> WebIdlResult<world::Promise<'w>> {
-        if !["history-visit", "history-remove", "bookmarks-set", "sessions-close"]
-            .iter()
-            .any(|known| action == *known)
+        if ![
+            "history-visit",
+            "history-title",
+            "history-remove",
+            "history-hold-clear",
+            "history-finish-clear",
+            "bookmarks-set",
+            "bookmarks-import",
+            "bookmarks-change",
+            "bookmarks-edit-folder",
+            "bookmarks-last-modified",
+            "sessions-close",
+            "sessions-keep-values",
+            "sessions-release-values",
+        ]
+        .iter()
+        .any(|known| action == *known)
         {
             let pending = PendingAnswer::new(cx);
             pending.resolve(cx.vm(), Utf16String::from_utf8("Unknown action"));
@@ -2524,6 +2499,25 @@ impl Internals {
         Ok(ask(cx, "unload", id))
     }
 
+    pub(crate) fn enable_extension<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        id: Utf16String,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(cx, "enable", id))
+    }
+
+    pub(crate) fn set_extension_idle_time_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        id: Utf16String,
+        seconds: u32,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let prefix = text(format_args!("{seconds} "));
+        let argument = Utf16String::from_units_concatenation([prefix.as_units(), id.as_units()]);
+        Ok(ask(cx, "idle-time", argument))
+    }
+
     pub(crate) fn set_extension_private_browsing_allowed<'w>(
         &self,
         cx: &mut BrandedCallContext<'w>,
@@ -2584,8 +2578,35 @@ impl Internals {
         &self,
         cx: &mut BrandedCallContext<'w>,
         id: Utf16String,
+        button: u32,
+        modifiers: u32,
     ) -> WebIdlResult<world::Promise<'w>> {
-        Ok(ask(cx, "click-action", id))
+        let prefix = text(format_args!("{button} {modifiers} "));
+        let argument = Utf16String::from_units_concatenation([prefix.as_units(), id.as_units()]);
+        Ok(ask(cx, "click-action", argument))
+    }
+
+    pub(crate) fn set_extension_pinned<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        id: Utf16String,
+        pinned: bool,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(cx, if pinned { "pin-action" } else { "unpin-action" }, id))
+    }
+
+    pub(crate) fn extension_omnibox_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        action: Utf16String,
+        query: Utf16String,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let argument = Utf16String::from_units_concatenation([
+            action.as_units(),
+            ak::Utf16StringUnits::Ascii(b" "),
+            query.as_units(),
+        ]);
+        Ok(ask(cx, "omnibox", argument))
     }
 
     pub(crate) fn extension_action_state<'w>(
@@ -2602,6 +2623,30 @@ impl Internals {
         id: Utf16String,
     ) -> WebIdlResult<world::Promise<'w>> {
         Ok(ask(cx, "wait", id))
+    }
+
+    pub(crate) fn set_vertical_tabs_enabled_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        enabled: bool,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(
+            cx,
+            if enabled { "vertical-tabs" } else { "horizontal-tabs" },
+            Utf16String::default(),
+        ))
+    }
+
+    pub(crate) fn set_window_startup_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        starting: bool,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(
+            cx,
+            if starting { "window-starting" } else { "window-started" },
+            Utf16String::default(),
+        ))
     }
 
     pub(crate) fn report_window_for_testing<'w>(
@@ -2880,9 +2925,8 @@ impl Internals {
         Ok(unsafe { nullable_string(web_internals_drag_image_pixel(self.window.as_ptr(), x, y)) })
     }
 
-    pub(crate) fn theme_color(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        // SAFETY: The window is live, and the callee gives up the color.
-        Ok(unsafe { Utf16String::from_raw_owned(web_internals_theme_color(self.window.as_ptr())) })
+    pub(crate) fn theme_color(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+        Ok(render_state_testing::theme_color(cx, associated_document(cx)))
     }
 
     pub(crate) fn selected_text_for_clipboard(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
@@ -3515,9 +3559,15 @@ impl Internals {
         _: &BrandedCallContext<'_>,
         document: CppInterface,
     ) -> WebIdlResult<UsvString> {
-        // SAFETY: The document is live, and the callee gives up the source.
-        let source = unsafe { Utf16String::from_raw_owned(web_internals_highlighted_source(document.cell().as_ptr())) };
-        Ok(UsvString::from_utf16_string(&source))
+        // SAFETY: The document is live, and the callee gives up the string.
+        let source = unsafe { Utf16String::from_raw_owned(web_internals_document_source(document.cell().as_ptr())) };
+        // SAFETY: The document is live.
+        let document = unsafe { CppDocument::from_raw(document.cell().as_ptr()) };
+        Ok(highlight_source(
+            source.as_units().into(),
+            &document.url(),
+            &document.base_url(),
+        ))
     }
 
     pub(crate) fn debugger_sources(
@@ -3932,7 +3982,7 @@ impl Internals {
                 .into_iter()
                 .map(|href| {
                     let url = document.encoding_parse_url(&href).ok_or_else(|| {
-                        dom_exception(
+                        Exception::dom(
                             "OperationError",
                             &format!(
                                 "Failed to construct URL for '{}'",
@@ -3958,7 +4008,7 @@ impl Internals {
                     let url = document
                         .encoding_parse_url(&Utf16String::from_utf8(reference))
                         .ok_or_else(|| {
-                            dom_exception("OperationError", &format!("Failed to construct URL for '{reference}'"))
+                            Exception::dom("OperationError", &format!("Failed to construct URL for '{reference}'"))
                         })?;
                     configuration.set("reference", Json::string(url.as_str()));
                     content
@@ -4091,9 +4141,8 @@ impl Internals {
         ))
     }
 
-    pub(crate) fn update_style(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        // SAFETY: The window is live.
-        unsafe { web_internals_update_style(self.window.as_ptr()) };
+    pub(crate) fn update_style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        render_state_testing::update_style(cx, associated_document(cx));
         Ok(())
     }
 
@@ -4193,7 +4242,7 @@ impl Internals {
         end: u32,
     ) -> WebIdlResult<()> {
         if !spelling::add_marker_for_testing(cx, node_of(&node), start as usize, end as usize) {
-            return Err(dom_exception("IndexSizeError", "No text to flag in that range"));
+            return Err(Exception::dom("IndexSizeError", "No text to flag in that range"));
         }
         Ok(())
     }
@@ -4284,6 +4333,11 @@ impl Internals {
 
     pub(crate) fn gc(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         web_internals_gc();
+        Ok(())
+    }
+
+    pub(crate) fn gc_young(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        web_internals_gc_young();
         Ok(())
     }
 
@@ -4758,8 +4812,7 @@ impl Internals {
         options: StyleRecordsDumpOptions,
     ) -> WebIdlResult<Utf16String> {
         if !options.layout {
-            // SAFETY: The window is live.
-            unsafe { web_internals_update_style(self.window.as_ptr()) };
+            render_state_testing::update_style(cx, associated_document(cx));
         }
         Ok(render_state_testing::dump_style_records(
             cx,
@@ -4840,7 +4893,7 @@ impl Internals {
         // SAFETY: The element is live.
         let element = unsafe { DomNode::from_ptr(element.cell().as_ptr()) }.expect("the element is not null");
         let reference = get_or_create_a_reference(cx.vm(), &browsing_context, element)
-            .map_err(|_| dom_exception("InvalidStateError", "The window is closed"))?;
+            .map_err(|_| Exception::dom("InvalidStateError", "The window is closed"))?;
         Ok(Utf16String::from_utf8(&reference))
     }
 

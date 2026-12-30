@@ -12,7 +12,8 @@ use crate::font_metrics::{self, FfiFontPixelMetrics};
 use crate::harfbuzz::{HarfBuzzFont, HbFont};
 use crate::math_table::MathData;
 use crate::text_shaping::TEXT_SHAPING_RESOLUTION;
-use crate::typeface::{FontSynthesisRequest, RasterizerData, Typeface};
+use crate::typeface::{FontSynthesisRequest, RasterizerData, Typeface, TypefaceFacts};
+use ak::unicode_utils::{code_point_at, code_unit_length_for_code_point};
 use ak::{FastHasher, Span};
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -20,6 +21,7 @@ use std::hash::Hasher;
 use std::sync::{Arc, Mutex};
 
 unsafe extern "C" {
+    fn ladybird_gfx_single_nfc_character(text: *const u16, length: usize) -> u32;
     fn ladybird_gfx_emoji_presentation_for_code_point(
         code_point: u32,
         next_code_point: u32,
@@ -47,15 +49,15 @@ impl BoundingBoxInFontUnits {
     }
 }
 
-/// A `Gfx::FontSynthesis`.
+/// What a font synthesizes that its face lacks.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FfiFontSynthesis {
     pub bold: bool,
     pub oblique_angle: f32,
-    /// A `Gfx::SmallCapsVariant`: the case mapping the font shapes text with, as a [`CaseMapping`].
+    /// The case mapping the font shapes text with, as a [`CaseMapping`].
     pub small_caps: u8,
-    /// A `Gfx::CaseLanguage`: the language of that case mapping, as a [`CaseLanguage`].
+    /// The language of that case mapping, as a [`CaseLanguage`].
     pub case_language: u8,
     /// Whether the font may synthesize small capitals that font-variant-caps asks for and its face lacks.
     pub allows_small_caps: bool,
@@ -82,7 +84,7 @@ pub struct FfiFontMetricsOverrides {
     pub line_gap: f32,
 }
 
-/// A `Gfx::FontPaletteOverride`.
+/// A color that replaces an entry of the palette of a color font.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FfiFontPaletteOverride {
@@ -108,7 +110,7 @@ pub struct FfiFontRequest<'a> {
 
 impl FfiFontRequest<'_> {
     /// The request for a font at a size and nothing else.
-    pub(crate) fn at_size(point_size: f32) -> Self {
+    pub fn at_size(point_size: f32) -> Self {
         Self {
             point_size,
             is_invisible: false,
@@ -188,13 +190,11 @@ impl FfiFontRequest<'_> {
 #[repr(transparent)]
 pub struct FontId(pub u64);
 
-/// What a font answers about itself, which C++ reads in place. Only the data of the rasterizer ever changes.
+/// What a font answers about itself, which is all that C++ sees of it. Only the data of the rasterizer ever changes.
 #[repr(C)]
 pub struct FontFacts<'a> {
     pub id: FontId,
-    pub typeface: *const Typeface,
-    /// The immutable `hb_font_t`, which the font owns.
-    pub harfbuzz_font: *mut c_void,
+    pub(crate) typeface: *const TypefaceFacts<'a>,
     pub request: FfiFontRequest<'a>,
     pub metrics: FfiFontPixelMetrics,
     pub pixel_size: f32,
@@ -206,7 +206,7 @@ pub struct FontFacts<'a> {
     pub rasterizer_data: RasterizerData,
 }
 
-/// A font, which is always in an `Arc`. A pointer to one is a `Gfx::Font` of C++.
+/// A font, which is always in an `Arc`.
 // NB: Layout threads read every font while they count references to it. The alignment puts the reference counts in
 //     front of the font on a cache line of their own, so counting does not evict what the readers read.
 /// cbindgen:no-export
@@ -268,8 +268,7 @@ impl Font {
         Arc::new(Self {
             facts: FontFacts {
                 id: FontId(ladybird_gfx_process_next_font_id()),
-                typeface: Arc::as_ptr(&typeface),
-                harfbuzz_font: harfbuzz_font.as_ptr().cast(),
+                typeface: Arc::as_ptr(&typeface).cast(),
                 request: FfiFontRequest {
                     variations: Span::from_box(variations.into()),
                     features: Span::from_box(features.into()),
@@ -323,29 +322,15 @@ impl Drop for Font {
     }
 }
 
-/// Whether the font is an emoji font.
-#[unsafe(no_mangle)]
-pub extern "C" fn font_rust_is_emoji_font(font: &Font) -> bool {
-    font.is_emoji_font()
-}
-
 /// # Safety
-/// `font` must be a live font.
+/// `font` must be the facts of a live font, and the caller must give up a reference to it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn font_rust_ref(font: *const Font) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::increment_strong_count(font) };
+pub unsafe extern "C" fn font_rust_unref(font: *const FontFacts) {
+    // SAFETY: Guaranteed by the caller. The facts are the first field of the font.
+    unsafe { Arc::decrement_strong_count(font.cast::<Font>()) };
 }
 
-/// # Safety
-/// The caller must give up a reference to the font.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn font_rust_unref(font: *const Font) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::decrement_strong_count(font) };
-}
-
-/// Mirrors `Gfx::SmallCapsVariant`: how a font maps the case of the text it shapes.
+/// How a font maps the case of the text it shapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CaseMapping {
     None,
@@ -363,8 +348,7 @@ impl CaseMapping {
     }
 }
 
-/// Mirrors `Gfx::CaseLanguage`: the languages whose case mapping differs from that of other text, for the small
-/// capitals of text in them.
+/// The languages whose case mapping differs from that of other text, for the small capitals of text in them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CaseLanguage {
     #[default]
@@ -493,36 +477,8 @@ impl FontHandle {
         Self(font)
     }
 
-    pub(crate) fn into_arc(self) -> Arc<Font> {
-        self.0
-    }
-
-    /// The `Gfx::Font` with the reference of the handle, which the caller takes over.
-    pub fn into_raw(self) -> *const c_void {
-        Arc::into_raw(self.0).cast()
-    }
-
-    /// A handle with a reference of its own.
-    ///
-    /// # Safety
-    ///
-    /// `raw` must point to a live `Gfx::Font`.
-    pub unsafe fn retain(raw: *const c_void) -> Self {
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            Arc::increment_strong_count(raw.cast::<Font>());
-            Self::adopt(raw)
-        }
-    }
-
-    /// # Safety
-    ///
-    /// `raw` must point to a live `Gfx::Font` carrying one reference the caller gives up to the
-    /// handle.
-    pub unsafe fn adopt(raw: *const c_void) -> Self {
-        assert!(!raw.is_null(), "Gfx::Font pointer must not be null");
-        // SAFETY: Guaranteed by the caller.
-        Self(unsafe { Arc::from_raw(raw.cast()) })
+    pub fn font(&self) -> &Font {
+        &self.0
     }
 
     #[inline]
@@ -599,12 +555,16 @@ impl FontHandle {
             .unwrap_or(0)
     }
 
+    /// Whether text shaped with the font has a glyph for a code point.
     pub fn contains_glyph(&self, code_point: u32) -> bool {
+        const HYPHEN: u32 = 0x2010;
+        const NON_BREAKING_HYPHEN: u32 = 0x2011;
         let ask = || self.glyph_id_for_code_point(code_point) > 0;
         if code_point == u32::from(' ') {
             return self.0.contains_space_glyph.get(ask);
         }
-        ask()
+        // NB: HarfBuzz draws a non-breaking hyphen that the font lacks as a hyphen.
+        ask() || (code_point == NON_BREAKING_HYPHEN && self.glyph_id_for_code_point(HYPHEN) > 0)
     }
 
     /// The advance of the text shaped as a whole, without any spacing.
@@ -715,30 +675,10 @@ impl std::fmt::Debug for FontHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EmojiPresentation {
     pub is_emoji: bool,
     pub forced: bool,
-}
-
-/// Whether `code_point` only ever extends the emoji sequence it follows: a zero width joiner, a variation selector, an
-/// emoji modifier, a tag character, or the combining enclosing keycap. The font that draws what it follows draws it
-/// too, where that font has a glyph for it.
-/// https://www.unicode.org/reports/tr51/#Emoji_Sequences
-pub fn code_point_extends_emoji_sequence(code_point: u32) -> bool {
-    matches!(
-        code_point,
-        0x200d | 0xfe0e | 0xfe0f | 0x20e3 | 0x1f3fb..=0x1f3ff | 0xe0020..=0xe007f
-    )
-}
-
-/// Whether a zero width joiner right after `code_point` joins what follows it to an emoji sequence: `code_point` is an
-/// emoji by default, or it ends the emoji sequence it's in. A joiner after any other character, as in Indic or Arabic
-/// text, joins no emoji.
-/// https://www.unicode.org/reports/tr51/#def_emoji_zwj_element
-pub fn code_point_ends_emoji_zwj_element(code_point: u32) -> bool {
-    matches!(code_point, 0xfe0f | 0x20e3 | 0x1f3fb..=0x1f3ff | 0xe007f)
-        || emoji_presentation_for_code_point(code_point, None, None).is_emoji
 }
 
 /// The presentation `code_point` takes, given the code point after it and the one after that, which can make it the
@@ -776,7 +716,7 @@ pub struct FfiVariationAxis {
     pub value: f32,
 }
 
-/// A `Gfx::ShapeFeature`: an OpenType feature tag, its value, whether font-feature-settings set it, and whether
+/// An OpenType feature tag, its value, whether font-feature-settings set it, and whether
 /// font-variant-caps asks for it.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -827,6 +767,8 @@ struct FrozenEntry {
     /// face's would. A cascade keeps its identity across the load, so the styles naming it stay
     /// the same and only what reads its fonts runs again.
     loaded: std::sync::OnceLock<FontHandle>,
+    /// The number of the fill that gave the entry its loaded font. See [`LAST_FONT_FILL`].
+    loaded_by_fill: std::sync::atomic::AtomicU64,
 }
 
 /// An entry as it selects now: its own font or the one a load filled in, and whether it still
@@ -1050,11 +992,16 @@ pub struct FrozenFontList {
     invisible_variants: std::sync::Mutex<std::collections::HashMap<FontId, FontHandle>>,
     /// The first available font, as an ASCII cache answer is remembered.
     first_available: std::sync::atomic::AtomicU64,
+    /// The fill generation the ideographic advance was found at, above its bits, which are those of a NaN if no font has
+    /// the glyph.
+    ideographic_advance: std::sync::atomic::AtomicU64,
     /// Made on the first answer the ASCII cache does not take.
     beyond_ascii_answers: std::sync::OnceLock<Box<BeyondAsciiAnswers>>,
     /// How many times loads filled pending faces in, so a memo of what the cascade answered can
     /// tell an answer from before a fill.
     fill_generation: std::sync::atomic::AtomicU32,
+    /// The number of the last fill applied to this cascade. See [`LAST_FONT_FILL`].
+    last_fill: std::sync::atomic::AtomicU64,
 }
 
 /// The pending faces of a frozen cascade that loads filled in, each with the font it now selects:
@@ -1101,6 +1048,14 @@ impl FrozenEntry {
     /// The font the entry selects with: its own, or the one a load filled in.
     fn font(&self) -> Option<&FontHandle> {
         self.font.as_ref().or_else(|| self.loaded.get())
+    }
+
+    /// The font the entry selected with when `fill` was the last fill.
+    fn font_as_of(&self, fill: u64) -> Option<&FontHandle> {
+        self.font.as_ref().or_else(|| {
+            let loaded = self.loaded.get()?;
+            (self.loaded_by_fill.load(std::sync::atomic::Ordering::Relaxed) <= fill).then_some(loaded)
+        })
     }
 
     /// The face's load state while it still waits on its load. A face whose display period is over contributes
@@ -1205,16 +1160,30 @@ impl FrozenFontFills {
         resolves_alike.then_some(Self { list, fills })
     }
 
-    /// Fills the faces in. A face some earlier fill already filled keeps the font it was given.
-    pub fn apply(self) {
+    /// Fills the faces in, and answers the number of the fill. A face some earlier fill already filled keeps the font
+    /// it was given.
+    pub fn apply(self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let fill = LAST_FONT_FILL.fetch_add(1, Ordering::Relaxed) + 1;
+        // NB: Both numbers are stored before the font, so whoever sees the font sees them too.
+        self.list.last_fill.store(fill, Ordering::Relaxed);
         for (index, font) in self.fills {
-            let _ = self.list.entries[index].loaded.set(font);
+            let entry = &self.list.entries[index];
+            if entry.loaded.get().is_none() {
+                entry.loaded_by_fill.store(fill, Ordering::Relaxed);
+                let _ = entry.loaded.set(font);
+            }
         }
         self.list
             .fill_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        fill
     }
 }
+
+/// The number of the last fill applied to any cascade. What was laid out with the fonts of one fill can ask a cascade
+/// for them later, while a load fills it in on another thread.
+static LAST_FONT_FILL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The faces that render passes wanted while looking code points up in frozen cascades, each with whether it was
 /// offered to the document once already, until the document requests their loads.
@@ -1340,6 +1309,7 @@ impl FontCascadeListBuilder {
             pending_font,
             wanted: std::sync::atomic::AtomicBool::new(false),
             loaded: std::sync::OnceLock::new(),
+            loaded_by_fill: std::sync::atomic::AtomicU64::new(0),
         });
     }
 
@@ -1407,11 +1377,60 @@ impl FontCascadeListBuilder {
             ascii_code_points_resolved_by_first_font: FirstFontAsciiCodePointsMemo::default(),
             invisible_variants: std::sync::Mutex::new(std::collections::HashMap::new()),
             first_available: std::sync::atomic::AtomicU64::new(0),
+            // NB: No list has loads fill it in this often.
+            ideographic_advance: std::sync::atomic::AtomicU64::new(u64::MAX),
             beyond_ascii_answers: std::sync::OnceLock::new(),
             fill_generation: std::sync::atomic::AtomicU32::new(0),
+            last_fill: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
+
+// https://drafts.csswg.org/css-fonts-4/#cluster-matching
+fn supported_cluster_prefix(
+    text: &[u16],
+    mut supports: impl FnMut(u32) -> bool,
+    ignorable: impl Fn(u32) -> bool,
+    mut compose: impl FnMut(usize) -> u32,
+) -> usize {
+    //    1. If all characters in the sequence b + c1 + c2 … are completely supported by the font, select this
+    //       font for the sequence.
+    let mut end = 0;
+    while end < text.len() {
+        let cp = code_point_at(text, end);
+        if !(supports(cp) || (end > 0 && ignorable(cp))) {
+            break;
+        }
+        end += code_unit_length_for_code_point(cp);
+    }
+    if end == text.len() {
+        return end;
+    }
+
+    //    2. If a sequence of multiple codepoints is canonically equivalent to a single character and the font supports
+    //       that character, select this font for the sequence and use the glyph associated with the canonically
+    //       equivalent character for the entire cluster.
+    // NB: A single character decomposes to at most four code points. HarfBuzz composes the original text during
+    //     shaping, preserving its UTF-16 offsets.
+    let mut length = 0;
+    let mut longest = end;
+    for i in 0..4 {
+        if length == text.len() {
+            break;
+        }
+        length += code_unit_length_for_code_point(code_point_at(text, length));
+        if i > 0 && length > end {
+            let cp = compose(length);
+            if cp != 0 && supports(cp) {
+                longest = length;
+            }
+        }
+    }
+    longest
+}
+
+/// The ideograph whose advance an ic is.
+const CJK_WATER: u32 = 0x6C34;
 
 impl FrozenFontList {
     pub fn empty() -> Self {
@@ -1423,7 +1442,7 @@ impl FrozenFontList {
     }
 
     /// The fonts of the entries that are not faces waiting on their loads, in cascade order.
-    fn own_fonts(&self) -> impl Iterator<Item = &FontHandle> {
+    pub fn own_fonts(&self) -> impl Iterator<Item = &FontHandle> {
         self.entries
             .iter()
             .filter(|entry| entry.pending.is_none())
@@ -1674,6 +1693,164 @@ impl FrozenFontList {
         Some((index, code_points))
     }
 
+    fn author_font<'a>(
+        &self,
+        entry: &'a FrozenEntry,
+        base: u32,
+        live_resolver: Option<PendingFaceResolver<'_>>,
+        display: &mut Option<PendingFontState>,
+    ) -> Option<&'a FontHandle> {
+        if !entry.covers(base, &self.ranges) {
+            return None;
+        }
+        let pending = if live_resolver.is_some() {
+            entry.pending
+        } else {
+            entry.pending()
+        };
+        let Some((face_id, state)) = pending else {
+            return entry.font();
+        };
+        // https://drafts.csswg.org/css-fonts-4/#font-display-timeline
+        // Doing this must not trigger loads of any of the fallback fonts.
+        if display.is_some() {
+            return None;
+        }
+        let (state, font) = if let Some(resolve) = live_resolver {
+            match resolve(face_id)? {
+                PendingFontState::Failed => return None,
+                state => (state, entry.live_font()),
+            }
+        } else {
+            (state, entry.font.as_ref())
+        };
+        if font.is_none() {
+            if live_resolver.is_none() {
+                self.note_wanted_pending_face(entry, face_id);
+            }
+            *display = Some(state);
+        }
+        font
+    }
+
+    // https://drafts.csswg.org/css-fonts-4/#cluster-matching
+    pub fn font_for_cluster<'list>(
+        &'list self,
+        text: &[u16],
+        presentation: EmojiPresentation,
+        language: CaseLanguage,
+        live_resolver: Option<PendingFaceResolver<'_>>,
+    ) -> (Cow<'list, FontHandle>, usize) {
+        let base = code_point_at(text, 0);
+        let base_length = code_unit_length_for_code_point(base);
+        let second = code_point_at(text, base_length);
+        let needs_variant = matches!(second, 0x180b..=0x180d | 0x180f | 0xfe00..=0xfe0d | 0xe0100..=0xe01ef);
+        let mut display = None;
+        let mut longest = None;
+        let mut longest_length = 0;
+        let mut needs_emoji_font = false;
+        let mut composed = [None; 8];
+        let mut supported_prefix = |font: &FontHandle, entry: Option<(&FrozenEntry, &[UnicodeRange])>| {
+            supported_cluster_prefix(
+                text,
+                |cp| entry.is_none_or(|(entry, ranges)| entry.covers(cp, ranges)) && font.contains_glyph(cp),
+                |cp| crate::text_shaping::ladybird_gfx_code_point_is_default_ignorable(cp),
+                |length| {
+                    *composed[length - 1].get_or_insert_with(|| {
+                        // SAFETY: LibUnicode reads only this prefix during the call.
+                        unsafe { ladybird_gfx_single_nfc_character(text.as_ptr(), length) }
+                    })
+                },
+            )
+        };
+        let matches_presentation = |font: &FontHandle| {
+            if needs_variant {
+                let mut glyph = 0;
+                // SAFETY: The handle keeps the font alive and the output points to a local glyph ID.
+                return unsafe {
+                    crate::harfbuzz::hb_font_get_variation_glyph(font.harfbuzz_font(), base, second, &mut glyph)
+                } != 0;
+            }
+            !presentation.forced || presentation.is_emoji == font.is_emoji_font()
+        };
+        let finish = |font: Cow<'list, FontHandle>, length, display| {
+            let font = if display == Some(PendingFontState::Invisible) {
+                Cow::Owned(self.invisible_variant(&font))
+            } else {
+                font
+            };
+            (Self::with_synthetic_small_caps(font, base, language), length)
+        };
+
+        // 1. For each family in the font list, a face is chosen using the style selection rules defined in the
+        //    previous section.
+        for entry in &self.entries {
+            let Some(font) = self.author_font(entry, base, live_resolver, &mut display) else {
+                continue;
+            };
+            let length = supported_prefix(font, Some((entry, &self.ranges)));
+            if entry.is_generic && presentation.is_emoji && !presentation.forced && !font.is_emoji_font() {
+                needs_emoji_font |= length > 0;
+                continue;
+            }
+            if length == text.len() && matches_presentation(font) {
+                return finish(Cow::Borrowed(font), length, display);
+            }
+            if length > longest_length {
+                longest_length = length;
+                longest = Some(font);
+            }
+        }
+
+        // 2. If no font was found in the font list in step 1:
+        //    1. If c1 is a variation selector, system fallback must be used to find a font that supports the full
+        //       sequence of b + c1. If no font on the system supports the full sequence, match the single character b
+        //       using the normal procedure for matching single characters and ignore the variation selector.
+        //    2. Otherwise, the user agent may optionally use installed font fallback to match a font that supports
+        //       the entire cluster.
+        for entry in &self.fallback_entries {
+            let Some(font) = entry.font() else { continue };
+            if supported_prefix(font, Some((entry, &self.fallback_ranges))) != text.len() {
+                continue;
+            }
+            if matches_presentation(font) && font.is_emoji_font() == presentation.is_emoji {
+                return finish(Cow::Borrowed(font), text.len(), display);
+            }
+            if longest_length < text.len() {
+                longest = Some(font);
+                longest_length = text.len();
+            }
+        }
+        // A digit alone can select a text font even in emoji presentation. Ask for the enclosing keycap instead.
+        let key = if text.ends_with(&[0xfe0f, 0x20e3]) {
+            0x20e3
+        } else {
+            base
+        };
+        let key = (longest.is_none() || presentation.forced || needs_variant).then_some(key);
+        // The system font for a letter often lacks the mark that the font list lacks, so ask for that mark's font too.
+        let missing = (longest_length < text.len()).then(|| code_point_at(text, longest_length));
+        for key in key.into_iter().chain(missing) {
+            if let Some(font) = self.system_fallback_font(key, presentation, live_resolver.is_some())
+                && matches_presentation(&font)
+                && (!needs_emoji_font || font.is_emoji_font())
+                && supported_prefix(&font, None) == text.len()
+            {
+                return finish(Cow::Owned(font), text.len(), display);
+            }
+        }
+
+        // 3. If no font is found in step 2, use the matching sequence from step 1 to determine the longest sequence
+        //    that is completely supported by a font in the font list and attempt to match the remaining combining
+        //    characters separately using the rules for single characters.
+        if let Some(font) = longest {
+            return finish(Cow::Borrowed(font), longest_length, display);
+        }
+        let font = self.resolve_font_for_code_point(base, presentation, live_resolver);
+        let length = supported_prefix(&font, None).max(base_length);
+        (Self::with_synthetic_small_caps(font, base, language), length)
+    }
+
     #[inline(never)]
     fn resolve_font_for_code_point(
         &self,
@@ -1692,55 +1869,38 @@ impl FrozenFontList {
             entry.covers(code_point, ranges) && font.contains_glyph(code_point)
         };
 
-        let mut invisible = false;
-        let mut rendering_with_fallback = false;
+        let mut display = None;
         let mut author_glyph_match: Option<&FontHandle> = None;
         let mut selected: Option<&FontHandle> = None;
 
         for entry in &self.entries {
-            if let Some((face_id, state)) = if live { entry.pending } else { entry.pending() } {
-                if rendering_with_fallback || !entry.covers(code_point, &self.ranges) {
-                    continue;
-                }
-                let (state, font) = if let Some(resolve) = live_resolver {
-                    match resolve(face_id) {
-                        Some(PendingFontState::Failed) | None => continue,
-                        Some(state) => (state, entry.live_font()),
-                    }
-                } else {
-                    (state, entry.font.as_ref())
-                };
-                // NB: A local face that loading resolved gives its glyphs straight away.
-                if let Some(font) = font {
-                    if !font.contains_glyph(code_point) {
-                        continue;
-                    }
-                    if !presentation.forced || presentation_matches(font) {
-                        selected = Some(font);
-                        break;
-                    }
-                    author_glyph_match = author_glyph_match.or(Some(font));
-                    continue;
-                }
-                if !live {
-                    self.note_wanted_pending_face(entry, face_id);
-                }
-                invisible = state == PendingFontState::Invisible;
-                // https://drafts.csswg.org/css-fonts-4/#font-display-timeline
-                // Doing this must not trigger loads of any of the fallback fonts.
-                rendering_with_fallback = true;
+            let Some(font) = self.author_font(entry, code_point, live_resolver, &mut display) else {
+                continue;
+            };
+            if !font.contains_glyph(code_point) {
                 continue;
             }
-            if !contains_glyph(entry, &self.ranges) {
-                continue;
-            }
-            let font = entry.font().expect("an entry with a glyph has a font");
             let prefer_emoji = entry.is_generic && presentation.is_emoji;
             if !(presentation.forced || prefer_emoji) || presentation_matches(font) {
                 selected = Some(font);
                 break;
             }
             author_glyph_match = author_glyph_match.or(Some(font));
+        }
+        let invisible = display == Some(PendingFontState::Invisible);
+
+        // NB: A default ignorable code point that the font list lacks draws nothing. Don't look for a font that has it,
+        //     whose metrics could make the line taller. A Hangul filler takes the advance of its glyph, though.
+        if selected.is_none()
+            && author_glyph_match.is_none()
+            && crate::text_shaping::ladybird_gfx_code_point_is_default_ignorable(code_point)
+            && !crate::text_shaping::is_hangul_filler(code_point)
+        {
+            selected = Some(if live {
+                self.live_first_available_font()
+            } else {
+                self.first_available_font()
+            });
         }
 
         let mut fallback_glyph_match: Option<&FontHandle> = None;
@@ -1801,11 +1961,40 @@ impl FrozenFontList {
         font
     }
 
+    /// The first available font when `fill` was the last fill.
+    pub fn first_available_font_as_of(&self, fill: u64) -> &FontHandle {
+        // NB: A font that a later fill gave is only seen together with the number of that fill, so the number is read
+        //     after the font.
+        let font = self.first_available_font();
+        if self.last_fill.load(std::sync::atomic::Ordering::Relaxed) <= fill {
+            return font;
+        }
+        const SPACE: u32 = 0x20;
+        self.entries
+            .iter()
+            .filter(|entry| entry.covers(SPACE, &self.ranges))
+            .find_map(|entry| entry.font_as_of(fill))
+            .or(self.last_resort.as_ref())
+            .expect("a published font cascade has a first available font")
+    }
+
     /// https://drafts.csswg.org/css-values-4/#ic
     /// The advance of the CJK water ideograph (U+6C34) in the first font of the cascade that has a glyph for it,
     /// skipping faces still waiting on their loads, as a render pass sees the cascade. None if no font has one.
     pub fn ideographic_advance(&self) -> Option<f32> {
-        self.ideographic_advance_of(|entry| entry.font())
+        // OPTIMIZATION: The font metrics of every style name the advance, though few lengths read it.
+        use std::sync::atomic::Ordering::Relaxed;
+        let generation = self.fill_generation();
+        let remembered = self.ideographic_advance.load(Relaxed);
+        let advance = if (remembered >> 32) as u32 == generation {
+            f32::from_bits(remembered as u32)
+        } else {
+            let advance = self.ideographic_advance_of(|entry| entry.font()).unwrap_or(f32::NAN);
+            self.ideographic_advance
+                .store((u64::from(generation) << 32) | u64::from(advance.to_bits()), Relaxed);
+            advance
+        };
+        (!advance.is_nan()).then_some(advance)
     }
 
     /// [`Self::ideographic_advance`] as the document sees the cascade now, where a face that waits on its load counts
@@ -1818,7 +2007,6 @@ impl FrozenFontList {
         &'a self,
         font_of: impl Fn(&'a FrozenEntry) -> Option<&'a FontHandle>,
     ) -> Option<f32> {
-        const CJK_WATER: u32 = 0x6C34;
         self.entries
             .iter()
             .filter(|entry| entry.covers(CJK_WATER, &self.ranges))
@@ -1878,18 +2066,35 @@ impl FrozenFontList {
     }
 
     /// https://drafts.csswg.org/css-values-4/#font-relative-lengths
-    /// Wants the loads of the faces still loading ahead of the first available font, as a length
-    /// relative to a metric of that font (ex, cap, ch, ic, lh) reads the first of them that covers
-    /// U+0020 once it loads. The document requests them once the pass ends, as it does those a
-    /// render pass wants.
-    pub fn want_first_available_font_loads(&self) {
+    /// Wants the load of the first face still loading ahead of the first available font, as a length relative to a
+    /// metric of that font (ex, cap, ch, lh) reads that face once it loads, and that of the first one ahead of the font
+    /// that has the CJK water ideograph where a length is relative to its advance (ic). The faces after it only matter if
+    /// it fails to load or has no such glyph, and then a style is computed again, which wants the next one. The document
+    /// requests the loads once the pass ends, as it does those a render pass wants.
+    pub fn want_font_metric_loads(&self, reads_ideographic_advance: bool) {
         const SPACE: u32 = 0x20;
-        for entry in self.entries.iter().filter(|entry| entry.covers(SPACE, &self.ranges)) {
-            if entry.font().is_some() {
-                return;
-            }
-            if let Some((face_id, _)) = entry.pending() {
+        self.want_first_load(SPACE, |_| true);
+        if reads_ideographic_advance {
+            self.want_first_load(CJK_WATER, |font| {
+                font.horizontal_advance_of_code_point(CJK_WATER).is_some()
+            });
+        }
+    }
+
+    /// Wants the load of the first face still loading for `code_point` ahead of the first loaded font that is `usable`.
+    fn want_first_load(&self, code_point: u32, usable: impl Fn(&FontHandle) -> bool) {
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.covers(code_point, &self.ranges))
+        {
+            if let Some(font) = entry.font() {
+                if usable(font) {
+                    return;
+                }
+            } else if let Some((face_id, _)) = entry.pending() {
                 self.note_wanted_pending_face(entry, face_id);
+                return;
             }
         }
     }
@@ -1953,8 +2158,7 @@ impl std::fmt::Debug for FrozenFontList {
 }
 
 /// An `Arc<FrozenFontList>` the computed font payload owns, erased so the C++ mirror of that
-/// payload sees one opaque pointer, which is a `Gfx::FontCascadeList` to C++. Rust names the list
-/// through [`FrozenFontListRef::list`].
+/// payload sees one opaque pointer. Rust names the list through [`FrozenFontListRef::list`].
 #[repr(C)]
 pub struct FrozenFontListRef {
     pointer: *const c_void,
@@ -2061,49 +2265,6 @@ impl std::fmt::Debug for FrozenFontListRef {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_tuple("FrozenFontListRef").field(&self.pointer).finish()
     }
-}
-
-/// # Safety
-///
-/// `frozen` must be a live `Gfx::FontCascadeList`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ladybird_gfx_frozen_font_list_retain(frozen: *const c_void) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::increment_strong_count(frozen.cast::<FrozenFontList>()) };
-}
-
-/// # Safety
-///
-/// `frozen` must be a live `Gfx::FontCascadeList`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ladybird_gfx_frozen_font_list_release(frozen: *const c_void) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::decrement_strong_count(frozen.cast::<FrozenFontList>()) };
-}
-
-/// # Safety
-///
-/// `frozen` must be a live `Gfx::FontCascadeList`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ladybird_gfx_frozen_font_list_first_available_font(frozen: *const c_void) -> *const c_void {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { &*frozen.cast::<FrozenFontList>() }
-        .live_first_available_font()
-        .as_raw()
-}
-
-/// The `index`th font of a cascade that is not a face waiting on its load, or null past the last.
-///
-/// # Safety
-///
-/// `frozen` must be a live `Gfx::FontCascadeList`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ladybird_gfx_frozen_font_list_font(frozen: *const c_void, index: usize) -> *const c_void {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { &*frozen.cast::<FrozenFontList>() }
-        .own_fonts()
-        .nth(index)
-        .map_or(std::ptr::null(), FontHandle::as_raw)
 }
 
 #[cfg(test)]

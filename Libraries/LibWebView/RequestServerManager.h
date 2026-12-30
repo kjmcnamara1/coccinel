@@ -74,6 +74,7 @@ public:
     HashTable<int> const& client_ids() const { return m_client_ids; }
     bool is_retired() const { return m_retired; }
     bool has_client(int client_id) const { return m_client_ids.contains(client_id); }
+    bool has_client_or_ui_client(int client_id) const;
 
     // Whether the client is one this RequestServer handed out for a navigation that the UI process fetches.
     bool has_navigation_client(int client_id) const { return m_navigation_clients.contains(client_id); }
@@ -87,6 +88,8 @@ private:
     friend class RequestServerManager;
 
     RequestServerInstance(BrowsingSession&, Optional<Utf16String> site, ByteString cache_path);
+
+    bool is_idle() const { return m_client_ids.is_empty() && m_pending_cache_clears == 0; }
 
     WeakPtr<BrowsingSession> m_session;
     Optional<Utf16String> m_site;
@@ -105,6 +108,7 @@ private:
     };
     HashMap<int, NavigationClient> m_navigation_clients;
     RefPtr<Core::Timer> m_idle_timer;
+    size_t m_pending_cache_clears { 0 };
     bool m_retired { false };
 
     // As last reported by the RequestServer.
@@ -154,7 +158,7 @@ public:
     void web_request_interception_changed();
 
     NonnullRefPtr<Core::Promise<Requests::CacheSizes>> estimate_cache_size_accessed_since(UnixDateTime since);
-    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since);
+    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since, BrowsingDataScope);
     // Clears what the disk cache keeps of the documents whose top-level site is the one given.
     void clear_cache_of_site(Utf16String const& site);
 
@@ -178,7 +182,7 @@ private:
     ByteString cache_path_for_site(Utf16String const& site) const;
     ByteBuffer load_or_create_site_cache_key() const;
     bool is_live_cache_path(ByteString const&) const;
-    Vector<ByteString> dormant_site_cache_paths();
+    Vector<ByteString> site_cache_paths(Optional<Error>* = nullptr);
 
     // Enforce the user's combined cache size limit with least-recently-used eviction.
     // Caches of sites without a RequestServer are evicted whole.

@@ -206,7 +206,7 @@ impl Drop for HandledWheelEvent<'_> {
     }
 }
 
-impl CompositorContext {
+impl CompositorContext<'_> {
     /// Has the compositor scroll by an event that it has not seen, unless `routing` leaves that for later, and name the
     /// gesture of the event.
     fn take_wheel_event(
@@ -246,7 +246,7 @@ impl CompositorContext {
         };
         self.connection
             .and_then(|connection| {
-                connection.send_sync(TakeWheelEventFromMainThread {
+                connection.request(TakeWheelEventFromMainThread {
                     context_id: self.id,
                     event,
                     operation_tracking,
@@ -265,7 +265,7 @@ impl CompositorContext {
     ) -> WheelEventAnswer {
         self.connection
             .and_then(|connection| {
-                connection.send_sync(WheelEventLetThrough {
+                connection.request(WheelEventLetThrough {
                     context_id: self.id,
                     step,
                     operation_tracking,
@@ -399,7 +399,7 @@ impl Pointers {
         // A step that moves along no axis, as a touchpad sends when fingers come to rest on it or lift off, is no wheel
         // rotation, so no wheel event goes to the page for it. A page could otherwise take one for the start of a scroll,
         // and handle the pinch that follows it as if it were part of that scroll.
-        let moves_along_an_axis = input.delta_x != 0.0 || input.delta_y != 0.0;
+        let moves_along_an_axis = input.delta_x as f32 != 0.0 || input.delta_y as f32 != 0.0;
         let position = CssPixelPoint::from(input.position);
         let hit_and_latch = || {
             let hit = HitTarget::find(vm, document, position, None)?;

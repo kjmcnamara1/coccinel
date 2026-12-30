@@ -14,9 +14,7 @@
 #include <LibCore/Resource.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/Heap.h>
-#include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/DOM/CustomEvent.h>
 #include <LibWeb/DOM/Document.h>
@@ -36,7 +34,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
@@ -56,13 +54,9 @@ void web_dom_load_html_document(DOM::Document&, HTML::NavigationParams const&);
 void web_dom_load_xml_document(DOM::Document&, HTML::NavigationParams const&, FlatPtr type);
 void web_dom_load_text_document(DOM::Document&, HTML::NavigationParams const&, FlatPtr type);
 
-// Called by Rust/src/dom/document_loading.rs.
-void web_dom_document_finish_loading_xml_error_document(DOM::Document&);
-
 // Called by Bindings/Rust/src/dom/document_loading.rs.
 void web_dom_document_set_deferred_parser_start(DOM::Document&, GC::Cell&, void (*steps)(GC::Cell*));
 void web_dom_document_set_parser_cannot_change_the_mode(DOM::Document&, bool);
-void web_dom_document_support_light_and_dark_color_schemes(DOM::Document&);
 void web_dom_element_set_inline_style_declarations(DOM::Element&, FlatPtr declarations);
 }
 
@@ -72,7 +66,7 @@ static void add_pdf_viewer_ready_listener(DOM::Document& document, GC::Ref<Fetch
 
     auto callback = WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document, js_response), [](DOM::Document& document, GC::Ref<Fetch::Response>& js_response, DOM::Event*) {
         auto& settings_object = document.relevant_settings_object();
-        document.dispatch_event(*DOM::create_custom_event(HighResolutionTime::current_high_resolution_time(settings_object), "ladybirdpdf"_utf16_fly_string, settings_object, *js_response));
+        document.dispatch_event(*DOM::create_custom_event("ladybirdpdf"_utf16_fly_string, settings_object, *js_response));
     }));
     document.add_event_listener("ladybirdviewerready"_utf16_fly_string, *callback, {});
 }
@@ -89,23 +83,6 @@ bool build_xml_document(DOM::Document& document, ReadonlyBytes data, Optional<St
     return rust_dom_build_xml_document(document, data, content_encoding.value_or({}).bytes(), scripting_support);
 }
 
-void web_dom_document_finish_loading_xml_error_document(DOM::Document& document)
-{
-    if (document.ready_for_post_load_tasks())
-        return;
-
-    // NB: The XML parser stops parsing at an error the way it does at the end of its input, so the end steps it started
-    //     may still be running. They completely finish loading the document, and doing it here too would fire a second
-    //     load event at the document's container.
-    if (document.has_html_parser_end_state())
-        return;
-
-    if (!document.is_completely_loaded())
-        document.completely_finish_loading();
-
-    document.set_ready_for_post_load_tasks(true);
-}
-
 void web_dom_document_set_deferred_parser_start(DOM::Document& document, GC::Cell& cell, void (*steps)(GC::Cell*))
 {
     document.set_deferred_parser_start(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { cell }, steps), [](auto& cell, auto& steps) {
@@ -116,11 +93,6 @@ void web_dom_document_set_deferred_parser_start(DOM::Document& document, GC::Cel
 void web_dom_document_set_parser_cannot_change_the_mode(DOM::Document& document, bool parser_cannot_change_the_mode)
 {
     document.set_parser_cannot_change_the_mode(parser_cannot_change_the_mode);
-}
-
-void web_dom_document_support_light_and_dark_color_schemes(DOM::Document& document)
-{
-    document.set_supported_color_schemes({ "light"_utf16_fly_string, "dark"_utf16_fly_string });
 }
 
 static void set_inline_style_declarations(DOM::Element& element, Utf16View declarations)
@@ -290,7 +262,7 @@ bool can_load_document_with_type(MimeSniff::MimeType const& type)
     if (type.is_html())
         return true;
     if (type.is_xml())
-        return true;
+        return HTML::is_xml_type_rendered_in_a_navigable(type);
     if (type.is_javascript()
         || type.is_json()
         || type.essence() == "text/css"_string

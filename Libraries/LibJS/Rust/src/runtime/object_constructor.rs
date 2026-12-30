@@ -4,11 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
 use core::ops::ControlFlow;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -20,16 +17,15 @@ use crate::runtime::abstract_operations::{
 };
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
-use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
-use crate::runtime::descriptor_array::PropertyMetadata;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::iterator::get_iterator_values;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::iterator::add_entries_from_iterable;
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::object::{
-    CopyPropertiesWith, IndexedStorageKind, IntegrityLevel, PropertyKind, ShouldThrowExceptions,
+    CopyPropertiesWith, IndexedStorageKind, IntegrityLevel, NewElements, PropertyKind, ShouldThrowExceptions,
 };
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
@@ -37,20 +33,8 @@ use crate::runtime::property_descriptor::{from_property_descriptor, to_property_
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::same_value;
-use crate::utf16::utf16_formatted;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct ObjectConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    ObjectConstructor,
-    initialize: ObjectConstructor::initialize,
-    call: ObjectConstructor::call,
-    construct: ObjectConstructor::construct
-);
+define_constructor!(ObjectConstructor, Object);
 
 pub(crate) static IS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is);
 pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::keys);
@@ -73,28 +57,11 @@ pub(crate) static GET_OWN_PROPERTY_DESCRIPTOR_FUNCTION: RawNativeFunctionPointer
     raw_native!(ObjectConstructor::get_own_property_descriptor);
 
 impl ObjectConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ObjectConstructor> {
-        realm.create_object(vm, |_| ObjectConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.Object.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
         // 20.1.2.21 Object.prototype, https://tc39.es/ecma262/#sec-object.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.object_prototype()),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.object_prototype());
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |property_key: &PropertyKey, function, length| {
@@ -140,12 +107,7 @@ impl ObjectConstructor {
         define_native_function(&names.hasOwn, HAS_OWN_FUNCTION, 2);
         define_native_function(&names.assign, ASSIGN_FUNCTION, 2);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
     }
 
     // 20.1.1.1 Object ( [ value ] ), https://tc39.es/ecma262/#sec-object-value
@@ -359,18 +321,7 @@ impl ObjectConstructor {
         // 4. Let closure be a new Abstract Closure with parameters (key, value) that captures obj and performs the following steps when called:
         // 5. Let adder be CreateBuiltinFunction(closure, 2, "", « »).
         // 6. Return ? AddEntriesFromIterable(obj, iterable, adder).
-        let add_entry = |iterator_value: Value| -> ThrowCompletionOr<()> {
-            if !iterator_value.is_object() {
-                return vm.throw_completion(
-                    ErrorKind::TypeError,
-                    ErrorType::NotAnObject,
-                    &[&utf16_formatted("Iterator value {}", &[&iterator_value])],
-                );
-            }
-
-            let key = iterator_value.as_object().get(vm, &PropertyKey::from(0))?;
-            let value = iterator_value.as_object().get(vm, &PropertyKey::from(1))?;
-
+        add_entries_from_iterable(vm, iterable, |key, value| {
             // a. Let propertyKey be ? ToPropertyKey(key).
             let property_key = key.to_property_key(vm)?;
 
@@ -379,11 +330,7 @@ impl ObjectConstructor {
 
             // c. Return undefined.
             Ok(())
-        };
-        get_iterator_values(vm, iterable, |iterator_value| {
-            add_entry(iterator_value).err().map(Completion::from)
-        })
-        .into_throw_completion_or()?;
+        })?;
 
         Ok(Value::from_object(object))
     }
@@ -761,9 +708,8 @@ pub(crate) fn try_own_property_keys_without_running_code(
     } else if types != OwnPropertyKeyTypes::Symbol && object.indexed_storage_kind() != IndexedStorageKind::None {
         return Some(own_property_keys_with_index_keys(vm, realm, object, types));
     }
-    let array = Array::create(vm, realm, 0, None).must();
-    with_own_shape_keys(vm, object, types, |parts| {
-        array.set_packed_indexed_property_elements_from_parts(parts);
+    let array = Array::create_with_elements(vm, realm, |defer_gc| {
+        with_own_shape_keys(vm, object, types, |parts| NewElements::packed(vm, defer_gc, parts))
     });
     Some(Value::from_object(array))
 }
@@ -808,9 +754,7 @@ fn own_property_keys_with_index_keys(
             keys.extend_from_slice(part);
         }
     });
-    let array = Array::create(vm, realm, 0, None).must();
-    array.set_packed_indexed_property_elements(&keys.values());
-    Value::from_object(array)
+    Value::from_object(Array::create_from_list(vm, realm, &keys))
 }
 
 /// Calls `callback` with the keys of the types `types` of the shape of `object`, as lists one after the other. The
@@ -902,9 +846,10 @@ pub(crate) fn try_keys_from_shape(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>)
     if !object.own_property_keys_are_those_of_its_shape() {
         return None;
     }
-    let array = Array::create(vm, realm, 0, None).must();
-    object.shape().with_own_keys(vm, |_, enumerable_keys, _| {
-        array.set_packed_indexed_property_elements(enumerable_keys);
+    let array = Array::create_with_elements(vm, realm, |defer_gc| {
+        object.shape().with_own_keys(vm, |_, enumerable_keys, _| {
+            NewElements::packed(vm, defer_gc, &[enumerable_keys])
+        })
     });
     Some(Value::from_object(array))
 }
@@ -913,52 +858,31 @@ pub(crate) fn try_keys_from_shape(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>)
 /// (for `PropertyKind::KeyAndValue`) when the shape supplies all own keys and the storage their values, none of which is
 /// an accessor, so that Get of each of them reads its slot. Returns None, having done nothing, otherwise. This path can
 /// also run without a native frame in JIT code since it never calls user code.
-// NB: Inlined, so that the builtins that try it first decline at the cheapest tests without a call.
-#[inline]
 pub(crate) fn try_values_from_shape(vm: &Vm, object: Gc<Object>, kind: PropertyKind) -> Option<Value> {
-    // NB: Only data properties are read without running code. Cheapest tests first: arrays and other objects with
-    //     indexed properties fail the first, and objects with an accessor in a slot or a dictionary shape the second,
-    //     as for the bulk copy of Object.assign.
-    if object.indexed_storage_kind() != IndexedStorageKind::None || object.named_properties_may_have_accessor() {
-        return None;
-    }
-    values_from_shape(vm, object, kind)
-}
-
-#[inline(never)]
-fn values_from_shape(vm: &Vm, object: Gc<Object>, kind: PropertyKind) -> Option<Value> {
     debug_assert!(kind != PropertyKind::Key);
-    if !object.own_property_values_are_in_storage() {
+    if !object.can_read_own_properties_directly() {
         return None;
     }
     let shape = object.shape();
     let realm = vm.current_realm().expect("a native function runs in a realm");
-    let is_enumerable_string_key = |property_key: &PropertyKey, metadata: PropertyMetadata| {
-        property_key.is_string() && metadata.attributes.is_enumerable()
-    };
-
-    // NB: Room for the values, and for Object.entries also for the keys after them.
-    let capacity = shape.property_count() as usize * if kind == PropertyKind::KeyAndValue { 2 } else { 1 };
-    let values = MarkedVec::with_capacity(vm, capacity);
-    shape.for_each_property_in_insertion_order(|property_key, metadata| {
-        if is_enumerable_string_key(property_key, metadata) {
-            values.push(object.get_direct(metadata.offset));
+    let array = Array::create_with_elements(vm, realm, |defer_gc| {
+        let mut values = Vec::with_capacity(shape.property_count() as usize);
+        shape.for_each_property_in_insertion_order(|key, metadata| {
+            if key.is_string() && metadata.attributes.is_enumerable() {
+                values.push(object.get_direct(metadata.offset));
+            }
+            ControlFlow::Continue(())
+        });
+        if kind == PropertyKind::KeyAndValue {
+            // The shape lends its enumerable string keys in the same order. Copy them out
+            // before allocating the pairs, while the array constructor defers collection.
+            let keys = shape.with_own_keys(vm, |_, enumerable_keys, _| enumerable_keys.to_vec());
+            debug_assert_eq!(keys.len(), values.len());
+            for (key, value) in keys.into_iter().zip(&mut values) {
+                *value = Value::from_object(Array::create_from(vm, realm, &[key, *value]));
+            }
         }
-        ControlFlow::Continue(())
+        NewElements::packed(vm, defer_gc, &[&values])
     });
-    if kind == PropertyKind::KeyAndValue {
-        // NB: The shape keeps its enumerable string keys in the same order. Its callback must not allocate cells, so
-        //     copy the keys out first, after the values in the same list, which the collector visits and which has
-        //     room for them, and make the entries after it returns.
-        let count = values.len();
-        shape.with_own_keys(vm, |_, enumerable_keys, _| values.extend_from_slice(enumerable_keys));
-        assert_eq!(values.len(), 2 * count, "there is a value for every enumerable key");
-        for index in 0..count {
-            let key = values.get(count + index).expect("the keys follow the values");
-            let value = values.get(index).expect("the index is within the values");
-            values.set(index, Value::from_object(Array::create_from(vm, realm, &[key, value])));
-        }
-        values.resize(count, Value::UNDEFINED);
-    }
-    Some(Value::from_object(Array::create_from_list(vm, realm, &values)))
+    Some(Value::from_object(array))
 }

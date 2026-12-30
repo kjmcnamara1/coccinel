@@ -31,9 +31,7 @@ pub use libweb_css_parser::css::style::input_types::{FfiStateFact, decode_state_
 use std::ffi::c_void;
 
 use crate::abort_on_panic;
-use crate::css::animated_overlay::AnimatedOverlay;
 use crate::css::custom_properties::CustomPropertyRegistry;
-use crate::css::declaration_block::{DeclarationBlockBuilder, DeclaredProperty};
 use crate::css::host_shared::HostShared;
 use crate::css::selector::SelectorListRef;
 use crate::css::style_compute::FfiFontMetrics;
@@ -55,7 +53,6 @@ use super::input_types::InputKey;
 #[cfg(test)]
 use super::input_types::InputValue;
 use super::input_types::TreeRelations;
-use super::instrumentation::Counter;
 use super::pipeline::rule_store::RuleID;
 use super::pipeline::rule_store::SheetID;
 use super::tree::StyleNodeID;
@@ -227,6 +224,7 @@ impl FfiHostHandle {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FfiDocumentStyleComputationInputs {
+    pub content_blocker_sheet: u64,
     pub in_quirks_mode: bool,
     pub viewport_width: f64,
     pub viewport_height: f64,
@@ -316,6 +314,7 @@ impl FfiDocumentStyleComputationInputs {
 impl Default for FfiDocumentStyleComputationInputs {
     fn default() -> Self {
         Self {
+            content_blocker_sheet: 0,
             in_quirks_mode: false,
             viewport_width: 0.0,
             viewport_height: 0.0,
@@ -495,14 +494,6 @@ impl ResolvedFont {
     }
 }
 
-/// One final base-style assignment. Zero names the absent side of an insertion or removal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct FfiStyleRecordDelta {
-    pub old_style_record: u64,
-    pub new_style_record: u64,
-}
-
 /// A synchronous borrowed view of one final style record.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -544,33 +535,12 @@ impl FfiStyleRecordView {
         }
     }
 
-    /// The longhands of the record, the base record's where it carries an overlay, which reading
-    /// does not make a style record's table for.
-    ///
-    /// # Safety
-    ///
-    /// The view must name a record that stays live for as long as the borrow.
-    pub(crate) unsafe fn longhands(&self) -> Option<super::ViewLonghands<'_>> {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { self.longhand_table_record.as_ref() }.map(super::ViewLonghands::of_record)
-    }
-
-    /// The record's animation overlay, if it carries one.
-    ///
-    /// # Safety
-    ///
-    /// As for [`Self::longhands`].
-    pub(crate) unsafe fn animated_overlay(&self) -> Option<&AnimatedOverlay> {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { self.animated_overlay.cast::<AnimatedOverlay>().as_ref() }
-    }
-
     /// The group payloads beneath the record's animation overlay, which are its own payloads where
     /// it carries none, or null where the view is missing.
     ///
     /// # Safety
     ///
-    /// As for [`Self::longhands`].
+    /// The view must name a record that stays live for as long as the borrow.
     pub(crate) unsafe fn base_groups(&self) -> Option<&crate::css::computed_values::StyleGroups> {
         // SAFETY: Guaranteed by the caller.
         match unsafe { self.longhand_table_record.as_ref() } {
@@ -752,6 +722,8 @@ impl MainEffects {
     pub(crate) const TRANSITION_STEP: Self = Self(1 << 18);
     /// The style update could decide the transition step from the element's records alone.
     pub(crate) const DECIDED_TRANSITION_STEP: Self = Self(1 << 19);
+    /// The element enters or leaves content-visibility:hidden.
+    pub(crate) const CONTENT_VISIBILITY_HIDDEN_FLIP: Self = Self(1 << 20);
 
     pub(crate) fn with(self, other: Self, condition: bool) -> Self {
         if condition { self | other } else { self }
@@ -779,6 +751,8 @@ impl LayoutTreeRebuildRoot {
     pub(crate) const PSEUDO_ELEMENTS: Self = Self(0);
     pub(crate) const SELF: Self = Self(1);
     pub(crate) const SELF_UNLESS_DOCUMENT_ELEMENT_OR_BODY: Self = Self(2);
+    /// The principal box appears or disappears while every sibling box keeps its kind.
+    pub(crate) const BOX_PRESENCE_CHANGE: Self = Self(3);
     pub(crate) const PARENT: Self = Self(4);
 
     pub(crate) const fn from_raw(raw: u8) -> Self {
@@ -840,8 +814,7 @@ pub mod element_construction_fact {
 
 /// Which principal box an element asks for before its computed style has a say. The element's own
 /// type and state decide this; the tree build resolves it against the computed `display` and
-/// `appearance`. Mirrors the C++ `CSS::ElementBoxKind`, which lists the same kinds in the same
-/// order and crosses the boundary as its underlying byte.
+/// `appearance`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u8)]
 pub enum ElementBoxKind {
@@ -881,12 +854,6 @@ pub enum ElementBoxKind {
 }
 
 impl ElementBoxKind {
-    pub(crate) fn from_raw(raw: u8) -> Self {
-        assert!(raw <= Self::WordBreakOpportunity as u8);
-        // SAFETY: The kinds are numbered from zero without gaps.
-        unsafe { core::mem::transmute::<u8, Self>(raw) }
-    }
-
     /// Whether `appearance: none` suppresses the kind's native widget, leaving the box to the
     /// element's computed display.
     /// https://drafts.csswg.org/css-ui/#appearance-switching
@@ -1015,17 +982,6 @@ pub struct FfiStateDelta {
     pub new_value: bool,
 }
 
-/// Which element-sourced declaration block changed. Each kind keeps its language-defined cascade
-/// placement; a presentational hint is not inline style wearing a different name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum FfiElementDeclarationKind {
-    InlineStyle = 0,
-    PresentationalHint = 1,
-    SvgPresentationAttribute = 2,
-}
-
 /// One change to a declaration block sourced from a style node. Zero means "no block".
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -1133,12 +1089,10 @@ impl super::projection_writes::ProjectionWrites<'_> {
         let Some(node) = StyleNodeID::from_raw(delta.node) else {
             return;
         };
-        let arriving = self.projection.arrival_is_pending(node);
-        self.record_feature(
+        self.apply_feature(
             node,
             decode_feature_key(delta),
             decode_feature_value(delta.new_kind, delta.new_atom),
-            arriving,
         );
     }
 
@@ -1147,16 +1101,7 @@ impl super::projection_writes::ProjectionWrites<'_> {
         let Some(node) = StyleNodeID::from_raw(delta.node) else {
             return;
         };
-        let arriving = self.projection.arrival_is_pending(node);
-        self.record_state(node, decode_state_fact(delta.fact), delta.new_value, arriving);
-    }
-}
-
-fn decode_element_declaration_kind(kind: FfiElementDeclarationKind) -> ElementDeclarationKind {
-    match kind {
-        FfiElementDeclarationKind::InlineStyle => ElementDeclarationKind::InlineStyle,
-        FfiElementDeclarationKind::PresentationalHint => ElementDeclarationKind::PresentationalHint,
-        FfiElementDeclarationKind::SvgPresentationAttribute => ElementDeclarationKind::SvgPresentationAttribute,
+        self.record_state(node, decode_state_fact(delta.fact), delta.new_value);
     }
 }
 
@@ -1246,8 +1191,6 @@ impl StyleEngine {
             // host: the host says only that the node has one.
             let new_block =
                 (delta.new_block != 0).then(|| DeclarationBlockID::new(self.retained.next_declaration_block_version()));
-            self.retained.counters.bump(Counter::RawMutationRecords);
-            self.retained.counters.bump(Counter::ElementDeclarationDeltas);
             if block(delta.old_block) != new_block {
                 self.host.element_inputs.note_declaration(node);
             }
@@ -1255,34 +1198,9 @@ impl StyleEngine {
     }
 }
 
-/// Keeps the store behind an environment an element holds, and what a child inherits of it,
-/// `inheritable` with its store: the engine resolves the environments of an element's children
-/// over it, and substitutes the element's own values under an animation overlay.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread, and `store` and
-/// `inheritable_store` null or live raw `Arc` pointers to a `CustomPropertyStore`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_note_custom_property_environment(
-    host: &DocumentHost,
-    identity: u64,
-    store: *const c_void,
-    inheritable: u64,
-    inheritable_store: *const c_void,
-) {
-    use super::custom_property_environments::retained_store;
-    let write = super::engine_calls::EngineWrite::NoteCustomPropertyEnvironment {
-        identity,
-        // SAFETY: Guaranteed by the caller.
-        store: unsafe { retained_store(store) },
-        inheritable,
-        // SAFETY: Guaranteed by the caller.
-        inheritable_store: unsafe { retained_store(inheritable_store) },
-    };
-    super::engine_calls::queue(host, write);
-}
-
-/// [`style_engine_note_custom_property_environment`] on `engine`.
+/// Keeps the store behind an environment an element holds, and what a child inherits of it, `inheritable` with its
+/// store: the engine resolves the environments of an element's children over it, and substitutes the element's own
+/// values under an animation overlay.
 pub fn note_custom_property_environment(
     engine: &mut StyleEngine,
     identity: u64,
@@ -1294,19 +1212,6 @@ pub fn note_custom_property_environment(
     engine
         .custom_property_environments
         .note_inheritable(identity, inheritable, inheritable_store);
-}
-
-/// The environment a child inherits from one the engine resolved: itself, unless a registration
-/// keeps some of its custom properties from inheriting.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_inheritable_custom_property_environment(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    identity: u64,
-) -> u64 {
-    with_engine(read, host, |engine| {
-        engine.custom_property_environments.inheritable(identity)
-    })
 }
 
 #[derive(Clone, Default)]
@@ -1388,17 +1293,6 @@ fn collect_native_custom_declarations(
         .collect()
 }
 
-pub(super) fn register_element_declared_properties<'a>(
-    engine: &mut StyleEngine,
-    node: StyleNodeID,
-    kind: FfiElementDeclarationKind,
-    declarations: impl ExactSizeIterator<Item = crate::css::declaration_block::DeclarationRef<'a>>,
-) {
-    let declarations = super::specified_value::element_declared_properties(declarations);
-    engine.set_element_declared_properties(node, decode_element_declaration_kind(kind), declarations);
-    // The engine holds the declarations as they were published.
-}
-
 /// Records the custom properties an element's inline declaration block declares.
 pub(super) fn register_element_custom_properties(
     engine: &mut StyleEngine,
@@ -1421,20 +1315,18 @@ pub(crate) fn declares_transitions<'a>(
 
 /// Registers an element's native inline declaration block, or clears it when null.
 /// Returns whether the declarations can define transitions.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_set_element_inline_style_properties(
+pub(crate) fn set_element_inline_style_properties(
     host: &DocumentHost,
-    node: u32,
+    node: StyleNodeID,
     block: Option<&crate::css::declaration_block::DeclarationBlock>,
-) -> bool {
+) {
     use crate::css::declaration_block::DeclarationBlock;
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return false;
-    };
-    let has_transitions = block.is_some_and(DeclarationBlock::declares_transitions);
     let reads_attributes = block.is_some_and(DeclarationBlock::reads_attributes);
     let declares_custom = block.is_some_and(DeclarationBlock::has_custom_properties);
     let memo = host.engine_memo();
+    if block.is_some_and(DeclarationBlock::declares_transitions) {
+        memo.css_transitions_may_observe_style_changes.set(true);
+    }
     let previous_had_custom = memo.projection.borrow().inline_declarations_has_custom_properties(node);
 
     // OPTIMIZATION: Defer freezing a mutable inline declaration block into a packed
@@ -1443,7 +1335,7 @@ pub extern "C" fn style_engine_set_element_inline_style_properties(
     if !reads_attributes && !declares_custom && !previous_had_custom {
         let staged = block.filter(|block| !block.is_empty()).cloned();
         memo.unpublished.borrow_mut().inline_declarations.insert(node, staged);
-        return has_transitions;
+        return;
     }
 
     memo.unpublished.borrow_mut().inline_declarations.remove(&node);
@@ -1463,140 +1355,6 @@ pub extern "C" fn style_engine_set_element_inline_style_properties(
             super::engine_calls::EngineWrite::InlineCustomProperties { node, data },
         );
     }
-    has_transitions
-}
-
-/// Registers borrowed presentation hints and returns whether they can define transitions.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread. `properties` must borrow `count`
-/// `FfiDeclaredProperty` entries whose values point at live, Arc-backed `StyleValueData` roots.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_element_presentational_hint_properties(
-    host: &DocumentHost,
-    node: u32,
-    kind: FfiElementDeclarationKind,
-    properties: *const c_void,
-    count: usize,
-) -> bool {
-    use crate::css::declaration_block::{FfiDeclaredProperty, declaration_from_view};
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return false;
-    };
-    let properties = if count == 0 {
-        &[]
-    } else {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { ak::slice_from_raw_parts(properties.cast::<FfiDeclaredProperty>(), count) }
-    };
-    // A hint may name a shorthand. Expanded as any declaration block is, it declares every longhand it decides, and so
-    // do all declarations the engine is given.
-    let hints = DeclarationBlockBuilder::from_specified_properties(
-        // SAFETY: Guaranteed by the caller.
-        properties
-            .iter()
-            .map(|property| unsafe { declaration_from_view(property) }),
-    );
-    queue_presentational_hints(host, node, kind, hints)
-}
-
-/// Publishes the presentation attributes of an SVG element whose hints all come from its own attributes.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_publish_svg_presentation_attributes(
-    host: &DocumentHost,
-    element: EntryNode<'_>,
-) -> bool {
-    let (main_thread, element) = element.enter();
-    let node = element
-        .style_node_id()
-        .expect("a published element has a style node identity");
-    let element = element
-        .read(&main_thread)
-        .as_element()
-        .expect("an SVG element is an element");
-    // NB: Each attribute maps to a distinct property on a given element. Only one of transform,
-    //     gradientTransform and patternTransform applies to any one class.
-    let hints = crate::svg::svg_element::with_presentation_attribute_style(element, |style| {
-        DeclarationBlockBuilder::from_specified_properties(style.iter().map(|(property_id, value)| DeclaredProperty {
-            property_id: *property_id,
-            important: false,
-            value: value.clone(),
-        }))
-    });
-    queue_presentational_hints(host, node, FfiElementDeclarationKind::SvgPresentationAttribute, hints)
-}
-
-fn queue_presentational_hints(
-    host: &DocumentHost,
-    node: StyleNodeID,
-    kind: FfiElementDeclarationKind,
-    hints: DeclarationBlockBuilder,
-) -> bool {
-    let has_transitions = declares_transitions(hints.properties.iter().map(DeclaredProperty::borrowed));
-    super::engine_calls::queue(
-        host,
-        super::engine_calls::EngineWrite::PresentationalHints {
-            node,
-            kind,
-            properties: hints.properties.into_boxed_slice(),
-        },
-    );
-    has_transitions
-}
-
-/// Installs the record of a style the host made outside the engine, as for a layout node, holding
-/// `payloads`, every computed group, with the inherited bits `inherited_bits` and the effective
-/// zoom's bits `effective_zoom_bits` beside the inherited ones, and answers its identity. Nothing holds the record yet: the
-/// host pins it before the engine sweeps its records again.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread. `payloads` must point at
-/// `count` readable group payloads, which must remain live for this call. `source_record` must
-/// be null for an anonymous layout style or be a style record the caller holds, which the
-/// installed record derives from.
-/// `custom_property_store` must be null or the live store `custom_property_environment` resolves
-/// to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_install_host_style_record(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    payloads: *const *const c_void,
-    count: usize,
-    inherited_bits: u32,
-    effective_zoom_bits: u32,
-    reset_bits: u32,
-    custom_property_environment: u64,
-    counter_style_environment_identity: u64,
-    source_record: *const c_void,
-    custom_property_store: *const c_void,
-) -> u64 {
-    assert!(!payloads.is_null() && count == crate::css::table_group_builder::group_index::COUNT);
-    let bits = crate::css::computed_value_types::StyleBits {
-        inherited: crate::css::computed_value_types::InheritedSetValues {
-            bits: crate::css::computed_value_types::InheritedBits(inherited_bits),
-            effective_zoom_bits,
-        },
-        reset: crate::css::computed_value_types::ResetBits(reset_bits),
-    };
-    // SAFETY: Guaranteed by the caller.
-    let payloads =
-        &unsafe { crate::css::computed_values::StyleGroups::retained(ak::slice_from_raw_parts(payloads, count), bits) };
-    // SAFETY: Guaranteed by the caller.
-    let source_record = unsafe { source_record.cast::<super::pipeline::Record>().as_ref() };
-    with_engine(read, host, |engine| {
-        let record = match source_record {
-            Some(source) => engine.install_record_derived(source, payloads, Some(counter_style_environment_identity)),
-            None => engine.install_initial_derived_record(payloads, counter_style_environment_identity),
-        };
-        // The store is what the environment resolves to; an engine-computed environment builds on it.
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            engine
-                .custom_property_environments
-                .retain_raw(custom_property_environment, custom_property_store);
-        }
-        record.raw()
-    })
 }
 
 /// The record of the document's own style, whose computed values are `values`, with the flags
@@ -1832,9 +1590,6 @@ mod tests {
         assert!(transaction.has_no_element_inputs());
         assert!([root, child, grandchild].into_iter().all(|node| arrived(&engine, node)));
         engine.release_transaction(transaction);
-
-        assert_eq!(engine.counters().get(Counter::RawMutationRecords), 3);
-        assert_eq!(engine.counters().get(Counter::TreeDeltas), 3);
 
         let later_arrival = [FfiTreeDelta {
             node: nodes[3],
@@ -2172,11 +1927,6 @@ mod tests {
             vec![node1]
         );
         engine.release_transaction(transaction);
-
-        assert_eq!(engine.counters().get(Counter::TreeDeltas), 4);
-        assert_eq!(engine.counters().get(Counter::LocalFeatureDeltas), 1);
-        assert_eq!(engine.counters().get(Counter::StateDeltas), 1);
-        assert_eq!(engine.counters().get(Counter::ElementDeclarationDeltas), 1);
     }
 
     #[test]

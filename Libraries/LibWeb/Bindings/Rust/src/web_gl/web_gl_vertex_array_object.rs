@@ -6,11 +6,10 @@
 
 //! https://registry.khronos.org/webgl/specs/latest/2.0/#3.6
 
-use core::cell::Cell;
-
-use libjs_rust::api::{DeferGc, Gc, Realm, Trace, Vm};
+use libjs_rust::api::{DeferGc, Gc, Realm, RecordedCell, Trace, Vm};
 
 use super::indexed_bindings::IndexedBindings;
+use super::object_memory::ObjectKind;
 use super::state::{Binding, ContextState};
 use super::web_gl_buffer::WebGLBuffer;
 use super::web_gl_object::WebGLObject;
@@ -27,7 +26,7 @@ pub(crate) struct VertexArrayState {
 impl VertexArrayState {
     pub(crate) fn new(defer_gc: &DeferGc<'_>) -> Self {
         Self {
-            element_array_buffer_binding: Cell::new(None),
+            element_array_buffer_binding: RecordedCell::new(None),
             attribute_buffer_bindings: IndexedBindings::new(defer_gc),
         }
     }
@@ -43,6 +42,12 @@ pub(crate) struct WebGLVertexArrayObject {
 impl Wrappable for WebGLVertexArrayObject {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.object.relevant_realm()
+    }
+
+    const FINALIZES: bool = true;
+
+    fn finalize(object: Ref<Self>) {
+        object.object.finalize(ObjectKind::VertexArray);
     }
 }
 

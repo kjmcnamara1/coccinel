@@ -77,6 +77,7 @@ static Optional<String> decoded_form_of_suggestion(String const& suggestion_text
 static bool is_navigation(AutocompleteSuggestion const& suggestion)
 {
     return suggestion.source != AutocompleteSuggestionSource::Search
+        && suggestion.source != AutocompleteSuggestionSource::Extension
         && suggestion.source != AutocompleteSuggestionSource::ChooseSearchEngine;
 }
 
@@ -135,6 +136,11 @@ static Optional<size_t> index_of_suggestion(String const& suggestion_text, Vecto
 
 static Optional<size_t> index_of_suggestion(AutocompleteSuggestion const& needle, Vector<AutocompleteSuggestion> const& suggestions)
 {
+    if (needle.source == AutocompleteSuggestionSource::Extension) {
+        return suggestions.find_first_index_if([&](auto const& suggestion) {
+            return suggestion.source == needle.source && suggestion.extension_suggestion_id == needle.extension_suggestion_id;
+        });
+    }
     return index_of_suggestion_with_same_destination(needle, suggestions);
 }
 
@@ -177,11 +183,26 @@ static Optional<size_t> index_of_typed_text_suggestion(String const& query, Vect
     return index_of_exact_search_suggestion(query, suggestions);
 }
 
-Optional<URL::URL> url_for_omnibox_destination(StringView text, OmniboxDestinationKind destination_kind, Optional<SearchEngine> const& search_engine, AppendTLD append_tld)
+OmniboxDestination resolve_omnibox_destination(StringView text, OmniboxDestinationKind destination_kind, Optional<SearchEngine> const& search_engine, AppendTLD append_tld)
 {
-    if (destination_kind == OmniboxDestinationKind::Search && append_tld == AppendTLD::No && search_engine.has_value())
-        return URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(text.trim_whitespace()));
-    return sanitize_url(text, search_engine, append_tld);
+    Optional<URL::URL> search_url;
+    if (search_engine.has_value())
+        search_url = URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(text.trim_whitespace()));
+
+    auto is_search = destination_kind == OmniboxDestinationKind::Search;
+    if (!is_search || append_tld == AppendTLD::Yes) {
+        auto classified_input = classify_user_input(text, append_tld);
+        if (classified_input.classification == UserInputClassification::InternalURL)
+            return OmniboxNavigation { classified_input.url.release_value() };
+        if (!is_search && classified_input.classification == UserInputClassification::ExternalURL)
+            return OmniboxExternalURL { classified_input.url.release_value(), move(search_url) };
+    }
+
+    if (search_url.has_value())
+        return OmniboxSearch { search_url.release_value() };
+    if (is_search && !search_engine.has_value())
+        return OmniboxNavigation { search_settings_url() };
+    return Empty {};
 }
 
 Omnibox::Omnibox(NonnullOwnPtr<OmniboxSuggestionProvider> provider)
@@ -202,6 +223,7 @@ void Omnibox::begin_editing(String text)
     m_provenance = TextProvenance::UserText;
     m_query = text;
     m_display_text = move(text);
+    m_claimed_extension_input = {};
     m_cursor_at_end = true;
     m_completion_suggestion = {};
     m_retained_engagement_input = {};
@@ -234,6 +256,7 @@ void Omnibox::end_editing()
     m_user_rejected_completion = false;
     m_retained_engagement_input = {};
     m_active_query_id = {};
+    m_claimed_extension_input = {};
     m_provider->cancel();
     close_popup();
 }
@@ -257,6 +280,8 @@ void Omnibox::text_edited(String text, bool cursor_at_end)
 {
     if (!m_is_editing)
         return;
+    if (text != m_query)
+        m_claimed_extension_input = {};
 
     bool had_completion = m_provenance == TextProvenance::InlineCompleted;
     bool had_preview = m_provenance == TextProvenance::RowPreview;
@@ -366,7 +391,16 @@ void Omnibox::set_suspended(bool suspended)
 
     // NB: The rows that arrived while suspended are shown now, as one more delivery.
     if (was_suspended && !suspended) {
-        if (auto held_delivery = exchange(m_delivery_held_while_suspended, {}); held_delivery.has_value())
+        auto held_delivery = exchange(m_delivery_held_while_suspended, {});
+        // Another address bar may have taken ownership while this one was parked. Only then
+        // are its extension row IDs stale. A context menu must keep the selection unchanged.
+        bool has_extension_rows = (!m_suggestions.is_empty() && m_suggestions.first().source == AutocompleteSuggestionSource::Extension)
+            || (held_delivery.has_value() && !held_delivery->suggestions.is_empty() && held_delivery->suggestions.first().source == AutocompleteSuggestionSource::Extension);
+        if (has_extension_rows && m_provider->extension_input_needs_refresh()) {
+            start_query();
+            return;
+        }
+        if (held_delivery.has_value())
             received_suggestions(held_delivery->query_id, move(held_delivery->suggestions), held_delivery->kind);
     }
 }
@@ -416,6 +450,12 @@ void Omnibox::received_suggestions(AutocompleteQueryID query_id, Vector<Autocomp
     m_popup_query_id = query_id;
     m_popup_query = m_query;
     m_suggestions = move(suggestions);
+    for (auto const& suggestion : m_suggestions) {
+        if (suggestion.source == AutocompleteSuggestionSource::Extension && suggestion.text == m_query && suggestion.extension_load_serial.has_value()) {
+            m_claimed_extension_input = ClaimedExtensionInput { suggestion.text, *suggestion.extension_load_serial };
+            break;
+        }
+    }
     m_popup_shows_current_suggestions = false;
     // NB: The selection indexes the old rows, and the chrome may read it while a completion is shown below.
     m_selection = {};
@@ -676,7 +716,10 @@ void Omnibox::abandon_popup_session()
     m_active_query_id = {};
     m_delivery_held_while_suspended = {};
     close_popup();
-    m_provider->cancel();
+    // Closing just the list leaves an extension keyword active until the user edits it away,
+    // accepts the text or leaves the field.
+    if (m_suggestions.is_empty() || m_suggestions.first().source != AutocompleteSuggestionSource::Extension || m_popup_query != m_query)
+        m_provider->cancel();
 }
 
 bool Omnibox::select_next_suggestion()
@@ -694,6 +737,13 @@ bool Omnibox::select_adjacent_suggestion(StepDirection direction)
     if (!m_is_editing || m_suggestions.is_empty())
         return false;
 
+    // When reopening the list, ask the extension again. Results from the previous callback
+    // are no longer current, and may have changed while the list was closed.
+    if (!m_popup_visible && m_suggestions.first().source == AutocompleteSuggestionSource::Extension) {
+        start_query();
+        return true;
+    }
+
     auto count = m_suggestions.size();
     auto step = direction == StepDirection::Next ? 1 : count - 1;
     auto index = direction == StepDirection::Next ? 0 : count - 1;
@@ -709,6 +759,23 @@ bool Omnibox::select_adjacent_suggestion(StepDirection direction)
     }
 
     highlight_suggestion(index, Selection::Origin::ExplicitChoice);
+    return true;
+}
+
+bool Omnibox::delete_selected_suggestion()
+{
+    if (!m_popup_visible || !m_selection.has_value() || m_popup_query_id != m_active_query_id)
+        return false;
+    auto index = m_selection->index;
+    auto const& row = m_suggestions[index];
+    if (row.source != AutocompleteSuggestionSource::Extension || !row.extension_suggestion_id)
+        return false;
+    if (row.is_deletable) {
+        // Keep the following row selected, or the preceding one for the last row. The first
+        // row is always the user's own input and cannot be deleted.
+        m_provider->delete_extension_suggestion(row.extension_suggestion_id);
+        highlight_suggestion(index + 1 < m_suggestions.size() ? index + 1 : index - 1, Selection::Origin::ExplicitChoice);
+    }
     return true;
 }
 
@@ -754,6 +821,10 @@ void Omnibox::display_suggestion(size_t suggestion_index)
 
 void Omnibox::commit_suggestion(AutocompleteSuggestion suggestion, bool should_record_engagement, bool was_explicit)
 {
+    if (suggestion.source == AutocompleteSuggestionSource::Extension) {
+        accept_extension_input(suggestion.text, suggestion.extension_load_serial, suggestion.extension_suggestion_id);
+        return;
+    }
     auto destination_kind = suggestion.source == AutocompleteSuggestionSource::Search
         ? OmniboxDestinationKind::Search
         : OmniboxDestinationKind::URL;
@@ -779,8 +850,23 @@ void Omnibox::commit_suggestion_text(String text, OmniboxDestinationKind destina
     commit(move(text), destination_kind);
 }
 
+bool Omnibox::accept_extension_input(String const& text, Optional<u64> load_serial, u64 suggestion_id)
+{
+    if (!m_provider->accept_extension_input(text, load_serial, suggestion_id))
+        return false;
+    close_popup();
+    if (on_extension_input_accepted)
+        on_extension_input_accepted();
+    return true;
+}
+
 void Omnibox::commit_verbatim(String text)
 {
+    Optional<u64> load_serial;
+    if (m_claimed_extension_input.has_value() && m_claimed_extension_input->text == text)
+        load_serial = m_claimed_extension_input->load_serial;
+    if (accept_extension_input(text, load_serial))
+        return;
     auto destination_kind = classify_user_input(text).classification != UserInputClassification::Search
         ? OmniboxDestinationKind::URL
         : OmniboxDestinationKind::Search;
@@ -797,6 +883,8 @@ void Omnibox::adopt_display_text_as_query()
 {
     m_provenance = TextProvenance::UserText;
     m_completion_suggestion = {};
+    if (m_query != m_display_text)
+        m_claimed_extension_input = {};
     m_query = m_display_text;
 }
 
@@ -825,6 +913,8 @@ Omnibox::EditingIcon Omnibox::editing_icon() const
         return search_icon;
 
     if (auto suggestion = suggestion_for_return(); suggestion.has_value()) {
+        if (suggestion->source == AutocompleteSuggestionSource::Extension)
+            return { .kind = EditingIcon::Kind::Extension, .favicon_png = {} };
         if (suggestion->source == AutocompleteSuggestionSource::Search || suggestion->source == AutocompleteSuggestionSource::ChooseSearchEngine)
             return search_icon;
         Optional<ByteBuffer const&> favicon_png;
@@ -960,6 +1050,7 @@ void Omnibox::commit(String text, OmniboxDestinationKind destination_kind)
 void Omnibox::navigate_directly_to_query(String text)
 {
     m_query = text;
+    m_claimed_extension_input = {};
     m_retained_engagement_input = {};
     abandon_popup_session();
     commit_verbatim(move(text));

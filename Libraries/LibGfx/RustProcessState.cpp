@@ -10,7 +10,8 @@
 #include <AK/Mutex.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/Types.h>
-#include <LibGfx/Font/Typeface.h>
+#include <LibGfx/Font/RecentFonts.h>
+#include <LibGfx/RustFFI.h>
 
 // The process-wide state the Rust graphics crate needs exactly one copy of.
 //
@@ -30,6 +31,7 @@ namespace Gfx {
 // NB: Declared in the namespace the definitions below are in, so each has a previous declaration.
 extern "C" {
 u64 ladybird_gfx_process_next_path_identity();
+void ladybird_gfx_process_set_typeface_destruction_observer(void (*)(u64 typeface_id));
 u64 ladybird_gfx_process_next_structural_epoch();
 u64 ladybird_gfx_process_next_display_list_id();
 u64 ladybird_gfx_process_next_font_id();
@@ -55,7 +57,7 @@ Atomic<u64> s_next_display_list_id { 1 };
 
 Atomic<u64> s_next_font_id { 1 };
 Atomic<u64> s_next_typeface_id { 1 };
-Atomic<Typeface::DestructionObserver> s_typeface_destruction_observer { nullptr };
+Atomic<void (*)(u64 typeface_id)> s_typeface_destruction_observer { nullptr };
 
 // The fonts that were made last. Text asks for the same fonts again and again, so a font stays alive for a while after
 // its last holder drops it, and keeps its id and the data of its rasterizer when it comes back.
@@ -65,6 +67,12 @@ struct RecentFonts {
     Mutex mutex;
     Array<void const*, capacity> fonts {};
     size_t next_index { 0 };
+
+    static RecentFonts& the()
+    {
+        static NeverDestroyed<RecentFonts> recent_fonts;
+        return *recent_fonts;
+    }
 };
 
 // The marker of every copy of the crate that has reported itself. There are three at most:
@@ -101,7 +109,7 @@ extern "C" u64 ladybird_gfx_process_next_typeface_id()
     return s_next_typeface_id.fetch_add(1, AK::memory_order_relaxed);
 }
 
-void Typeface::set_destruction_observer(DestructionObserver observer)
+extern "C" void ladybird_gfx_process_set_typeface_destruction_observer(void (*observer)(u64 typeface_id))
 {
     s_typeface_destruction_observer.store(observer, AK::memory_order_release);
 }
@@ -116,11 +124,26 @@ extern "C" void ladybird_gfx_process_typeface_destroyed(u64 typeface_id)
 // font without the lock, because releasing it can destroy the font and its typeface.
 extern "C" void const* ladybird_gfx_process_keep_recent_font(void const* font)
 {
-    static NeverDestroyed<RecentFonts> recent_fonts;
-    MutexLocker locker { recent_fonts->mutex };
-    auto const* oldest_font = exchange(recent_fonts->fonts[recent_fonts->next_index], font);
-    recent_fonts->next_index = (recent_fonts->next_index + 1) % RecentFonts::capacity;
+    auto& recent_fonts = RecentFonts::the();
+    MutexLocker locker { recent_fonts.mutex };
+    auto const* oldest_font = exchange(recent_fonts.fonts[recent_fonts.next_index], font);
+    recent_fonts.next_index = (recent_fonts.next_index + 1) % RecentFonts::capacity;
     return oldest_font;
+}
+
+void release_recent_fonts()
+{
+    Array<void const*, RecentFonts::capacity> fonts {};
+    {
+        auto& recent_fonts = RecentFonts::the();
+        MutexLocker locker { recent_fonts.mutex };
+        swap(fonts, recent_fonts.fonts);
+    }
+    // NB: Without the lock, as releasing a font can destroy it and its typeface.
+    for (auto const* font : fonts) {
+        if (font)
+            FFI::font_rust_unref(static_cast<FFI::FontFacts const*>(font));
+    }
 }
 
 extern "C" void ladybird_gfx_process_note_crate_copy(void const* marker)

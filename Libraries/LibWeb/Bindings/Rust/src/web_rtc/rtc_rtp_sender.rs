@@ -12,14 +12,13 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::{RecordedCell, Trace, Vm};
 use libwebrtcclient_rust::webrtc_client_server::messages;
 
 use super::agent;
 use super::rtc_peer_connection::RTCPeerConnection;
 use super::rtc_rtp_capabilities::capabilities_for_sending;
 use super::rtc_rtp_script_transform::{RTCRtpScriptTransform, RTCRtpSenderTransform};
-use crate::bindings::dom_node::dom_exception;
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context,
 };
@@ -136,7 +135,7 @@ pub(crate) struct RTCRtpSender {
     ssrc_confirmed: Cell<bool>,
 
     // [[SenderTrack]]
-    track: Cell<Option<AnyMediaStreamTrack>>,
+    track: RecordedCell<Option<AnyMediaStreamTrack>>,
 
     // [[AssociatedMediaStreamIds]]
     #[gc(untraced)]
@@ -150,7 +149,7 @@ pub(crate) struct RTCRtpSender {
     #[gc(untraced)]
     last_returned_parameters: RefCell<Option<RTCRtpSendParameters>>,
 
-    transform: Cell<Option<RTCRtpSenderTransform>>,
+    transform: RecordedCell<Option<RTCRtpSenderTransform>>,
 }
 
 impl Wrappable for RTCRtpSender {}
@@ -177,11 +176,11 @@ impl RTCRtpSender {
             sender_id,
             ssrc: Cell::new(ssrc),
             ssrc_confirmed: Cell::new(false),
-            track: Cell::new(None),
+            track: RecordedCell::new(None),
             associated_media_stream_ids: RefCell::default(),
             send_encodings: RefCell::new(vec![encoding]),
             last_returned_parameters: RefCell::new(None),
-            transform: Cell::new(None),
+            transform: RecordedCell::new(None),
         })
     }
 
@@ -396,11 +395,11 @@ impl RTCRtpSender {
         };
 
         if this.connection.is_closed() {
-            return reject(dom_exception("InvalidStateError", "RTCPeerConnection is closed"));
+            return reject(Exception::dom("InvalidStateError", "RTCPeerConnection is closed"));
         }
         if let Some(transceiver) = this.connection.transceiver_of_sender(*this) {
             if transceiver.is_stopping() || transceiver.is_stopped() {
-                return reject(dom_exception("InvalidStateError", "Transceiver is stopped"));
+                return reject(Exception::dom("InvalidStateError", "Transceiver is stopped"));
             }
             let kind = transceiver.receiver_value().track_value().kind_value();
             if with_track.is_some_and(|track| track.kind_value() != kind) {

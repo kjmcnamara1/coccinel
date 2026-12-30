@@ -14,6 +14,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
     ErrorKind, ErrorType, Gc, JS_HOST_OBJECT_WRAPPABLE_OFFSET, NodeClassIds, Object, Realm, Throw, ThrowCompletionOr,
     Trace, Value, Visitor, Vm, wrappable_of,
@@ -190,6 +191,11 @@ unsafe impl<Class> Trace for DomNode<Class> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: A DomNode holds a live node, see above.
         unsafe { visitor.visit_foreign_cell(self.0.cast()) };
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Nothing changes the node of a DomNode.
+        unsafe { EdgeStores::assume_immutable() }
     }
 }
 
@@ -472,7 +478,7 @@ pub(crate) fn validity_exception(validity: PreInsertValidity) -> Exception {
             "Unknown position. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'",
         ),
     };
-    Exception::Dom(name, Utf16String::from_utf8(message))
+    Exception::dom(name, message)
 }
 
 /// The DOMException that validating and extracting a namespace and a qualified name throws for `error`, one of the
@@ -507,14 +513,7 @@ pub(crate) fn validate_and_extract_exception(error: u8) -> Exception {
         ),
         _ => unreachable!("{error} is not an error of validating and extracting"),
     };
-    dom_exception(name, message)
-}
-
-/// A DOMException with the name and the message, made only as it is thrown.
-#[cold]
-#[inline(never)]
-pub(crate) fn dom_exception(name: &'static str, message: &str) -> Exception {
-    Exception::Dom(name, Utf16String::from_utf8(message))
+    Exception::dom(name, message)
 }
 
 /// The exception that a step of a DOM algorithm that C++ runs threw, which `exception` holds, as the exception to

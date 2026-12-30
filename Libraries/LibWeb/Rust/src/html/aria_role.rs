@@ -7,6 +7,8 @@
 //! The ARIA roles of elements, https://www.w3.org/TR/wai-aria-1.2/#introroles, and the default ones of HTML elements,
 //! https://www.w3.org/TR/html-aria/#docconformance.
 
+use std::collections::HashMap;
+
 use ak::Utf16StringUnits;
 
 use crate::dom::element::as_element;
@@ -25,15 +27,19 @@ use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
 use crate::dom::event_listeners::has_event_listener_of_type_in;
-use crate::dom::hooks::{self, FocusStep};
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::{descendant_text_content, flat_tree_parent};
+use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::editing::algorithms::has_local_name;
-use crate::html::accessible_name::{ShouldComputeRole, accessible_name};
-use crate::html::aria_attributes::has_global_aria_attribute;
-use crate::html::attr_associated::internal_content_attribute;
+use crate::html::accessible_name::{accessible_name, has_name_from_author};
+use crate::html::aria_attributes::{
+    append_elements_referred_to, has_global_aria_attribute, value_or_default_semantics,
+};
+use crate::html::attr_associated::{ReflectedElementsAttribute, internal_content_attribute};
+use crate::html::focus::is_focusable;
 use crate::html::hyperlink;
 use crate::html::input_state::type_state;
 use crate::html::microsyntaxes::code_units;
@@ -304,24 +310,87 @@ fn ancestor_elements(element: NodeRef) -> impl Iterator<Item = NodeRef> {
     })
 }
 
+/// How to tell if an element has the accessible name that a form or region role, or the default role of an aside or
+/// section element, depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameCheck {
+    /// By computing the name.
+    ComputedName,
+    /// By the attributes that authors name elements with. A name computation looks up every role this way: Computing
+    /// another name for a role could lead back to the name being computed, and never end.
+    NamingAttributes,
+}
+
+/// The state of the lookup of one role, or of the lookups that one name computation makes.
+pub(crate) struct RoleLookup {
+    name_check: NameCheck,
+    /// The roles found so far. The role of an element can depend on the roles of all its ancestors, so without these,
+    /// a lookup would take twice as long for each ancestor whose own role depends on that too.
+    roles: HashMap<NodePointer, Option<AriaRole>>,
+}
+
+impl RoleLookup {
+    pub(crate) fn new(name_check: NameCheck) -> Self {
+        Self {
+            name_check,
+            roles: HashMap::new(),
+        }
+    }
+}
+
 /// The role of `element`, as C++'s ARIA::ARIAMixin::role_or_default() works it out.
 /// https://w3c.github.io/core-aam/#roleMappingComputedRole
 pub(crate) fn role_or_default(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AriaRole> {
-    role_from_role_attribute_value(main_thread, element).or_else(|| element_default_role(main_thread, element))
+    look_up_role(main_thread, element, &mut RoleLookup::new(NameCheck::ComputedName))
+}
+
+pub(crate) fn look_up_role(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    lookup: &mut RoleLookup,
+) -> Option<AriaRole> {
+    if let Some(role) = lookup.roles.get(&element.pointer()) {
+        return *role;
+    }
+    let role = role_from_role_attribute_value(main_thread, element, lookup)
+        .or_else(|| element_default_role(main_thread, element, lookup));
+    lookup.roles.insert(element.pointer(), role);
+    role
 }
 
 /// The role that the role attribute of `element` gives it.
 /// https://www.w3.org/TR/wai-aria-1.2/#introroles
-pub(crate) fn role_from_role_attribute_value(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AriaRole> {
+fn role_from_role_attribute_value(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    lookup: &mut RoleLookup,
+) -> Option<AriaRole> {
     // 1. Use the rules of the host language to detect that an element has a role attribute and to identify the attribute value string for it.
     let role = attribute(as_element(main_thread, element), ak::fly_string_raw!("role"))?.to_utf16_string();
-    role_from_role_value(main_thread, element, role.as_units(), RoleSource::RoleAttribute)
+    role_from_role_value(main_thread, element, role.as_units(), RoleSource::RoleAttribute, lookup)
 }
 
-fn accessible_name_is_empty(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
-    accessible_name(main_thread, element, ShouldComputeRole::Yes)
-        .0
-        .is_empty()
+fn has_accessible_name(main_thread: &mut MainThread<'_>, element: NodeRef, name_check: NameCheck) -> bool {
+    match name_check {
+        NameCheck::ComputedName => !accessible_name(main_thread, element).0.is_empty(),
+        NameCheck::NamingAttributes => has_naming_attribute(main_thread, element),
+    }
+}
+
+/// Whether `element` has an aria-labelledby that refers to an element, or an aria-label or title that is not blank.
+fn has_naming_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    // SAFETY: The call is made on the main thread.
+    let is_labelled_by_an_element = unsafe {
+        with_rooted_node_list(|labels| {
+            append_elements_referred_to(main_thread, element, ReflectedElementsAttribute::AriaLabelledBy, labels);
+            !labels.is_empty()
+        })
+    };
+    is_labelled_by_an_element
+        || value_or_default_semantics(main_thread, element, ak::fly_string_raw!("aria-label"))
+            .is_some_and(|label| split_on_ascii_whitespace(label.as_units()).next().is_some())
+        || attribute(as_element(main_thread, element), ak::fly_string_raw!("title"))
+            .is_some_and(|title| split_on_ascii_whitespace(title.units()).next().is_some())
 }
 
 /// The default ARIA role of `input`, an input element.
@@ -485,7 +554,7 @@ pub(crate) fn to_ak_number(units: Utf16StringUnits<'_>) -> Option<i32> {
     i32::try_from(crate::html::microsyntaxes::integer_digits_value(number)?).ok()
 }
 
-fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AriaRole> {
+fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef, lookup: &mut RoleLookup) -> Option<AriaRole> {
     use AriaRole as Role;
 
     // NB: A class whose elements' default role hangs on nothing but their class has no default_role() of its own.
@@ -521,7 +590,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
     // https://www.w3.org/TR/html-aria/#el-li
     if class_id == NodeClassId::HTMLLIElement {
         for ancestor in ancestor_elements(element) {
-            if role_or_default(main_thread, ancestor) == Some(Role::list) {
+            if look_up_role(main_thread, ancestor, lookup) == Some(Role::list) {
                 return Some(Role::listitem);
             }
         }
@@ -585,13 +654,16 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
         // https://w3c.github.io/html-aam/#el-td
         // https://w3c.github.io/html-aam/#el-th/
         // (ancestor table element has table role)
-        if role_or_default(main_thread, table) == Some(Role::table) {
+        if look_up_role(main_thread, table, lookup) == Some(Role::table) {
             return Some(Role::cell);
         }
         // https://w3c.github.io/html-aam/#el-td-gridcell
         // https://w3c.github.io/html-aam/#el-th-gridcell
         // (ancestor table element has grid or treegrid role)
-        if matches!(role_or_default(main_thread, table), Some(Role::grid | Role::treegrid)) {
+        if matches!(
+            look_up_role(main_thread, table, lookup),
+            Some(Role::grid | Role::treegrid)
+        ) {
             return Some(Role::gridcell);
         }
         return None;
@@ -604,7 +676,13 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
         // 1. Let map be element's internal content attribute map.
         // 2. If map["role"] exists, then return it.
         if let Some(role) = internal_content_attribute(element, ak::fly_string_raw!("role")) {
-            return role_from_role_value(main_thread, element, role.as_units(), RoleSource::DefaultSemantics);
+            return role_from_role_value(
+                main_thread,
+                element,
+                role.as_units(),
+                RoleSource::DefaultSemantics,
+                lookup,
+            );
         }
 
         // 3. Return no role.
@@ -617,7 +695,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
         // https://w3c.github.io/html-aam/#el-aside
         for ancestor in ancestor_elements(element) {
             if has_local_name(ancestor, &["article", "aside", "nav", "section"])
-                && accessible_name_is_empty(main_thread, element)
+                && !has_accessible_name(main_thread, element, lookup.name_check)
             {
                 return Some(Role::generic);
             }
@@ -636,7 +714,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
         for ancestor in ancestor_elements(element) {
             if has_local_name(ancestor, &["article", "aside", "main", "nav", "section"])
                 || matches!(
-                    role_or_default(main_thread, ancestor),
+                    look_up_role(main_thread, ancestor, lookup),
                     Some(Role::article | Role::complementary | Role::main | Role::navigation | Role::region)
                 )
             {
@@ -655,7 +733,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
     // https://www.w3.org/TR/html-aria/#el-section
     if has_local_name(element, &["section"]) {
         // role=region if the section element has an accessible name
-        if !accessible_name_is_empty(main_thread, element) {
+        if has_accessible_name(main_thread, element, lookup.name_check) {
             return Some(Role::region);
         }
         // Otherwise, role=generic
@@ -674,10 +752,13 @@ fn is_not_blank(units: Utf16StringUnits<'_>) -> bool {
 }
 
 // https://w3c.github.io/svg-aam/#include_elements
-fn svg_should_include_in_accessibility_tree(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+fn svg_should_include_in_accessibility_tree(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    lookup: &mut RoleLookup,
+) -> bool {
     // NB: Whether the element has a role token decides inclusion, so the name-dependent landmark check doesn't apply
-    //     here. It computes the accessible name, and computing that asks for this element's default role, which
-    //     depends on this check, so applying it here would recurse until the stack overflows.
+    //     here.
     let role_value =
         attribute(as_element(main_thread, element), ak::fly_string_raw!("role")).map(|role| code_units(role.units()));
     let role = role_value.and_then(|role_value| {
@@ -686,6 +767,7 @@ fn svg_should_include_in_accessibility_tree(main_thread: &mut MainThread<'_>, el
             element,
             Utf16StringUnits::Utf16(&role_value),
             RoleSource::DefaultSemantics,
+            lookup,
         )
     });
     let has_title_or_desc = element.children().any(|child| {
@@ -703,7 +785,7 @@ fn svg_should_include_in_accessibility_tree(main_thread: &mut MainThread<'_>, el
 }
 
 /// The default ARIA role of `element`, an SVG element.
-fn svg_default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> AriaRole {
+fn svg_default_role(main_thread: &mut MainThread<'_>, element: NodeRef, lookup: &mut RoleLookup) -> AriaRole {
     use AriaRole as Role;
 
     // https://w3c.github.io/svg-aam/#mapping_role_table
@@ -715,18 +797,18 @@ fn svg_default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> AriaR
         return Role::link;
     }
     if has_local_name(element, &["foreignObject", "g"])
-        && svg_should_include_in_accessibility_tree(main_thread, element)
+        && svg_should_include_in_accessibility_tree(main_thread, element, lookup)
     {
         return Role::group;
     }
-    if has_local_name(element, &["image"]) && svg_should_include_in_accessibility_tree(main_thread, element) {
+    if has_local_name(element, &["image"]) && svg_should_include_in_accessibility_tree(main_thread, element, lookup) {
         return Role::image;
     }
-    if has_local_name(element, &["circle"]) && svg_should_include_in_accessibility_tree(main_thread, element) {
+    if has_local_name(element, &["circle"]) && svg_should_include_in_accessibility_tree(main_thread, element, lookup) {
         return Role::graphicssymbol;
     }
     if has_local_name(element, &["ellipse", "path", "polygon", "polyline"])
-        && svg_should_include_in_accessibility_tree(main_thread, element)
+        && svg_should_include_in_accessibility_tree(main_thread, element, lookup)
     {
         return Role::graphicssymbol;
     }
@@ -734,13 +816,17 @@ fn svg_default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> AriaR
 }
 
 /// The default ARIA role of `element`, where it has one. Runs no script.
-pub(crate) fn element_default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AriaRole> {
+fn element_default_role(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    lookup: &mut RoleLookup,
+) -> Option<AriaRole> {
     let class_id = element.class_id();
     if class_id.is_a(NodeClassId::HTMLElement) {
-        return default_role(main_thread, element);
+        return default_role(main_thread, element, lookup);
     }
     if class_id.is_a(NodeClassId::SVGElement) {
-        return Some(svg_default_role(main_thread, element));
+        return Some(svg_default_role(main_thread, element, lookup));
     }
     // https://www.w3.org/TR/html-aria/#el-math
     if class_id.is_a(NodeClassId::MathMLElement) && has_local_name(element, &["math"]) {
@@ -921,6 +1007,7 @@ fn role_from_role_value(
     element: NodeRef,
     role_string: Utf16StringUnits<'_>,
     source: RoleSource,
+    lookup: &mut RoleLookup,
 ) -> Option<AriaRole> {
     use AriaRole as Role;
 
@@ -948,7 +1035,7 @@ fn role_from_role_value(
         if let Some(context_roles) = required_context_roles(role) {
             let mut ancestor = flat_tree_parent_element(element);
             while let Some(current) = ancestor {
-                if role_or_default(main_thread, current)
+                if look_up_role(main_thread, current, lookup)
                     .is_some_and(|ancestor_role| context_roles.contains(&ancestor_role))
                 {
                     return Some(role);
@@ -963,12 +1050,13 @@ fn role_from_role_value(
         // had been provided. If a valid fallback role had been specified, or if the element had an implicit ARIA role,
         // then user agents would continue to expose that role, instead.
         // NB: A role from the default ARIA role semantics is an implicit role, so this only applies to the role
-        //     attribute. Computing the accessible name here would also loop, as that computes the default role.
+        //     attribute.
         if source == RoleSource::RoleAttribute
             && (role == Role::form || role == Role::region)
-            && accessible_name(main_thread, element, ShouldComputeRole::No)
-                .0
-                .is_empty()
+            && !match lookup.name_check {
+                NameCheck::ComputedName => has_name_from_author(main_thread, element),
+                NameCheck::NamingAttributes => has_naming_attribute(main_thread, element),
+            }
         {
             continue;
         }
@@ -976,7 +1064,7 @@ fn role_from_role_value(
             // https://w3c.github.io/aria/#conflict_resolution_presentation_none
             // If an element is focusable, user agents MUST ignore the none/presentation
             // role and expose the element with its implicit role.
-            if hooks::focus_step(main_thread, element, FocusStep::IsFocusable).0 {
+            if is_focusable(main_thread, element) {
                 continue;
             }
             // If an element has global WAI-ARIA states or properties, user agents MUST

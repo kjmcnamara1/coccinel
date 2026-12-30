@@ -32,10 +32,15 @@ public:
     virtual ~RequestControlClient() override;
 
     NonnullRefPtr<Core::Promise<CacheSizes>> estimate_cache_size_accessed_since(UnixDateTime since);
-    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since);
+    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since, AK::Duration timeout);
     NonnullRefPtr<Core::Promise<Vector<CacheAccessBucket>>> retrieve_cache_access_profile(AK::Duration granularity);
+
+    enum class BodyOnly : u8 {
+        No,
+        Yes,
+    };
     // Resolves once RequestServer has handled the designation.
-    NonnullRefPtr<Core::Promise<Empty>> designate_request_adopter(RequestTransferLeaseKey, int adopter_client_id);
+    NonnullRefPtr<Core::Promise<Empty>> designate_request_adopter(RequestTransferLeaseKey, int adopter_client_id, BodyOnly = BodyOnly::No);
     struct ResponseBodyPrefix {
         Optional<ByteBuffer> bytes;
         Optional<RequestTimingInfo> timing_info;

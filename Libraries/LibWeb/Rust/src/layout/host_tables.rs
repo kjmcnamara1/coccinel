@@ -167,6 +167,10 @@ impl HostTables {
 
     /// Drops the images the style of `slot` asks for, if any.
     pub(crate) fn drop_style_images(&self, slot: NodeSlotId) {
+        // OPTIMIZATION: Every row that is freed comes here, and most documents have no such images.
+        if self.style_images.borrow().is_empty() {
+            return;
+        }
         // NB: The images drop their client set as they go, which never re-enters the arena.
         let images = self.style_images.borrow_mut().remove(&slot);
         drop(images);
@@ -197,6 +201,18 @@ impl ArenaHandle {
             arena: self.arena.fork(engine),
             layout_scratch: self.layout_scratch.fork(),
         }
+    }
+
+    /// A fork of this fork that shares no row with it or with the arena it was made from, linked to `engine`, the detached
+    /// fork of its style engine. A fork of a fork takes rows of its own, but for the memos of the layout passes, which it
+    /// starts without.
+    pub(crate) fn detached_fork(&self, engine: crate::css::style::StyleEngineHandle) -> Self {
+        let mut fork = Self {
+            arena: self.arena.fork(engine),
+            layout_scratch: Default::default(),
+        };
+        fork.layout_scratch.apply_memo_invalidations(&mut fork.arena);
+        fork
     }
 
     /// Lets go of what the layout passes work in, for a document that has not laid out in a while.

@@ -22,8 +22,8 @@ use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintRow};
 use crate::painting::paintable_geometry;
 use crate::painting::paintable_geometry::{
-    first_fragment_border_box_rect, first_fragment_padding_box_rect, has_scrollable_overflow, scrollable_overflow_rect,
-    unbroken_content_size,
+    has_scrollable_overflow, page_first_fragment_border_box_rect, page_first_fragment_padding_box_rect,
+    page_scrollable_overflow_rect, unbroken_content_size,
 };
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ffi::c_void;
@@ -222,7 +222,8 @@ fn along(vertical: bool, vertical_length: CssPixels, horizontal_length: CssPixel
 impl ScrollerMetrics {
     /// The scroll container whose box `arena` lays out in `scroller`, along the vertical axis where `vertical`, and
     /// along the horizontal one otherwise, reversed where `reversed`. Its scroll padding is measured only
-    /// where `with_scroll_padding`. `scroll_node` and `scroller_style_node` name it as `FollowedScroller` does.
+    /// where `with_scroll_padding`. `scroll_node` and `scroller_style_node` name it as `FollowedScroller` does. None
+    /// where the box is not laid out, as in the contents an element skips.
     pub(crate) fn measure(
         arena: &LayoutNodeArena,
         scroller: NodeSlotId,
@@ -232,6 +233,11 @@ impl ScrollerMetrics {
         reversed: bool,
         with_scroll_padding: bool,
     ) -> Option<Self> {
+        // NB: Skipped contents can still have a layout: one that a script read, or the one from before a box with
+        //     content-visibility: auto started to skip them.
+        if !arena.paintable_row_is_populated(scroller) || arena.is_in_skipped_contents(scroller) {
+            return None;
+        }
         // https://drafts.csswg.org/scroll-animations-1/#scroll-timelines
         // If the 0% position and 100% position coincide (i.e. the denominator in the current time formula is zero),
         // the timeline is inactive.
@@ -243,15 +249,15 @@ impl ScrollerMetrics {
             return None;
         }
         let content_size = unbroken_content_size(arena, scroller);
-        let max_scroll_offset = match scrollable_overflow_rect(arena, scroller) {
+        let max_scroll_offset = match page_scrollable_overflow_rect(arena, scroller) {
             Some(rect) if has_scrollable_overflow => along(
                 vertical,
-                rect.height - content_size.height,
-                rect.width - content_size.width,
+                rect.height() - content_size.height,
+                rect.width() - content_size.width,
             ),
             _ => 0.0,
         };
-        let scrollport = first_fragment_padding_box_rect(arena, scroller);
+        let scrollport = page_first_fragment_padding_box_rect(arena, scroller).on_page();
         // NB: Only a view progress timeline measures its subject against the scroll padding, so a scroll progress
         //     timeline does not resolve it on every update.
         let snapport = if with_scroll_padding {
@@ -429,11 +435,11 @@ impl StickyAdjustments {
         let Some((_, region)) = refresh::sticky_containing_block_region(arena, sticky, scroll_container) else {
             return Self::default();
         };
-        let sticky_box = paintable_geometry::absolute_border_box_rect(arena, sticky);
+        let sticky_box = paintable_geometry::page_border_box_rect(arena, sticky).on_page();
         let insets = refresh::resolve_sticky_insets_in_css_pixels(
             arena,
             sticky,
-            paintable_geometry::absolute_rect(arena, scroll_container).size(),
+            paintable_geometry::page_rect(arena, scroll_container).size(),
             sticky_box.size(),
         );
         let vertical = scroller.is_vertical;
@@ -510,12 +516,16 @@ impl SubjectMetrics {
         scroller_box: NodeSlotId,
         scroller: &ScrollerMetrics,
     ) -> Option<Self> {
+        // A geometry read can leave skipped contents laid out. Their subjects still count as empty boxes at the
+        // start of the outermost skipping box until the contents are shown.
+        let skipping_box = arena.outermost_box_skipping_contents_around(subject);
+        let subject = skipping_box.unwrap_or(subject);
         if !arena.paintable_row_is_populated(subject) {
             return None;
         }
         // NB: The border box is laid out where the scroll container's scrolled content is at its scroll origin, with
         //     transforms ignored and relative positioning accounted for, as the view progress timeline ranges ask.
-        let border_box = first_fragment_border_box_rect(arena, subject);
+        let border_box = page_first_fragment_border_box_rect(arena, subject);
         // NB: The box of an SVG element, a nested `<svg>` included, is laid out in the user space of the `<svg>` viewport
         //     around it.
         let is_svg_content = |slot| {
@@ -530,13 +540,18 @@ impl SubjectMetrics {
                 .node_kind_if_live(subject)
                 .is_some_and(crate::painting::node_painting::is_svg)
         {
-            crate::painting::client_rects::map_svg_rect_to_document(arena, subject, border_box)
+            crate::painting::client_rects::map_svg_rect_to_page(arena, subject, border_box.on_page())
         } else {
             border_box
-        };
+        }
+        .on_page();
         let vertical = scroller.is_vertical;
         let start = along(vertical, border_box.y, border_box.x);
-        let size = along(vertical, border_box.height, border_box.width);
+        let size = if skipping_box.is_some() {
+            0.0
+        } else {
+            along(vertical, border_box.height, border_box.width)
+        };
         // NB: Along a reversed axis, scrolling away from the scroll origin moves toward the physical start, so the
         //     subject is placed from the physical end of the scrollport, mirrored into the coordinates it starts in.
         let sticky = StickyAdjustments::measure(arena, subject, scroller_box, scroller, start, size);
@@ -1151,6 +1166,9 @@ pub struct TimelineCell {
     /// and clears this as it does, if script has asked for it yet. Each holder of the record keeps it alive, or the
     /// cells the record names where it has none.
     object_cell: Cell<Option<NonNull<c_void>>>,
+    /// Whether script sees the timeline as the timeline of its animations. The inactive timeline of a timeline name an
+    /// element scopes with no timeline of that name among its descendants stands in for one that has yet to attach.
+    exposed_to_script: Cell<bool>,
 }
 
 /// How a timeline came to have its current time.
@@ -1208,6 +1226,15 @@ impl TimelineCell {
     /// The host's `DOM::Document` the timeline is associated with.
     pub(crate) fn document(&self) -> NonNull<c_void> {
         self.borrow().document
+    }
+
+    /// Whether script sees the timeline as the timeline of its animations.
+    pub(crate) fn is_exposed_to_script(&self) -> bool {
+        self.exposed_to_script.get()
+    }
+
+    pub(crate) fn set_exposed_to_script(&self, exposed: bool) {
+        self.exposed_to_script.set(exposed);
     }
 
     pub(crate) fn associated_animations(&self) -> &RefCell<WeakAnimationSet> {
@@ -1617,6 +1644,7 @@ impl TimelineHandle {
             associated_animations: RefCell::default(),
             animations_needing_update: RefCell::default(),
             object_cell: Cell::new(None),
+            exposed_to_script: Cell::new(true),
         }))
     }
 

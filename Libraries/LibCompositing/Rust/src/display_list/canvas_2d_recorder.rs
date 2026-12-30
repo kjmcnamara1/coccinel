@@ -72,19 +72,20 @@ impl From<ColorSpace> for Web_Bindings_PredefinedColorSpace {
 /// The context of a canvas in the Compositor, and the stream that the commands of every canvas of WebContent share.
 /// In the product that is the CompositorTransport of Libraries/LibWeb/Bindings/Rust/src/canvas_2d/host.rs.
 pub trait Transport {
-    /// A Gfx::Font.
+    /// A `libgfx_rust::font::FontHandle`.
     type Font: ?Sized;
     /// A Gfx::DecodedImageFrame.
     type ImageFrame;
-    /// A Compositing::VideoFrameHold.
+    /// A `VideoFrameHold`.
     type VideoFrameHold: ?Sized;
 
     fn create_context(&self, size: IntSize, alpha: bool, will_read_frequently: bool, color_space: ColorSpace) -> bool;
     fn canvas_id(&self) -> Option<CanvasId>;
     fn destroy_context(&self);
 
-    /// Appends one record for the canvas of the context to the shared stream, and tells which canvas it reads, if any.
-    fn append_command(&self, record: &[u8], canvas_read: Option<CanvasId>);
+    /// Has `write` append one record for the canvas of the context to a tape of the shared stream, and tells which
+    /// canvas it reads, if any. `write` must not use the transport.
+    fn append_command(&self, canvas_read: Option<CanvasId>, write: impl FnOnce(&mut Vec<u8>));
     fn add_font(&self, font: &Self::Font) -> FontResourceId;
     fn add_image_frame(&self, frame: &Self::ImageFrame) -> ImageFrameResourceId;
     /// Keeps the held video frame until the Compositor has drawn the records that name it.
@@ -121,7 +122,6 @@ struct RecordedState {
 
 pub struct Recorder<T: Transport> {
     transport: T,
-    tape: TapeWriter,
     size: IntSize,
     state: RecordedState,
     saved_states: Vec<RecordedState>,
@@ -131,7 +131,6 @@ impl<T: Transport> Recorder<T> {
     pub fn new(transport: T) -> Self {
         Self {
             transport,
-            tape: TapeWriter::default(),
             size: IntSize::default(),
             state: RecordedState::default(),
             saved_states: Vec::new(),
@@ -194,9 +193,8 @@ impl<T: Transport> Recorder<T> {
     }
 
     fn record_reading_canvas(&mut self, canvas_read: Option<CanvasId>, write: impl FnOnce(&mut TapeWriter)) {
-        self.tape.clear();
-        write(&mut self.tape);
-        self.transport.append_command(self.tape.bytes(), canvas_read);
+        self.transport
+            .append_command(canvas_read, |tape| write(&mut TapeWriter::new(tape)));
     }
 
     fn canvas_rect(&self) -> FloatRect {
@@ -360,14 +358,14 @@ impl<T: Transport> Recorder<T> {
 
     pub fn save(&mut self) {
         self.saved_states.push(self.state);
-        self.record(TapeWriter::save);
+        self.record(|tape| tape.save());
     }
 
     pub fn restore(&mut self) {
         if let Some(state) = self.saved_states.pop() {
             self.state = state;
         }
-        self.record(TapeWriter::restore);
+        self.record(|tape| tape.restore());
     }
 
     pub fn clip_path(&mut self, path: &Path, winding_rule: WindingRule) {
@@ -378,7 +376,7 @@ impl<T: Transport> Recorder<T> {
     pub fn reset(&mut self) {
         self.state = RecordedState::default();
         self.saved_states.clear();
-        self.record(TapeWriter::reset);
+        self.record(|tape| tape.reset());
     }
 
     pub fn clear_canvas(&mut self, color: Color) {
@@ -436,17 +434,19 @@ mod tests {
 
         fn destroy_context(&self) {}
 
-        fn append_command(&self, record: &[u8], _: Option<CanvasId>) {
-            assert_eq!(validate_canvas_2d_tape(record), Ok(()));
+        fn append_command(&self, _: Option<CanvasId>, write: impl FnOnce(&mut Vec<u8>)) {
+            let mut record = Vec::new();
+            write(&mut record);
+            assert_eq!(validate_canvas_2d_tape(&record), Ok(()));
             let mut command_types = Vec::new();
-            for_each_command(record, |header, _, _| command_types.push(header.command_type));
+            for_each_command(&record, |header, _, _| command_types.push(header.command_type));
             assert_eq!(command_types.len(), 1, "a record is one command");
             self.events.borrow_mut().push(Event::Record(command_types[0]));
-            self.records.borrow_mut().push(record.to_vec());
             let mut pending_batch = self.pending_batch.get();
             pending_batch.command_count += 1;
             pending_batch.tape_size += record.len();
             self.pending_batch.set(pending_batch);
+            self.records.borrow_mut().push(record);
         }
 
         fn add_font(&self, font: &u64) -> FontResourceId {
@@ -515,8 +515,8 @@ mod tests {
             ]
         );
         let command = read_command::<Canvas2DDrawGlyphRuns>(&payload_of(&recorder.transport.records.borrow()[0]));
-        assert_eq!(command.translation, FloatPoint { x: 1.0, y: 2.0 });
-        assert_eq!(command.horizontal_scale, 0.5);
+        assert_eq!({ command.translation }, FloatPoint { x: 1.0, y: 2.0 });
+        assert_eq!({ command.horizontal_scale }, 0.5);
     }
 
     #[test]
@@ -551,8 +551,8 @@ mod tests {
         );
         let records = recorder.transport.records.borrow();
         let image = read_command::<Canvas2DDrawImageFrame>(&payload_of(&records[0]));
-        assert_eq!(image.frame_id, ImageFrameResourceId(9));
-        assert_eq!(image.scaling_mode, ScalingMode::BilinearMipmap);
+        assert_eq!({ image.frame_id }, ImageFrameResourceId(9));
+        assert_eq!({ image.scaling_mode }, ScalingMode::BilinearMipmap);
         let video = read_command::<Canvas2DDrawVideoFrame>(&payload_of(&records[1]));
         assert_eq!((video.video_sink_handle, video.generation), (11, 12));
     }
@@ -763,8 +763,8 @@ mod tests {
         );
         let payload = payload_of(&recorder.transport.records.borrow()[0]);
         let command = read_command::<Canvas2DPutPixels>(&payload);
-        assert_eq!(command.position, position);
-        assert_eq!(command.size, IntSize { width: 2, height: 2 });
+        assert_eq!({ command.position }, position);
+        assert_eq!({ command.size }, IntSize { width: 2, height: 2 });
         assert_eq!(command.color_space, ColorSpace::DisplayP3);
         let pixels = &payload[command.pixels.offset as usize..][..command.pixels.size as usize];
         assert_eq!(pixels, [(0..8).collect::<Vec<u8>>(), (12..20).collect()].concat());

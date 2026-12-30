@@ -14,7 +14,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{self as raw, ThrowCompletionOr, Trace, Vm};
+use libjs_rust::api::{self as raw, Gc, GcWeak, Realm, RecordedCell, ThrowCompletionOr, Trace, Vm};
 use libweb_rust::crypto::crypto::generate_random_uuid;
 
 use super::canvas_capture_media_stream_track::CanvasCaptureMediaStreamTrack;
@@ -22,10 +22,11 @@ use super::media_stream_constraints::{MediaTrackCapabilities, MediaTrackConstrai
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::{BrandedCallContext, StoredPromise, Value};
 use crate::dom::event::Event;
+use crate::html::html_canvas_element;
 
 unsafe extern "C" {
     fn web_track_media_create() -> *mut c_void;
@@ -76,8 +77,10 @@ impl DisplayCaptureSurface {
 #[derive(Trace)]
 pub(crate) struct MediaStreamTrack {
     event_target: CppEventTarget,
-    this: Cell<Option<AnyMediaStreamTrack>>,
+    this: RecordedCell<Option<AnyMediaStreamTrack>>,
     media: CppCell,
+    // The realm of the MediaDevices that the track's source is tied to, which can end or mute the track.
+    realm_of_source: RecordedCell<Option<Gc<Realm>>>,
 
     // [[Kind]]
     #[gc(untraced)]
@@ -120,9 +123,9 @@ impl Wrappable for MediaStreamTrack {
     }
 }
 
-impl GetTheParent for MediaStreamTrack {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
+impl EventListenerListChanged for MediaStreamTrack {
+    fn event_listener_list_changed(this: Ref<Self>) {
+        this.update_pending_activity();
     }
 }
 
@@ -145,9 +148,10 @@ impl MediaStreamTrack {
         // NB: TrackMedia holds [[Source]], which whoever makes the track gives it.
         Self {
             event_target: CppEventTarget::new(),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             // SAFETY: LibWeb returns a new, live TrackMedia.
             media: unsafe { CppCell::from_raw(web_track_media_create()) },
+            realm_of_source: RecordedCell::new(None),
 
             // [[Id]]: See MediaStream.id attribute for guidelines on how to generate such an identifier.
             id: generate_random_uuid(),
@@ -188,6 +192,14 @@ impl MediaStreamTrack {
         self.muted.get()
     }
 
+    pub(crate) fn label_value(&self) -> &Utf16String {
+        &self.label
+    }
+
+    pub(crate) fn enabled_value(&self) -> bool {
+        self.enabled.get()
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         self.ready_state.get() == MediaStreamTrackState::Live
     }
@@ -200,7 +212,7 @@ impl MediaStreamTrack {
         *self.settings.borrow_mut() = settings;
     }
 
-    pub(super) fn media(&self) -> &CppCell {
+    pub(crate) fn media(&self) -> &CppCell {
         &self.media
     }
 
@@ -217,10 +229,28 @@ impl MediaStreamTrack {
         }
     }
 
-    fn fire_event(&self, vm: &Vm, event_name: &str) {
-        let realm = vm.current_realm().expect("a track's event is fired in a realm");
+    /// Notes that the track's source is tied to the MediaDevices of the realm.
+    pub(super) fn source_was_tied_to(&self, realm: Gc<Realm>) {
+        self.realm_of_source.set(Some(realm));
+        self.update_pending_activity();
+    }
+
+    // NB: A page can wait for an event of a track that it no longer refers to. The source tells the track of a change
+    //     only while the track is there, so the track stays alive until the last event it can fire.
+    fn update_pending_activity(&self) {
+        let Some(realm) = self.realm_of_source.get() else {
+            return;
+        };
+        let waits_for_event = ["ended", "mute", "unmute"]
+            .into_iter()
+            .any(|event_name| self.event_target.has_event_listener(event_name));
         self.event_target
-            .dispatch_event(Event::create(realm, event_name, false, false, false));
+            .set_has_pending_activity(realm, self.is_live() && waits_for_event);
+    }
+
+    fn fire_event(&self, event_name: &str) {
+        self.event_target
+            .dispatch_event(Event::create(event_name, false, false, false));
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-kind
@@ -262,7 +292,7 @@ impl MediaStreamTrack {
     }
 
     /// https://w3c.github.io/mediacapture-main/#set-track-muted
-    pub(crate) fn set_muted(&self, vm: &Vm, muted: bool) {
+    pub(crate) fn set_muted(&self, muted: bool) {
         // 1. If track.[[Muted]] is already newState, then abort these steps.
         if self.muted.get() == muted {
             return;
@@ -277,7 +307,7 @@ impl MediaStreamTrack {
         let event_name = if muted { "mute" } else { "unmute" };
 
         // 4. Fire an event named eventName on track.
-        self.fire_event(vm, event_name);
+        self.fire_event(event_name);
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-readystate
@@ -355,6 +385,7 @@ impl MediaStreamTrack {
 
         // 4. Set track's [[ReadyState]] to "ended".
         self.ready_state.set(MediaStreamTrackState::Ended);
+        self.update_pending_activity();
 
         self.update_audio_silence_state();
         // SAFETY: The media is live.
@@ -363,7 +394,7 @@ impl MediaStreamTrack {
     }
 
     /// https://w3c.github.io/mediacapture-main/#track-ended
-    pub(crate) fn end(&self, vm: &Vm) {
+    pub(crate) fn end(&self) {
         // 1. If track's [[ReadyState]] has the value "ended" already, then abort these steps.
         if !self.is_live() {
             return;
@@ -375,7 +406,7 @@ impl MediaStreamTrack {
         self.stop_steps();
 
         // 4. Fire an event named ended at the object.
-        self.fire_event(vm, "ended");
+        self.fire_event("ended");
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-getcapabilities
@@ -390,7 +421,13 @@ impl MediaStreamTrack {
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-getsettings
     pub(crate) fn get_settings(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<MediaTrackSettings> {
-        Ok(self.settings.borrow().clone())
+        let mut settings = self.settings.borrow().clone();
+        if let Some(AnyMediaStreamTrack::CanvasCaptureMediaStreamTrack(track)) = self.this.get() {
+            let size = html_canvas_element::bitmap_size(&track.canvas_value());
+            settings.width = Some(size.width.unsigned_abs());
+            settings.height = Some(size.height.unsigned_abs());
+        }
+        Ok(settings)
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-applyconstraints
@@ -424,7 +461,7 @@ impl Deref for AnyMediaStreamTrack {
             Self::MediaStreamTrack(track) => track,
             Self::CanvasCaptureMediaStreamTrack(track) => {
                 let track: &CanvasCaptureMediaStreamTrack = track;
-                track.parent()
+                track
             }
         }
     }
@@ -459,12 +496,34 @@ impl AnyMediaStreamTrack {
     pub(super) fn initialize(self) {
         self.this.set(Some(self));
         match self {
-            Self::MediaStreamTrack(track) => self.event_target.set_owner(track),
+            Self::MediaStreamTrack(track) => {
+                self.event_target.set_owner(track);
+                self.event_target
+                    .set_event_listener_list_changed_steps::<MediaStreamTrack>();
+            }
             Self::CanvasCaptureMediaStreamTrack(track) => self.event_target.set_owner(track),
         }
         // SAFETY: The media and the track are live.
         unsafe { web_track_media_set_track(self.media.as_ptr(), self.as_abi()) };
         self.update_audio_silence_state();
+    }
+}
+
+pub(crate) struct WeakMediaStreamTrack(GcWeak<c_void>);
+
+impl WeakMediaStreamTrack {
+    pub(crate) fn new(vm: &Vm, track: AnyMediaStreamTrack) -> Self {
+        let cell = NonNull::new(track.as_abi()).expect("a track has a cell");
+        // SAFETY: The track is live.
+        Self(GcWeak::new(vm.heap(), unsafe { Gc::from_non_null(cell) }))
+    }
+
+    pub(crate) fn get(&self) -> Option<AnyMediaStreamTrack> {
+        let cell = self.0.get()?;
+        // SAFETY: A cell that the weak reference still has is live, and it is that of a track.
+        Some(AnyMediaStreamTrack::from_abi(unsafe {
+            InterfaceCell::from_raw(cell.as_ptr())
+        }))
     }
 }
 
@@ -519,7 +578,7 @@ pub extern "C" fn web_rust_media_stream_track_muted(track: &InterfaceCell) -> bo
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_media_stream_track_set_muted(track: &InterfaceCell, muted: bool) {
-    AnyMediaStreamTrack::from_abi(track).set_muted(Vm::of_this_thread(), muted);
+    AnyMediaStreamTrack::from_abi(track).set_muted(muted);
 }
 
 #[unsafe(no_mangle)]
@@ -529,7 +588,7 @@ pub extern "C" fn web_rust_media_stream_track_stop(track: &InterfaceCell) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_media_stream_track_end(track: &InterfaceCell) {
-    AnyMediaStreamTrack::from_abi(track).end(Vm::of_this_thread());
+    AnyMediaStreamTrack::from_abi(track).end();
 }
 
 /// The settings and capabilities of a track of a display that the user selected, whose frames are of the size given,

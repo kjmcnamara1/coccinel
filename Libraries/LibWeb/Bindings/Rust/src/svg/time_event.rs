@@ -9,7 +9,7 @@
 use core::cell::Cell;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::{RecordedCell, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
@@ -23,7 +23,7 @@ use crate::dom::event::{Event, EventInit};
 #[repr(C)]
 pub(crate) struct TimeEvent {
     event: Event,
-    view: Cell<Option<CppInterface>>,
+    view: RecordedCell<Option<CppInterface>>,
     detail: Cell<i32>,
 }
 
@@ -32,18 +32,18 @@ inherits_event!(TimeEvent, Event, event);
 impl Wrappable for TimeEvent {}
 
 impl TimeEvent {
-    /// A new trusted TimeEvent whose time stamp is the given one, for the implementation to fire.
+    /// A trusted TimeEvent with the creation time recorded when it was queued.
     pub(crate) fn create(
         vm: &Vm,
-        time_stamp: f64,
+        unsafe_creation_time: f64,
         r#type: &Utf16String,
         view: Option<CppInterface>,
         detail: i32,
     ) -> Ref<Self> {
-        let event = Event::new_at::<TimeEvent>(time_stamp, r#type, &EventInit::default());
+        let event = Event::new_at::<TimeEvent>(unsafe_creation_time, r#type, &EventInit::default());
         allocate(vm, |_| Self {
             event,
-            view: Cell::new(view),
+            view: RecordedCell::new(view),
             detail: Cell::new(detail),
         })
     }

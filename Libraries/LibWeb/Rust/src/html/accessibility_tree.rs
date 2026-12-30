@@ -14,7 +14,11 @@ use crate::css::css_pixels::CssPixelRect;
 use crate::css::serialize::display_to_string;
 use crate::css::style::PublishedBoxFacts;
 use crate::css::style_value::StyleValueData;
-use crate::dom::cssom_view::{document_and_host, document_element, forced_read, layout_node, principal_box};
+use crate::dom::cssom_view::{
+    document_and_host, document_element, forced_read, layout_node, principal_box, viewport_and_page_facts,
+    viewport_mapping_of,
+};
+use crate::dom::document::{UpdateLayoutReason, layout_is_known_stale, update_layout};
 use crate::dom::editability::is_editable_or_editing_host;
 use crate::dom::element::as_element;
 use crate::dom::element_core::{
@@ -24,7 +28,6 @@ use crate::dom::element_core::{
 };
 use crate::dom::entry_node::EntryNode;
 use crate::dom::event_listeners::has_event_listener_of_type_in;
-use crate::dom::hooks::{self, FocusStep, GeometryRead, GeometryReadFacts};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_directory::unique_id;
 use crate::dom::node_ref::NodeRef;
@@ -39,13 +42,16 @@ use crate::html::accessibility_data::{
     PRESSED_STATE_NOT_PRESSED, PRESSED_STATE_PRESSED, PackedTextGeometry, TextControlSelection, TextGeometry,
     TextStyle,
 };
-use crate::html::accessible_name::{ShouldComputeRole, accessible_description, accessible_name};
+use crate::html::accessible_name::{
+    TextSources, accessible_description, accessible_name, accessible_name_with_sources,
+};
 use crate::html::aria_attributes::has_global_aria_attribute;
 use crate::html::aria_role::{AriaRole, is_abstract_role, role_name, role_or_default};
 use crate::html::document_accessibility::{AccessibleText, DocumentAccessibility, GeometrySources, is_consumed};
 use crate::html::form_controls::is_actually_disabled;
 use crate::html::input_state::{INPUT_FACT_SELECTION_APPLIES, facts, type_state};
 use crate::html::microsyntaxes::{table_cell_column_span, table_cell_row_span};
+use crate::html::navigable_container::{content_navigable, node_navigable};
 use crate::html::presentational_hints::attribute;
 use crate::html::radio_button_group::{is_checked, is_indeterminate};
 use crate::html::text_control::{relevant_value, relevant_value_length, text_control_core, text_node};
@@ -57,9 +63,9 @@ use crate::layout::script_entries::{
 };
 use crate::layout::text_chunker::GraphemeSegmenter;
 use crate::painting::client_rects::{bounding_client_rect, can_compute_client_rects_without_visual_context_update};
-use crate::painting::paint_read::PaintRead;
+use crate::painting::paint_read::{GeometryRead as _, PaintRead};
 use crate::painting::paintable_data::SELECTION_STATE_FULL;
-use crate::painting::viewport_mapping::{ResolvedViewportMapping, ViewportSpace, resolved_viewport_mapping};
+use crate::painting::viewport_mapping::{ResolvedViewportMapping, ViewportSpace};
 use crate::render_state::DocumentHost;
 use crate::selection::core::get_selection;
 use crate::stage::MainThread;
@@ -167,8 +173,6 @@ struct TableModel {
 struct Build<'a, 'b> {
     main_thread: &'a mut MainThread<'b>,
     document: NodeRef,
-    /// The facts of the document as of its latest layout, once read.
-    facts: Option<GeometryReadFacts>,
     /// The mapping of the viewport of the document as of its latest layout, once made.
     viewport_mapping: Option<ResolvedViewportMapping>,
     /// OPTIMIZATION: Every cell and row of a table asks for the model of the table, and the rows of a table can hold
@@ -316,7 +320,7 @@ fn row_span(main_thread: &MainThread<'_>, cell: NodeRef) -> i32 {
 /// The offset in the mask of the password `password` that is at `offset` in the password. The mask has one mark for
 /// each grapheme cluster, see text_transform.rs, and an offset inside of a cluster is at the start of its mark, which
 /// is where the caret is painted.
-fn password_mask_offset(password: &[u16], offset: usize) -> usize {
+pub(crate) fn password_mask_offset(password: &[u16], offset: usize) -> usize {
     let segmenter = GraphemeSegmenter::new(password);
     let mut mask_offset = 0;
     let mut boundary = 0;
@@ -379,7 +383,6 @@ impl<'a, 'b> Build<'a, 'b> {
         Self {
             main_thread,
             document,
-            facts: None,
             viewport_mapping: None,
             table_models: HashMap::new(),
         }
@@ -389,19 +392,14 @@ impl<'a, 'b> Build<'a, 'b> {
     ///     out of date, and the checks of the next node read it. Only layout known to be stale is updated, as asking
     ///     per node must stay cheap on a large tree.
     fn update_layout_if_known_stale(&mut self) {
-        if hooks::update_known_stale_layout(self.main_thread, self.document) {
-            self.facts = None;
+        if layout_is_known_stale(self.document) {
+            update_layout(
+                self.main_thread,
+                self.document,
+                UpdateLayoutReason::InspectAccessibilityTree,
+            );
             self.viewport_mapping = None;
         }
-    }
-
-    fn facts(&mut self) -> GeometryReadFacts {
-        if let Some(facts) = self.facts {
-            return facts;
-        }
-        let facts = hooks::prepare_geometry_read(self.main_thread, self.document, GeometryRead::DocumentState);
-        self.facts = Some(facts);
-        facts
     }
 
     fn host(&self) -> Option<&'static DocumentHost> {
@@ -412,14 +410,9 @@ impl<'a, 'b> Build<'a, 'b> {
         if self.viewport_mapping.is_some() {
             return;
         }
-        let facts = self.facts();
-        let mapping = match self.host() {
-            Some(host) if facts.is_rendered => {
-                let read = host.begun_read_of_script_call(forced_read());
-                resolved_viewport_mapping(self.main_thread, host, read, facts.device_pixels_per_css_pixel as f32)
-            }
-            _ => ResolvedViewportMapping::unmapped(),
-        };
+        let mapping = self.host().map_or_else(ResolvedViewportMapping::unmapped, |host| {
+            viewport_mapping_of(self.main_thread, host, self.document)
+        });
         self.viewport_mapping = Some(mapping);
     }
 
@@ -589,9 +582,7 @@ impl<'a, 'b> Build<'a, 'b> {
         //     (AXNodeObject::NativeRoleIgnoringAria() gives a frame Role::kIframe) expose it: the node the child
         //     document hangs off once the tree descends into iframes, and until then, the one that carries the focus
         //     when it moves into the iframe. An object or embed element showing anything but a document stays out.
-        if element.class_id().is_a(NodeClassId::NavigableContainer)
-            && hooks::focus_step(self.main_thread, element, FocusStep::ContentNavigableActiveDocument).0
-        {
+        if element.class_id().is_a(NodeClassId::NavigableContainer) && content_navigable(element).is_some() {
             return true;
         }
 
@@ -630,6 +621,14 @@ impl<'a, 'b> Build<'a, 'b> {
         if !self.can_expose_children(node) {
             return;
         }
+        // https://drafts.csswg.org/css-contain-2/#valdef-content-visibility-hidden
+        // The skipped contents of a content-visibility: hidden element are not accessible, as with display: none. Those
+        // of a content-visibility: auto element stay accessible.
+        if node.is_element()
+            && crate::dom::element_visibility::skips_contents_for_content_visibility_hidden(self.main_thread, node)
+        {
+            return;
+        }
         let start = stack.len();
         let mut children_from = node;
         let mut assigned_nodes = 0;
@@ -654,8 +653,17 @@ impl<'a, 'b> Build<'a, 'b> {
                 }
             }
         } else {
+            // NB: The children of a host whose user agent shadow tree stays out are slotted in it, where a slot may skip
+            //     its contents, as that of a closed details element does.
+            let has_internal_shadow_root = children_from == node && node.shadow_root().is_some();
             for child in children_from.children() {
-                if !elements_only || child.is_element() {
+                if (!elements_only || child.is_element())
+                    && !(has_internal_shadow_root
+                        && crate::dom::element_visibility::is_in_content_visibility_hidden_skipped_contents(
+                            self.main_thread,
+                            child,
+                        ))
+                {
                     stack.push(child);
                 }
             }
@@ -801,16 +809,31 @@ struct TextRow {
     slot: NodeSlotId,
 }
 
+/// The box whose rect stands in for that of `slot`, a box or text in contents that an element with
+/// content-visibility: auto skips. Those are exposed, but have no layout of their own.
+fn box_skipping_unlaid_contents_around(host: &DocumentHost, slot: NodeSlotId) -> Option<NodeSlotId> {
+    host.read_rows(forced_read(), false, |rows| {
+        let nearest_laid_out = core::iter::successors(Some(slot), |&slot| {
+            rows.node(slot)
+                .map(|row| row.parent)
+                .filter(|parent| !parent.is_invalid())
+        })
+        .find(|&slot| rows.paintable_row_is_populated(slot))?;
+        (nearest_laid_out != slot && rows.node(nearest_laid_out)?.skips_contents).then_some(nearest_laid_out)
+    })
+}
+
 impl Build<'_, '_> {
     /// The rect that getBoundingClientRect() answers for `element`, read from the layout as it is.
     fn bounding_client_rect(&mut self, element: NodeRef) -> CssPixelRect {
-        if !self.facts().has_navigable {
+        if node_navigable(self.document).is_none() {
             return CssPixelRect::default();
         }
         self.ensure_viewport_mapping();
         let Some((host, slot)) = self.row_of(element) else {
             return CssPixelRect::default();
         };
+        let slot = box_skipping_unlaid_contents_around(host, slot).unwrap_or(slot);
         let Some(viewport_mapping) = self.viewport_mapping.as_ref() else {
             return CssPixelRect::default();
         };
@@ -877,9 +900,17 @@ impl Build<'_, '_> {
     /// AccessibilityRenderObject::boundingBoxRect takes RenderText::absoluteQuads; LocalAccessible::ParentRelativeBounds
     /// unions the text frame's in-flow rects). None when the text renders no fragment.
     fn text_bounding_client_rect(&mut self, row: &TextRow) -> Option<CssPixelRect> {
+        if let Some(skipping_box) = box_skipping_unlaid_contents_around(row.host, row.slot) {
+            self.ensure_viewport_mapping();
+            let viewport_mapping = self.viewport_mapping.as_ref()?;
+            return Some(row.host.read_rows(forced_read(), false, |rows| {
+                bounding_client_rect(rows, skipping_box, &viewport_mapping.mapping())
+            }));
+        }
+
         // NB: The same test as getClientRects() of a range makes for a text node, see cssom_view.rs, for a row.
-        let facts = self.facts();
-        let can_skip_visual_context_update = facts.has_layout_root
+        let facts = viewport_and_page_facts(self.document);
+        let can_skip_visual_context_update = self.document.cpp_flags().has_layout_box()
             && row.host.paint_preparation().visual_contexts_need_update.get()
             && row.host.read_rows(forced_read(), false, |rows| {
                 can_compute_client_rects_without_visual_context_update(
@@ -952,10 +983,11 @@ impl Build<'_, '_> {
                 //     closed. So, membership isn't checked again here.
                 push_ascii(&mut out, r#"{"type":"element","name":"#);
                 let role = role_or_default(self.main_thread, node);
-                let (name, name_used_title) = accessible_name(self.main_thread, node, ShouldComputeRole::Yes);
+                let (name, name_used_title) = accessible_name(self.main_thread, node);
                 push_json_string(&mut out, units_iter(name.as_units()));
                 push_ascii(&mut out, r#","description":"#);
-                let description = accessible_description(self.main_thread, node, name_used_title);
+                let description =
+                    accessible_description(self.main_thread, node, name_used_title, &mut TextSources::default());
                 push_json_string(&mut out, units_iter(description.as_units()));
                 push_ascii(&mut out, r#","role":"#);
                 let role = match role {
@@ -1342,7 +1374,7 @@ impl Build<'_, '_> {
                 caret.rect,
                 ViewportSpace::LayoutViewport,
             );
-            Some((caret.rect, AccessibilityRect::of(viewport_rect)))
+            Some((caret.rect.on_page(), AccessibilityRect::of(viewport_rect)))
         })
     }
 
@@ -1711,9 +1743,10 @@ impl Build<'_, '_> {
         let text = kept
             .and_then(|kept| kept.text(self.main_thread, element))
             .unwrap_or_else(|| {
-                let text = accessible_text(self.main_thread, element);
+                let mut sources = TextSources::default();
+                let text = accessible_text(self.main_thread, element, &mut sources);
                 if let Some(kept) = kept {
-                    kept.keep_text(self.main_thread, element, text.clone());
+                    kept.keep_text(self.main_thread, element, text.clone(), sources);
                 }
                 text
             });
@@ -2140,8 +2173,12 @@ impl Build<'_, '_> {
     }
 }
 
-/// The name and description that the accessibility tree reports for `element`.
-pub(crate) fn accessible_text(main_thread: &mut MainThread<'_>, element: NodeRef) -> AccessibleText {
+/// The name and description that the accessibility tree reports for `element`. Notes in `sources` what they depend on.
+pub(crate) fn accessible_text(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    sources: &mut TextSources,
+) -> AccessibleText {
     let mut name_used_title = false;
     let name = match element.class_id() {
         // NB: aria-label and aria-labelledby win over an option's own label/text, and accessible_name() resolves them
@@ -2152,7 +2189,7 @@ pub(crate) fn accessible_text(main_thread: &mut MainThread<'_>, element: NodeRef
                 || has_attribute(main_thread, element, ak::fly_string_raw!("aria-labelledby"))
             {
                 let name;
-                (name, name_used_title) = accessible_name(main_thread, element, ShouldComputeRole::Yes);
+                (name, name_used_title) = accessible_name_with_sources(main_thread, element, sources);
                 name
             } else {
                 let label = option::label(main_thread, element);
@@ -2169,7 +2206,7 @@ pub(crate) fn accessible_text(main_thread: &mut MainThread<'_>, element: NodeRef
         }
         _ => {
             let name;
-            (name, name_used_title) = accessible_name(main_thread, element, ShouldComputeRole::Yes);
+            (name, name_used_title) = accessible_name_with_sources(main_thread, element, sources);
             name
         }
     };
@@ -2182,7 +2219,7 @@ pub(crate) fn accessible_text(main_thread: &mut MainThread<'_>, element: NodeRef
             ak::Utf16String::from_utf16(stripped)
         }
     };
-    let description = accessible_description(main_thread, element, name_used_title);
+    let description = accessible_description(main_thread, element, name_used_title, sources);
     AccessibleText { name, description }
 }
 

@@ -24,14 +24,13 @@
 //!
 //! The collections themselves are cells of the Rust bindings, which the caller keeps alive.
 
-use crate::dom::entry_node::EntryCollection;
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::marker::PhantomPinned;
 use core::mem::offset_of;
-use core::ops::ControlFlow;
+use core::ops::{ControlFlow, Range};
 use core::ptr::NonNull;
 
 use std::collections::HashMap;
@@ -43,6 +42,7 @@ use libgc_api::Trace;
 use libgc_api::Visitor;
 use libgc_api::WeakImpl;
 use libgc_api::member::store_member;
+use libgc_api::visitor::EdgeStores;
 use libwebcommon_rust::infra::strings::split_on_ascii_whitespace;
 
 use super::child_index::element_children_stamp;
@@ -54,6 +54,7 @@ use super::node_class::NodeClassId;
 use super::node_core::COLLECTION_ATTRIBUTE_TYPE_COUNT;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_core::NodeMember;
+use super::node_object_hooks;
 use super::node_ref::NodeRef;
 use super::rare_extras::ensure_rare_extras;
 use super::rare_extras::rare_extras;
@@ -358,6 +359,13 @@ unsafe impl Trace for CollectionCore {
                 unsafe { visitor.visit_owned_member(node) };
             }
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: new_static() fills the list of a static collection before it is in a cell. Other collections do not
+        //         keep the nodes of theirs alive.
+        let list = unsafe { EdgeStores::assume_immutable() };
+        EdgeStores::of_parts([EdgeStores::of_field(|core: &Self| &core.root), list])
     }
 }
 
@@ -974,6 +982,29 @@ pub(crate) fn item(main_thread: &mut MainThread<'_>, collection: &Collection, in
     walk_to_item(main_thread, collection, index)
 }
 
+/// The first of the indices at which the collection has `node`, if there is one.
+pub(crate) fn index_of(
+    main_thread: &mut MainThread<'_>,
+    collection: &Collection,
+    node: NodeRef,
+    indices: Range<u32>,
+) -> Option<u32> {
+    let core = &collection.core;
+    if core.validate(main_thread)
+        && let Some(list) = core.list()
+    {
+        let (start, end) = (indices.start as usize, list.len().min(indices.end as usize));
+        let offset = list
+            .get(start..end)?
+            .iter()
+            .position(|member| member.get() == Some(node.pointer()))?;
+        return Some(indices.start + offset as u32);
+    }
+    indices
+        .into_iter()
+        .find(|index| item(main_thread, collection, *index) == Some(node))
+}
+
 /// The first node after `node` in the scope of `core` of the type of node the collection represents, or none.
 #[inline(always)]
 fn next_of_type(core: &CollectionCore, node: NodeRef) -> Option<NodeRef> {
@@ -1296,21 +1327,6 @@ pub(crate) fn named_item(
     })
 }
 
-/// The number of nodes `collection` represents.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_collection_length(collection: EntryCollection<'_>) -> u32 {
-    let (mut main_thread, collection) = collection.enter();
-    length(&mut main_thread, collection.collection())
-}
-
-/// The node at `index` among the nodes `collection` represents, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_collection_item(collection: EntryCollection<'_>, index: u32) -> *const NodeCell {
-    let (mut main_thread, collection) = collection.enter();
-    item(&mut main_thread, collection.collection(), index)
-        .map_or(core::ptr::null(), |node| node.cell() as *const NodeCell)
-}
-
 /// Whether `collection` remembers nodes or their number at the current versions, for tests.
 pub fn has_valid_cache(on_main_thread: impl crate::stage::OnMainThread, collection: &Collection) -> bool {
     let main_thread = MainThread::of(on_main_thread);
@@ -1462,8 +1478,20 @@ pub(crate) fn cached_collection(
     root: NodeRef,
     filter: CollectionFilter,
 ) -> NonNull<CollectionCell> {
-    cached_collection_made_by(main_thread, root, filter, |main_thread| {
-        hooks::create_collection(main_thread, root, filter.scope_of_cached_collection(), filter)
+    cached_collection_made_by(main_thread, root, filter, || {
+        create_collection(
+            root,
+            CollectionRecipe {
+                scope: filter.scope_of_cached_collection(),
+                filter,
+                flags: if filter == CollectionFilter::LabelsOfElement {
+                    COLLECTION_OF_NODES
+                } else {
+                    0
+                },
+                names: CollectionNames::default(),
+            },
+        )
     })
 }
 
@@ -1474,7 +1502,7 @@ pub(crate) fn cached_collection_made_by(
     main_thread: &mut MainThread<'_>,
     root: NodeRef,
     filter: CollectionFilter,
-    make: impl FnOnce(&mut MainThread<'_>) -> NonNull<CollectionCell>,
+    make: impl FnOnce() -> NonNull<CollectionCell>,
 ) -> NonNull<CollectionCell> {
     if let Some(collection) = rare_extras(root).and_then(|extras| extras.collections.find(filter)) {
         return collection;
@@ -1488,13 +1516,18 @@ fn make_cached_collection(
     main_thread: &mut MainThread<'_>,
     root: NodeRef,
     filter: CollectionFilter,
-    make: impl FnOnce(&mut MainThread<'_>) -> NonNull<CollectionCell>,
+    make: impl FnOnce() -> NonNull<CollectionCell>,
 ) -> NonNull<CollectionCell> {
-    let collection = make(main_thread);
+    let collection = make();
     ensure_rare_extras(main_thread, root)
         .collections
         .push(filter, collection);
     collection
+}
+
+/// A new collection that is rooted at `root`, which the bindings make. Allocates.
+fn create_collection(root: NodeRef, recipe: CollectionRecipe) -> NonNull<CollectionCell> {
+    (node_object_hooks::hooks().create_collection)(root.cell(), recipe)
 }
 
 /// What a new collection is made with, which the Rust bindings, which make the collection objects, are given.
@@ -1533,12 +1566,11 @@ pub enum ChildCollection {
     Children,
 }
 
-/// The collection `which` of `node`, which its rare data keeps, and which `make` makes the first time.
+/// The collection `which` of `node`, which its rare data keeps, and which this makes the first time.
 pub(crate) fn child_collection(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
     which: ChildCollection,
-    make: impl FnOnce(CollectionRecipe) -> NonNull<CollectionCell>,
 ) -> NonNull<CollectionCell> {
     let (offset, flags) = match which {
         ChildCollection::ChildNodes => (RARE_DATA_CHILD_NODES_OFFSET, COLLECTION_OF_NODES),
@@ -1549,12 +1581,13 @@ pub(crate) fn child_collection(
     {
         return collection.cast();
     }
-    let collection = make(CollectionRecipe {
+    let recipe = CollectionRecipe {
         scope: CollectionScope::Children,
         filter: CollectionFilter::All,
         flags,
         names: CollectionNames::default(),
-    });
+    };
+    let collection = create_collection(node, recipe);
     if node.rare_data().is_null() {
         hooks::ensure_rare_data(main_thread, node);
     }
@@ -1587,7 +1620,6 @@ pub(crate) fn elements_by_tag_name(
     main_thread: &mut MainThread<'_>,
     root: NodeRef,
     qualified_name: Utf16FlyString,
-    make: impl FnOnce(CollectionRecipe) -> NonNull<CollectionCell>,
 ) -> NonNull<CollectionCell> {
     // https://dom.spec.whatwg.org/#concept-getelementsbytagname
     // When invoked with the same argument, and as long as root’s node document’s type has not changed, the same
@@ -1612,7 +1644,7 @@ pub(crate) fn elements_by_tag_name(
             collections.sweep_size.set(map.len().saturating_mul(2).max(8));
         }
     }
-    let collection = make(elements_by_tag_name_recipe(&qualified_name, for_html_document));
+    let collection = create_collection(root, elements_by_tag_name_recipe(&qualified_name, for_html_document));
     // SAFETY: The collection is the start of a live cell, and this runs on the main thread.
     let weak = unsafe { WeakImpl::for_cell(collection.cast()) };
     collections.map.borrow_mut().insert(

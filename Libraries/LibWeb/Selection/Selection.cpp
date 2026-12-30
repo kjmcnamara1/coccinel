@@ -32,7 +32,6 @@ void* web_selection_focus_node(Selection const*);
 u32 web_selection_focus_offset(Selection const*);
 bool web_selection_is_collapsed(Selection const*);
 void web_selection_collapse(Selection*, void* node, u32 offset);
-bool web_selection_contains_node(Selection const*, void* node, bool allow_partial_containment);
 u8 web_selection_focus_affinity(Selection const*);
 
 // Defined in Bindings/Rust/src/page/find_in_page.rs.
@@ -91,11 +90,11 @@ void RustSelectionHooks::selection_range_changed(DOM::Node* document_node, DOM::
 
     // https://developer.mozilla.org/en-US/docs/Web/API/Selection#behavior_of_selection_api_in_terms_of_editing_host_focus_changes
     // AD-HOC: Focus editing host if the previous selection was outside of it. There seems to be no spec for this.
-    if (range && range->start_container()->is_editable_or_editing_host()) {
-        GC::Ref new_editing_host = *range->start_container()->editing_host();
-        if (document.focused_area() != new_editing_host) {
+    if (range) {
+        auto* new_editing_host = const_cast<DOM::Node*>(DOM::RustFFI::rust_dom_editing_host(range->start_container().ptr()));
+        if (new_editing_host && document.focused_area().ptr() != new_editing_host) {
             // FIXME: Determine and propagate the right focus trigger.
-            DOM::RustFFI::rust_html_run_focusing_steps(new_editing_host.ptr(), nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
+            DOM::RustFFI::rust_html_run_focusing_steps(new_editing_host, nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
         }
     }
 }
@@ -108,12 +107,6 @@ void RustSelectionHooks::selection_moved_by_user(DOM::Node* document_node, bool 
     document.set_cursor_position_needs_repaint();
     if (auto selection = document.selection_object())
         selection->scroll_focus_into_view();
-}
-
-i32 RustSelectionHooks::window_inner_height(DOM::Node* document_node)
-{
-    auto window = as<DOM::Document>(*document_node).window();
-    return window ? window->inner_height() : 0;
 }
 
 // https://w3c.github.io/selection-api/#dom-selection-modify
@@ -129,7 +122,6 @@ GC::Ptr<DOM::Node> Selection::focus_node() const { return node_from_abi(web_sele
 unsigned Selection::focus_offset() const { return web_selection_focus_offset(this); }
 bool Selection::is_collapsed() const { return web_selection_is_collapsed(this); }
 void Selection::collapse(DOM::Node& node, unsigned offset) { web_selection_collapse(this, to_abi(node), offset); }
-bool Selection::contains_node(GC::Ref<DOM::Node> node, bool allow_partial_containment) const { return web_selection_contains_node(this, to_abi(*node), allow_partial_containment); }
 GC::Ptr<DOM::Range> Selection::range() const { return range_from_abi(web_selection_range(this)); }
 GC::Ref<DOM::Document> Selection::document() const { return document_from_abi(web_selection_document(this)); }
 TextAffinity Selection::focus_affinity() const { return static_cast<TextAffinity>(web_selection_focus_affinity(this)); }

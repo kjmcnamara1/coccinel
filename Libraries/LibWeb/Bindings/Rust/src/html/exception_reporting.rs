@@ -20,7 +20,7 @@ use libjs_rust::api::{
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, current_high_resolution_time};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{
     is_dedicated_worker_global_scope, window_from_global_object, worker_global_scope_from_global_object,
 };
@@ -60,15 +60,8 @@ pub(crate) struct ErrorInformation {
 }
 
 impl ErrorInformation {
-    /// A new trusted ErrorEvent in the realm, of the type, whose additional attributes are initialized according to
-    /// the error information.
-    pub(crate) fn create_error_event(
-        &self,
-        vm: &Vm,
-        realm: Gc<Realm>,
-        r#type: &str,
-        cancelable: bool,
-    ) -> Ref<ErrorEvent> {
+    /// A trusted ErrorEvent of the given type, initialized with the error information.
+    pub(crate) fn create_error_event(&self, vm: &Vm, r#type: &str, cancelable: bool) -> Ref<ErrorEvent> {
         let event_init = ErrorEventInit {
             parent: EventInit {
                 bubbles: false,
@@ -81,12 +74,7 @@ impl ErrorInformation {
             colno: self.colno,
             error: Some(self.error),
         };
-        ErrorEvent::create(
-            vm,
-            current_high_resolution_time(realm),
-            &Utf16String::from_utf8(r#type),
-            event_init,
-        )
+        ErrorEvent::create(vm, &Utf16String::from_utf8(r#type), event_init)
     }
 }
 
@@ -337,6 +325,24 @@ pub(crate) fn report_exception_at(
     );
 }
 
+/// Whether the code that the exception comes from has muted errors, or None if nothing tells what code that is. An
+/// exception comes from the code that threw it, or, if nothing threw it (see reportError()), the code that created it.
+fn code_of_exception_has_muted_errors(vm: &Vm, exception: Value) -> Option<bool> {
+    if let Some(throw_site) = vm.throw_site_of(exception) {
+        return Some(throw_site.code.has_muted_errors());
+    }
+    if !exception.is_object() {
+        return None;
+    }
+    exception
+        .as_object()
+        .error_data()?
+        .script_visible_traceback()
+        .iter()
+        .find_map(|frame| frame.cached_source_range.as_ref())
+        .map(|source_range| source_range.code.has_muted_errors())
+}
+
 /// Whether reporting an exception sets errorInfo[error] to null.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OmitError {
@@ -363,6 +369,9 @@ pub(crate) fn report_an_exception(
     // 1. Let notHandled be true.
     let mut not_handled = true;
 
+    // NB: Extracting the error information forgets where the exception was thrown.
+    let code_has_muted_errors = code_of_exception_has_muted_errors(vm, exception);
+
     // 2. Let errorInfo be the result of extracting error information from exception.
     // NB: An exception from a dedicated worker stays in the worker, so its Worker object's relevant global object
     //     reports it with the information the worker sent along with it.
@@ -385,10 +394,13 @@ pub(crate) fn report_an_exception(
     }
 
     let mut extension_parse_error = false;
+    let mut muted_errors = code_has_muted_errors;
     if let Some(script) = script {
         // NB: A parse error is created before its script runs, so take its location from the script.
         let state = javascript_state_of(script);
         if !state.parse_error().is_null() && state.parse_error().to_raw() == exception.to_raw() {
+            // NB: The frames of a parse error are those of the code that added the script.
+            muted_errors = None;
             error_info.filename = script_filename(script);
             if let Some((line, column)) = state.parse_error_position() {
                 extension_parse_error =
@@ -397,19 +409,22 @@ pub(crate) fn report_an_exception(
                 error_info.colno = column;
             }
         }
-        // SAFETY: The script is live.
-        let muted_errors = unsafe { web_html_script_has_muted_errors(script.as_ptr()) };
-
-        // 4. If script is a classic script and script's muted errors is true, then set errorInfo[error] to null,
-        //    errorInfo[message] to "Script error.", errorInfo[filename] to the empty string, errorInfo[lineno] to
-        //    0, and errorInfo[colno] to 0.
-        if muted_errors {
-            error_info.error = StoredValue::NULL;
-            error_info.message = Utf16String::from_utf8("Script error.");
-            error_info.filename = Utf16String::default();
-            error_info.lineno = 0;
-            error_info.colno = 0;
+        if muted_errors.is_none() {
+            // SAFETY: The script is live.
+            muted_errors = Some(unsafe { web_html_script_has_muted_errors(script.as_ptr()) });
         }
+    }
+
+    // 4. If script is a classic script and script's muted errors is true, then set errorInfo[error] to null,
+    //    errorInfo[message] to "Script error.", errorInfo[filename] to the empty string, errorInfo[lineno] to
+    //    0, and errorInfo[colno] to 0.
+    // NB: The script whose muted errors counts is the one that the exception comes from, if that is known.
+    if muted_errors == Some(true) {
+        error_info.error = StoredValue::NULL;
+        error_info.message = Utf16String::from_utf8("Script error.");
+        error_info.filename = Utf16String::default();
+        error_info.lineno = 0;
+        error_info.colno = 0;
     }
 
     // 5. If omitError is true, then set errorInfo[error] to null.
@@ -436,7 +451,7 @@ pub(crate) fn report_an_exception(
         // 2. If global implements EventTarget, then set notHandled to the result of firing an event named
         //    error at global, using ErrorEvent, with the cancelable attribute initialized to true, and
         //    additional attributes initialized according to errorInfo.
-        let event = error_info.create_error_event(vm, realm, "error", true);
+        let event = error_info.create_error_event(vm, "error", true);
         // NB: The global is that of the realm of the script whose exception this is, and the event is dispatched only
         //     to the listeners of the wrapper world of that realm: script of another world must not see what that
         //     script threw, nor where.
@@ -562,7 +577,7 @@ pub unsafe extern "C" fn web_html_fire_worker_error_event(
 
     // 2. Set notHandled to the result of firing an event named error at workerObject, using ErrorEvent, with the
     //    cancelable attribute initialized to true, and additional attributes initialized according to errorInfo.
-    let event = error_info.create_error_event(vm, realm, "error", true);
+    let event = error_info.create_error_event(vm, "error", true);
     // SAFETY: The caller passes the live EventTarget of the Worker object.
     let not_handled = unsafe { CppEventTarget::from_raw(worker) }.dispatch_event(event);
 
@@ -580,17 +595,4 @@ pub unsafe extern "C" fn web_html_fire_worker_error_event(
             None,
         );
     }
-}
-
-/// The file name, line number and column number of the innermost stack frame of the running script that has a source
-/// location, for C++, which takes over the file name. Returns false if no script with a source location runs.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_innermost_source_location(filename: &mut usize, line: &mut u32, column: &mut u32) -> bool {
-    let Some(source_range) = Vm::of_this_thread().innermost_source_range() else {
-        return false;
-    };
-    *filename = source_range.filename().clone().into_raw();
-    *line = source_range.start.line;
-    *column = source_range.start.column;
-    true
 }

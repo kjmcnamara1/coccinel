@@ -15,25 +15,18 @@ use std::collections::VecDeque;
 use libjs_rust::api::{GcRefCell, Trace, Value, Vm};
 use libweb_rust::dom::fullscreen::{self, FullscreenRequestType};
 use libweb_rust::dom::node::NodeCell;
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
 use super::page_client::FullscreenClientRequest;
-use super::state::{PageState, PageStateRef, document_from, document_of};
+use super::state::{PageState, PageStateRef};
 use crate::bindings::Exception;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::promise::{deferred_invoke, promise_from_abi};
 use crate::bindings::world::{StoredPromise, on_main_thread};
-use crate::dom::document::CppDocument;
+use crate::dom::document::{CppDocument, document_from, document_of};
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
-
-/// Laid out as HTML::CrossProcessId.
-#[repr(C)]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct CrossProcessId {
-    pub(crate) namespace_id: u64,
-    pub(crate) local_id: u64,
-}
 
 unsafe extern "C" {
     /// Writes the ID of the navigable of the document, if another process holds the container of that.
@@ -507,8 +500,7 @@ pub extern "C" fn web_page_exit_fullscreen(
 }
 
 /// Runs the steps of exiting fullscreen that run in parallel, for the document, without a promise.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_run_remaining_exit_fullscreen_steps(document: &NodeCell, resize: bool) {
+pub(super) fn run_remaining_exit_fullscreen_steps(document: &NodeCell, resize: bool) {
     let vm = Vm::of_this_thread();
     enqueue_exit(vm, document_of(vm, document), resize, None, None);
 }

@@ -9,23 +9,26 @@
 //! values as `i32`), runs no code, and returns what its `HelperResult` says, in 64 bits: the empty value where it
 //! declines, having done nothing observable.
 
-use crate::layout::cell::CellHeader;
 use crate::layout_forward::RawNativeFunctionPointer;
 use ak::Utf16String;
 use libjs_abi::Builtin;
+use libjs_abi::helper_call::NO_COLLECTION;
 use libjs_jit::ir::DateGetter;
 use libjs_jit::snapshot::{HelperCall, HelperOperand, HelperResult, Intrinsic};
 use libjs_jit::snapshot::{RegExpFlag, TemporalField};
 use libjs_runtime_macros::{jit_abi, jit_function_address, jit_function_signature};
 
-use crate::bytecode::property_access::{keyed_cache_applies, keyed_cache_property_value};
+use crate::bytecode::property_access::keyed_cache_property_value;
 use crate::gc::class::{Extends, GcCell};
 use crate::interpreter::slow_paths::property_access::try_get_indexed_element_without_lookup;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::function_object::NativeFunction;
 use crate::layout::object::{Object, TypedArrayBase};
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{can_be_held_weakly, preserve_identity_of_value_held_weakly};
+use crate::runtime::abstract_operations::{
+    can_be_held_weakly, clamp_relative_index, preserve_identity_of_value_held_weakly,
+};
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::Order;
 use crate::runtime::array_buffer::{ArrayBuffer, ElementType, Shared, construct_array_buffer_of_length};
@@ -51,7 +54,7 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::function_prototype::FunctionPrototype;
 use crate::runtime::function_prototype::source_text_of_function;
 use crate::runtime::global_object::GlobalObject;
-use crate::runtime::iterator::create_iterator_result_object;
+use crate::runtime::iterator::create_iterator_result_of_step;
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
 use crate::runtime::map::Map;
 use crate::runtime::map_constructor::MapConstructor;
@@ -88,7 +91,6 @@ use crate::runtime::symbol_constructor::SymbolConstructor;
 use crate::runtime::symbol_prototype::SymbolPrototype;
 use crate::runtime::temporal::duration::Duration;
 use crate::runtime::temporal::instant::{Instant, epoch_milliseconds};
-use crate::runtime::temporal::iso_records::Time;
 use crate::runtime::temporal::plain_date_time::PlainDateTime;
 use crate::runtime::temporal::plain_time::PlainTime;
 use crate::runtime::temporal::zoned_date_time::ZonedDateTime;
@@ -101,7 +103,7 @@ use crate::runtime::typed_array::{
     typed_array_length_fits,
 };
 use crate::runtime::typed_array_prototype::{
-    clamped_relative_index, fill_typed_array, set_typed_array_without_running_code, subarray_without_running_code,
+    fill_typed_array, set_typed_array_without_running_code, subarray_without_running_code,
     typed_array_byte_length_value, typed_array_byte_offset_value, typed_array_to_string_tag_value,
 };
 use crate::runtime::value_conversions::{NumericOperationError, to_integer_or_infinity};
@@ -159,8 +161,8 @@ macro_rules! jit_intrinsics {
         }
 
         /// The intrinsic the compiler knows a constructor as, if any.
-        pub(super) fn constructor_intrinsic(cell: Gc<CellHeader>) -> Option<Intrinsic> {
-            $($(if cell.downcast::<$constructor>().is_some() {
+        pub(super) fn constructor_intrinsic(function: Gc<NativeFunction>) -> Option<Intrinsic> {
+            $($(if function.downcast::<$constructor>().is_some() {
                 return Some(Intrinsic::$variant);
             })?)*
             None
@@ -206,6 +208,8 @@ struct StringResult(u64);
 struct ValueResult(u64);
 #[repr(transparent)]
 struct LookupResult(u64);
+#[repr(transparent)]
+struct EntryResult(u64);
 
 impl ValueResult {
     const DECLINED: Self = Self(Value::EMPTY.0);
@@ -213,6 +217,16 @@ impl ValueResult {
 
 impl LookupResult {
     const DECLINED: Self = Self(Value::EMPTY.0);
+}
+
+impl EntryResult {
+    const DECLINED: Self = Self(NO_COLLECTION);
+}
+
+impl From<Option<Value>> for EntryResult {
+    fn from(value: Option<Value>) -> Self {
+        Self(value.unwrap_or(Value::EMPTY).0)
+    }
 }
 
 const fn same(a: &str, b: &str) -> bool {
@@ -259,6 +273,7 @@ const fn helper_takes(call: Option<&HelperCall>, (parameters, result): (&[&str],
         HelperResult::String => "StringResult",
         HelperResult::Value => "ValueResult",
         HelperResult::Lookup => "LookupResult",
+        HelperResult::Entry => "EntryResult",
     };
     if !same(result, result_type) || parameters.is_empty() || !same(parameters[0], "&Vm") {
         return false;
@@ -423,15 +438,17 @@ jit_intrinsics! {
         RegExpPrototypeSymbolSplit: native(regexp_prototype::SYMBOL_SPLIT_FUNCTION) helper(regexp_symbol_split);
         RegExpPrototypeSymbolMatchAll: native(regexp_prototype::SYMBOL_MATCH_ALL_FUNCTION)
             helper(regexp_symbol_match_all);
-        MapPrototypeGet: native(map_prototype::GET_FUNCTION) helper(map_get);
-        MapPrototypeHas: native(map_prototype::HAS_FUNCTION) helper(map_has);
+        MapLookup: helper(map_lookup);
+        MapPrototypeGet: native(map_prototype::GET_FUNCTION) helper(map_lookup);
+        MapPrototypeHas: native(map_prototype::HAS_FUNCTION) helper(map_lookup);
         MapPrototypeSet: native(map_prototype::SET_FUNCTION) helper(map_set);
         MapPrototypeDelete: native(map_prototype::DELETE_FUNCTION) helper(map_delete);
         SetPrototypeHas: native(set_prototype::HAS_FUNCTION) helper(set_has);
         SetPrototypeAdd: native(set_prototype::ADD_FUNCTION) helper(set_add);
         SetPrototypeDelete: native(set_prototype::DELETE_FUNCTION) helper(set_delete);
-        WeakMapPrototypeGet: native(weak_map_prototype::GET_FUNCTION) helper(weak_map_get);
-        WeakMapPrototypeHas: native(weak_map_prototype::HAS_FUNCTION) helper(weak_map_has);
+        WeakMapLookup: helper(weak_map_lookup);
+        WeakMapPrototypeGet: native(weak_map_prototype::GET_FUNCTION) helper(weak_map_lookup);
+        WeakMapPrototypeHas: native(weak_map_prototype::HAS_FUNCTION) helper(weak_map_lookup);
         WeakMapPrototypeSet: native(weak_map_prototype::SET_FUNCTION) helper(weak_map_set);
         WeakSetPrototypeHas: native(weak_set_prototype::HAS_FUNCTION) helper(weak_set_has);
         WeakSetPrototypeAdd: native(weak_set_prototype::ADD_FUNCTION) helper(weak_set_add);
@@ -683,24 +700,39 @@ extern "C" fn object_create(vm: &Vm, _receiver: u64, prototype: u64, properties:
     ValueResult(Value::from_object(Object::create(vm, realm, prototype)).0)
 }
 
-/// `Object.assign(target, source)` and `Object.assign(target)` of an object, where the source is absent (the empty
-/// value), undefined or null, or an object whose properties the target takes in one go (see
-/// `Object::copy_properties_in_one_go()`), or the empty value. Copying makes no object of a realm.
+/// `Object.assign(target, ...sources)` of an object, where each source is undefined or null, or an object whose
+/// properties the target takes in one go (see `Object::copy_properties_in_one_go()`), or the empty value. Copying makes
+/// no object of a realm.
+///
+/// # Safety
+///
+/// As for `function_bind()`.
 #[jit_abi]
-extern "C" fn object_assign(vm: &Vm, _receiver: u64, target: u64, source: u64) -> ValueResult {
-    let (target, source) = (Value::from_bits(target), Value::from_bits(source));
+unsafe extern "C" fn object_assign(
+    vm: &Vm,
+    _receiver: u64,
+    target: u64,
+    sources: *const Value,
+    source_count: u32,
+) -> ValueResult {
+    let target = Value::from_bits(target);
     // NB: The builtin converts primitive targets and sources to objects, and throws for an undefined or null target.
     if !target.is_object() {
         return ValueResult::DECLINED;
     }
-    if !(source.is_empty()
-        || source.is_nullish()
-        || (source.is_object()
-            && target
+    // SAFETY: The caller passes `source_count` values at `sources`.
+    for source in unsafe { ak::slice_from_raw_parts(sources, source_count as usize) } {
+        if source.is_nullish() {
+            continue;
+        }
+        // NB: The builtin starts over with the first source. Copying it again changes nothing, since no code ran.
+        if !source.is_object()
+            || !target
                 .as_object()
-                .copy_properties_in_one_go(vm, &source.as_object(), CopyPropertiesWith::Set)))
-    {
-        return ValueResult::DECLINED;
+                .copy_properties_in_one_go(vm, &source.as_object(), CopyPropertiesWith::Set)
+        {
+            return ValueResult::DECLINED;
+        }
     }
     ValueResult(target.0)
 }
@@ -794,7 +826,7 @@ unsafe extern "C" fn function_bind(
     };
     // SAFETY: The caller passes `argument_count` values at `arguments`.
     let arguments = unsafe { ak::slice_from_raw_parts(arguments, argument_count as usize) };
-    let function = FunctionPrototype::bind_function::<false>(vm, target.as_function(), this_argument, arguments).must();
+    let function = FunctionPrototype::bind_without_running_code(vm, target.as_function(), this_argument, arguments);
     ValueResult(function.map_or(Value::EMPTY, Value::from_object).0)
 }
 
@@ -843,14 +875,17 @@ extern "C" fn function_prototype_to_string(vm: &Vm, receiver: u64) -> ValueResul
 }
 
 /// Reflect.get(target, key) and Reflect.get(target, key, receiver) of a data property (or a missing one) that the VM's
-/// keyed property lookup cache knows for an object and a string key, or of an element that indexed storage alone
+/// keyed property lookup cache knows for an object and a string or symbol key, or of an element that indexed storage alone
 /// decides for an index, as keyed gets read them, or the empty value.
 #[jit_abi]
 extern "C" fn reflect_get(vm: &Vm, _receiver: u64, target: u64, key: u64) -> LookupResult {
     let (target, key) = (Value::from_bits(target), Value::from_bits(key));
     // NB: The calls the helper declines return before the frame of the lookup. The VM's caches know nothing of
     //     proxies, whose [[Get]] runs their handlers.
-    if !target.is_object() || !(key.is_string() || key.is_int32()) || target.as_object().is_proxy_object() {
+    if !target.is_object()
+        || !(key.is_string() || key.is_symbol() || key.is_int32())
+        || target.as_object().is_proxy_object()
+    {
         return LookupResult::DECLINED;
     }
     LookupResult(reflect_get_of_object(vm, target.as_object(), key))
@@ -867,7 +902,7 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
             .unwrap_or(Value::EMPTY)
             .0;
     }
-    // NB: ToPropertyKey of a string makes no cell and runs no code.
+    // NB: ToPropertyKey of a string or symbol makes no cell and runs no code.
     let key = key.to_property_key(vm).must();
     // NB: A string that is an array index names an element, like the int32 of the index.
     if key.is_number() {
@@ -880,9 +915,6 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
         && let Some(array) = target.downcast::<Array>()
     {
         return Value::from_f64(f64::from(array.indexed_array_like_size())).0;
-    }
-    if !keyed_cache_applies(&target, &key) {
-        return Value::EMPTY.0;
     }
     match keyed_cache_property_value(vm, target, &key) {
         Some((value, _)) if !value.is_accessor() => value.0,
@@ -1204,14 +1236,22 @@ extern "C" fn get_array_iterator(vm: &Vm, value: u64) -> ValueResult {
 
 /// `string.toLowerCase()`.
 #[jit_abi]
-extern "C" fn string_to_lowercase(vm: &Vm, string_value: u64) -> StringResult {
-    StringResult(StringPrototype::to_lowercase_string(vm, string(string_value).as_string()).0)
+extern "C" fn string_to_lowercase(vm: &Vm, string_value: u64) -> ValueResult {
+    ValueResult(
+        StringPrototype::to_lowercase_string(vm, string(string_value).as_string())
+            .unwrap_or(Value::EMPTY)
+            .0,
+    )
 }
 
 /// `string.toUpperCase()`.
 #[jit_abi]
-extern "C" fn string_to_uppercase(vm: &Vm, string_value: u64) -> StringResult {
-    StringResult(StringPrototype::to_uppercase_string(vm, string(string_value).as_string()).0)
+extern "C" fn string_to_uppercase(vm: &Vm, string_value: u64) -> ValueResult {
+    ValueResult(
+        StringPrototype::to_uppercase_string(vm, string(string_value).as_string())
+            .unwrap_or(Value::EMPTY)
+            .0,
+    )
 }
 
 /// `string.lastIndexOf(search_string, position)`.
@@ -1416,30 +1456,30 @@ extern "C" fn string_locale_compare(vm: &Vm, string_value: u64, that_value: u64)
 
 /// `string.toLocaleLowerCase()`, which maps the case for the default locale.
 #[jit_abi]
-extern "C" fn string_to_locale_lowercase(vm: &Vm, string_value: u64) -> StringResult {
-    StringResult(
+extern "C" fn string_to_locale_lowercase(vm: &Vm, string_value: u64) -> ValueResult {
+    ValueResult(
         transform_case_string(
             vm,
             string(string_value).as_string(),
             Value::UNDEFINED,
             TargetCase::Lower,
         )
-        .must()
+        .unwrap_or(Value::EMPTY)
         .0,
     )
 }
 
 /// `string.toLocaleUpperCase()`, which maps the case for the default locale.
 #[jit_abi]
-extern "C" fn string_to_locale_uppercase(vm: &Vm, string_value: u64) -> StringResult {
-    StringResult(
+extern "C" fn string_to_locale_uppercase(vm: &Vm, string_value: u64) -> ValueResult {
+    ValueResult(
         transform_case_string(
             vm,
             string(string_value).as_string(),
             Value::UNDEFINED,
             TargetCase::Upper,
         )
-        .must()
+        .unwrap_or(Value::EMPTY)
         .0,
     )
 }
@@ -1497,7 +1537,11 @@ extern "C" fn symbol_to_string(vm: &Vm, symbol: u64) -> ValueResult {
     if !symbol.is_symbol() {
         return ValueResult::DECLINED;
     }
-    ValueResult(SymbolPrototype::descriptive_string(vm, symbol.as_symbol()).0)
+    ValueResult(
+        SymbolPrototype::descriptive_string(vm, symbol.as_symbol())
+            .unwrap_or(Value::EMPTY)
+            .0,
+    )
 }
 
 /// `regexp.test(string)`, or the empty value when the call needs the ordinary path.
@@ -1622,278 +1666,60 @@ extern "C" fn regexp_string_iterator_next(vm: &Vm, iterator: u64) -> ValueResult
     ))
 }
 
-/// Whether the RegExp object a `this` value is has `flag`, as the getter of the flag returns it, or the empty value if
-/// it is no RegExp object.
-fn regexp_flag(regexp: u64, flag: RegExpFlags) -> u64 {
-    this_object::<RegExpObject>(regexp)
-        .map_or(Value::EMPTY, |regexp| Value::from_bool(regexp.flag_bits().has(flag)))
-        .0
+/// Defines the helpers of getters that only read their `this` value, which answer with the empty value if it is no
+/// object of the class they are for.
+macro_rules! define_getters {
+    ($($name:ident($object:ident: $class:ty) => $value:expr;)*) => {
+        $(
+            #[jit_abi]
+            extern "C" fn $name(_vm: &Vm, this_value: u64) -> LookupResult {
+                LookupResult(this_object::<$class>(this_value).map_or(Value::EMPTY, |$object| $value).0)
+            }
+        )*
+    };
 }
 
-/// `regexp.hasIndices`.
-#[jit_abi]
-extern "C" fn regexp_has_indices(_vm: &Vm, regexp: u64) -> LookupResult {
-    LookupResult(regexp_flag(regexp, RegExpFlags::HAS_INDICES))
-}
-
-/// `regexp.global`.
-#[jit_abi]
-extern "C" fn regexp_global(_vm: &Vm, regexp: u64) -> LookupResult {
-    LookupResult(regexp_flag(regexp, RegExpFlags::GLOBAL))
-}
-
-/// `regexp.ignoreCase`.
-#[jit_abi]
-extern "C" fn regexp_ignore_case(_vm: &Vm, regexp: u64) -> LookupResult {
-    LookupResult(regexp_flag(regexp, RegExpFlags::IGNORE_CASE))
-}
-
-/// `regexp.multiline`.
-#[jit_abi]
-extern "C" fn regexp_multiline(_vm: &Vm, regexp: u64) -> LookupResult {
-    LookupResult(regexp_flag(regexp, RegExpFlags::MULTILINE))
-}
-
-/// `regexp.dotAll`.
-#[jit_abi]
-extern "C" fn regexp_dot_all(_vm: &Vm, regexp: u64) -> LookupResult {
-    LookupResult(regexp_flag(regexp, RegExpFlags::DOT_ALL))
-}
-
-/// `regexp.unicode`.
-#[jit_abi]
-extern "C" fn regexp_unicode(_vm: &Vm, regexp: u64) -> LookupResult {
-    LookupResult(regexp_flag(regexp, RegExpFlags::UNICODE))
-}
-
-/// `regexp.unicodeSets`.
-#[jit_abi]
-extern "C" fn regexp_unicode_sets(_vm: &Vm, regexp: u64) -> LookupResult {
-    LookupResult(regexp_flag(regexp, RegExpFlags::UNICODE_SETS))
-}
-
-/// `regexp.sticky`.
-#[jit_abi]
-extern "C" fn regexp_sticky(_vm: &Vm, regexp: u64) -> LookupResult {
-    LookupResult(regexp_flag(regexp, RegExpFlags::STICKY))
-}
-
-/// A field of the time of a Temporal.PlainTime `this` value, or the empty value if it is no PlainTime.
-fn plain_time_field(plain_time: u64, field: impl FnOnce(&Time) -> i32) -> u64 {
-    this_object::<PlainTime>(plain_time)
-        .map_or(Value::EMPTY, |plain_time| Value::from_i32(field(&plain_time.time())))
-        .0
-}
-
-/// A field of the time of a Temporal.PlainDateTime `this` value, or the empty value if it is no PlainDateTime.
-fn plain_date_time_field(plain_date_time: u64, field: impl FnOnce(&Time) -> i32) -> u64 {
-    this_object::<PlainDateTime>(plain_date_time)
-        .map_or(Value::EMPTY, |plain_date_time| {
-            Value::from_i32(field(&plain_date_time.iso_date_time().time))
-        })
-        .0
-}
-
-/// `duration.years`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_years(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.years()))
-            .0,
-    )
-}
-
-/// `duration.months`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_months(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.months()))
-            .0,
-    )
-}
-
-/// `duration.weeks`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_weeks(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.weeks()))
-            .0,
-    )
-}
-
-/// `duration.days`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_days(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.days()))
-            .0,
-    )
-}
-
-/// `duration.hours`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_hours(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.hours()))
-            .0,
-    )
-}
-
-/// `duration.minutes`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_minutes(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.minutes()))
-            .0,
-    )
-}
-
-/// `duration.seconds`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_seconds(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.seconds()))
-            .0,
-    )
-}
-
-/// `duration.milliseconds`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_milliseconds(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.milliseconds()))
-            .0,
-    )
-}
-
-/// `duration.microseconds`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_microseconds(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.microseconds()))
-            .0,
-    )
-}
-
-/// `duration.nanoseconds`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_duration_nanoseconds(_vm: &Vm, duration: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Duration>(duration)
-            .map_or(Value::EMPTY, |duration| Value::from_f64(duration.nanoseconds()))
-            .0,
-    )
-}
-
-/// `instant.epochMilliseconds`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_instant_epoch_milliseconds(_vm: &Vm, instant: u64) -> LookupResult {
-    LookupResult(
-        this_object::<Instant>(instant)
-            .map_or(Value::EMPTY, |instant| {
-                epoch_milliseconds(instant.epoch_nanoseconds().big_integer())
-            })
-            .0,
-    )
-}
-
-/// `zonedDateTime.epochMilliseconds`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_zoned_date_time_epoch_milliseconds(_vm: &Vm, zoned_date_time: u64) -> LookupResult {
-    LookupResult(
-        this_object::<ZonedDateTime>(zoned_date_time)
-            .map_or(Value::EMPTY, |zoned_date_time| {
-                epoch_milliseconds(zoned_date_time.epoch_nanoseconds().big_integer())
-            })
-            .0,
-    )
-}
-
-/// `plainTime.hour`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_time_hour(_vm: &Vm, plain_time: u64) -> LookupResult {
-    LookupResult(plain_time_field(plain_time, |time| i32::from(time.hour)))
-}
-
-/// `plainTime.minute`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_time_minute(_vm: &Vm, plain_time: u64) -> LookupResult {
-    LookupResult(plain_time_field(plain_time, |time| i32::from(time.minute)))
-}
-
-/// `plainTime.second`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_time_second(_vm: &Vm, plain_time: u64) -> LookupResult {
-    LookupResult(plain_time_field(plain_time, |time| i32::from(time.second)))
-}
-
-/// `plainTime.millisecond`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_time_millisecond(_vm: &Vm, plain_time: u64) -> LookupResult {
-    LookupResult(plain_time_field(plain_time, |time| i32::from(time.millisecond)))
-}
-
-/// `plainTime.microsecond`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_time_microsecond(_vm: &Vm, plain_time: u64) -> LookupResult {
-    LookupResult(plain_time_field(plain_time, |time| i32::from(time.microsecond)))
-}
-
-/// `plainTime.nanosecond`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_time_nanosecond(_vm: &Vm, plain_time: u64) -> LookupResult {
-    LookupResult(plain_time_field(plain_time, |time| i32::from(time.nanosecond)))
-}
-
-/// `plainDateTime.hour`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_date_time_hour(_vm: &Vm, plain_date_time: u64) -> LookupResult {
-    LookupResult(plain_date_time_field(plain_date_time, |time| i32::from(time.hour)))
-}
-
-/// `plainDateTime.minute`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_date_time_minute(_vm: &Vm, plain_date_time: u64) -> LookupResult {
-    LookupResult(plain_date_time_field(plain_date_time, |time| i32::from(time.minute)))
-}
-
-/// `plainDateTime.second`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_date_time_second(_vm: &Vm, plain_date_time: u64) -> LookupResult {
-    LookupResult(plain_date_time_field(plain_date_time, |time| i32::from(time.second)))
-}
-
-/// `plainDateTime.millisecond`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_date_time_millisecond(_vm: &Vm, plain_date_time: u64) -> LookupResult {
-    LookupResult(plain_date_time_field(plain_date_time, |time| {
-        i32::from(time.millisecond)
-    }))
-}
-
-/// `plainDateTime.microsecond`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_date_time_microsecond(_vm: &Vm, plain_date_time: u64) -> LookupResult {
-    LookupResult(plain_date_time_field(plain_date_time, |time| {
-        i32::from(time.microsecond)
-    }))
-}
-
-/// `plainDateTime.nanosecond`, or the empty value if the `this` value is no Temporal object of its kind.
-#[jit_abi]
-extern "C" fn temporal_plain_date_time_nanosecond(_vm: &Vm, plain_date_time: u64) -> LookupResult {
-    LookupResult(plain_date_time_field(plain_date_time, |time| {
-        i32::from(time.nanosecond)
-    }))
+define_getters! {
+    regexp_has_indices(regexp: RegExpObject) => Value::from_bool(regexp.flag_bits().has(RegExpFlags::HAS_INDICES));
+    regexp_global(regexp: RegExpObject) => Value::from_bool(regexp.flag_bits().has(RegExpFlags::GLOBAL));
+    regexp_ignore_case(regexp: RegExpObject) => Value::from_bool(regexp.flag_bits().has(RegExpFlags::IGNORE_CASE));
+    regexp_multiline(regexp: RegExpObject) => Value::from_bool(regexp.flag_bits().has(RegExpFlags::MULTILINE));
+    regexp_dot_all(regexp: RegExpObject) => Value::from_bool(regexp.flag_bits().has(RegExpFlags::DOT_ALL));
+    regexp_unicode(regexp: RegExpObject) => Value::from_bool(regexp.flag_bits().has(RegExpFlags::UNICODE));
+    regexp_unicode_sets(regexp: RegExpObject) => Value::from_bool(regexp.flag_bits().has(RegExpFlags::UNICODE_SETS));
+    regexp_sticky(regexp: RegExpObject) => Value::from_bool(regexp.flag_bits().has(RegExpFlags::STICKY));
+    temporal_duration_years(duration: Duration) => Value::from_f64(duration.years());
+    temporal_duration_months(duration: Duration) => Value::from_f64(duration.months());
+    temporal_duration_weeks(duration: Duration) => Value::from_f64(duration.weeks());
+    temporal_duration_days(duration: Duration) => Value::from_f64(duration.days());
+    temporal_duration_hours(duration: Duration) => Value::from_f64(duration.hours());
+    temporal_duration_minutes(duration: Duration) => Value::from_f64(duration.minutes());
+    temporal_duration_seconds(duration: Duration) => Value::from_f64(duration.seconds());
+    temporal_duration_milliseconds(duration: Duration) => Value::from_f64(duration.milliseconds());
+    temporal_duration_microseconds(duration: Duration) => Value::from_f64(duration.microseconds());
+    temporal_duration_nanoseconds(duration: Duration) => Value::from_f64(duration.nanoseconds());
+    temporal_instant_epoch_milliseconds(instant: Instant) =>
+        epoch_milliseconds(instant.epoch_nanoseconds().big_integer());
+    temporal_zoned_date_time_epoch_milliseconds(zoned_date_time: ZonedDateTime) =>
+        epoch_milliseconds(zoned_date_time.epoch_nanoseconds().big_integer());
+    temporal_plain_time_hour(plain_time: PlainTime) => Value::from_i32(plain_time.time().hour.into());
+    temporal_plain_time_minute(plain_time: PlainTime) => Value::from_i32(plain_time.time().minute.into());
+    temporal_plain_time_second(plain_time: PlainTime) => Value::from_i32(plain_time.time().second.into());
+    temporal_plain_time_millisecond(plain_time: PlainTime) => Value::from_i32(plain_time.time().millisecond.into());
+    temporal_plain_time_microsecond(plain_time: PlainTime) => Value::from_i32(plain_time.time().microsecond.into());
+    temporal_plain_time_nanosecond(plain_time: PlainTime) => Value::from_i32(plain_time.time().nanosecond.into());
+    temporal_plain_date_time_hour(plain_date_time: PlainDateTime) =>
+        Value::from_i32(plain_date_time.iso_date_time().time.hour.into());
+    temporal_plain_date_time_minute(plain_date_time: PlainDateTime) =>
+        Value::from_i32(plain_date_time.iso_date_time().time.minute.into());
+    temporal_plain_date_time_second(plain_date_time: PlainDateTime) =>
+        Value::from_i32(plain_date_time.iso_date_time().time.second.into());
+    temporal_plain_date_time_millisecond(plain_date_time: PlainDateTime) =>
+        Value::from_i32(plain_date_time.iso_date_time().time.millisecond.into());
+    temporal_plain_date_time_microsecond(plain_date_time: PlainDateTime) =>
+        Value::from_i32(plain_date_time.iso_date_time().time.microsecond.into());
+    temporal_plain_date_time_nanosecond(plain_date_time: PlainDateTime) =>
+        Value::from_i32(plain_date_time.iso_date_time().time.nanosecond.into());
 }
 
 /// `array.concat(argument)`, or the empty value where the call needs the ordinary path.
@@ -2164,26 +1990,14 @@ fn map(value: u64) -> Option<Gc<Map>> {
     this_object::<Map>(value)
 }
 
-/// `map.get(key)`, or the empty value if the `this` value is no Map.
+/// The value of the entry of a Map with the key `key`, if the `this` value is a Map.
 #[jit_abi]
-extern "C" fn map_get(_vm: &Vm, map_value: u64, key: u64) -> LookupResult {
+extern "C" fn map_lookup(_vm: &Vm, map_value: u64, key: u64) -> EntryResult {
     let Some(map) = map(map_value) else {
-        return LookupResult::DECLINED;
+        return EntryResult::DECLINED;
     };
-    LookupResult(
-        map.map_get(canonicalize_keyed_collection_key(Value::from_bits(key)))
-            .unwrap_or(Value::UNDEFINED)
-            .0,
-    )
-}
-
-/// `map.has(key)`, or the empty value if the `this` value is no Map.
-#[jit_abi]
-extern "C" fn map_has(_vm: &Vm, map_value: u64, key: u64) -> LookupResult {
-    let Some(map) = map(map_value) else {
-        return LookupResult::DECLINED;
-    };
-    LookupResult(Value::from_bool(map.map_has(canonicalize_keyed_collection_key(Value::from_bits(key)))).0)
+    map.map_get(canonicalize_keyed_collection_key(Value::from_bits(key)))
+        .into()
 }
 
 /// `map.set(key, value)`, or the empty value for an incompatible receiver.
@@ -2237,27 +2051,17 @@ extern "C" fn set_delete(vm: &Vm, set_value: u64, value: u64) -> ValueResult {
     ValueResult(Value::from_bool(set.set_remove(vm, canonicalize_keyed_collection_key(Value::from_bits(value)))).0)
 }
 
-/// `weak_map.get(key)`, or the empty value if the `this` value is no WeakMap.
+/// The value of the entry of a WeakMap with the key `key`, if the `this` value is a WeakMap.
 #[jit_abi]
-extern "C" fn weak_map_get(_vm: &Vm, weak_map_value: u64, key: u64) -> LookupResult {
+extern "C" fn weak_map_lookup(_vm: &Vm, weak_map_value: u64, key: u64) -> EntryResult {
     let Some(weak_map) = this_object::<WeakMap>(weak_map_value) else {
-        return LookupResult::DECLINED;
+        return EntryResult::DECLINED;
     };
     let key = Value::from_bits(key);
     if !can_be_held_weakly(key) {
-        return LookupResult(Value::UNDEFINED.0);
+        return None.into();
     }
-    LookupResult(weak_map.weak_map_get(key.as_cell()).unwrap_or(Value::UNDEFINED).0)
-}
-
-/// `weak_map.has(key)`, or the empty value if the `this` value is no WeakMap.
-#[jit_abi]
-extern "C" fn weak_map_has(_vm: &Vm, weak_map_value: u64, key: u64) -> LookupResult {
-    let Some(weak_map) = this_object::<WeakMap>(weak_map_value) else {
-        return LookupResult::DECLINED;
-    };
-    let key = Value::from_bits(key);
-    LookupResult(Value::from_bool(can_be_held_weakly(key) && weak_map.weak_map_has(key.as_cell())).0)
+    weak_map.weak_map_get(key.as_cell()).into()
 }
 
 /// `weak_map.set(key, value)`, or the empty value if the `this` value is no WeakMap or the key cannot be held weakly,
@@ -2433,21 +2237,13 @@ extern "C" fn typed_array_values(vm: &Vm, typed_array: u64) -> ValueResult {
     ValueResult(typed_array_iterator(vm, typed_array, PropertyKind::Value))
 }
 
-/// The iterator result object that the builtin `next` of Map, Set and String iterators makes of a step.
-fn iterator_next_result(vm: &Vm, done: bool, value: Value) -> u64 {
-    let realm = vm.current_realm().expect("JIT code runs in a realm");
-    Value::from_object(create_iterator_result_object(vm, realm, value, done)).0
-}
-
 /// `map_iterator.next()`, or the empty value if the `this` value is no Map iterator.
 #[jit_abi]
 extern "C" fn map_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
     let Some(iterator) = this_object::<MapIterator>(iterator) else {
         return ValueResult::DECLINED;
     };
-    let (mut done, mut value) = (false, Value::UNDEFINED);
-    iterator.next(vm, &mut done, &mut value).must();
-    ValueResult(iterator_next_result(vm, done, value))
+    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
 }
 
 /// `set_iterator.next()`, or the empty value if the `this` value is no Set iterator.
@@ -2456,9 +2252,7 @@ extern "C" fn set_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
     let Some(iterator) = this_object::<SetIterator>(iterator) else {
         return ValueResult::DECLINED;
     };
-    let (mut done, mut value) = (false, Value::UNDEFINED);
-    iterator.next(vm, &mut done, &mut value).must();
-    ValueResult(iterator_next_result(vm, done, value))
+    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
 }
 
 /// `string_iterator.next()`, or the empty value if the `this` value is no String iterator.
@@ -2467,9 +2261,7 @@ extern "C" fn string_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
     let Some(iterator) = this_object::<StringIterator>(iterator) else {
         return ValueResult::DECLINED;
     };
-    let (mut done, mut value) = (false, Value::UNDEFINED);
-    iterator.next(vm, &mut done, &mut value).must();
-    ValueResult(iterator_next_result(vm, done, value))
+    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
 }
 
 /// The value of the next step of a Map iterator, whose builtin next method the runtime does not call to take it (see
@@ -2750,8 +2542,8 @@ extern "C" fn typed_array_fill(vm: &Vm, typed_array_value: u64, value: u64, star
     } else {
         length as f64
     };
-    let k = clamped_relative_index(f64::from(start), length);
-    let final_ = clamped_relative_index(relative_end, length);
+    let k = clamp_relative_index(f64::from(start), length as f64) as usize;
+    let final_ = clamp_relative_index(relative_end, length as f64) as usize;
     if !fill_typed_array(vm, &typed_array, value, k, final_) {
         return ValueResult(declined(vm));
     }

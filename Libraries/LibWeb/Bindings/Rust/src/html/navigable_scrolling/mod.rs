@@ -39,6 +39,9 @@ use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::box_description::FfiAsyncScrollNodeStableId as StableId;
 use libweb_rust::dom::cssom_view::{self, ScrollBox, ScrollBoxLookup, ScrollLayoutUpdate};
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::promise::PromiseRef;
+pub(crate) use libweb_rust::dom::scroll_hooks::ScrollBehavior;
+use libweb_rust::dom::scroll_hooks::ScrollHooks;
 use libweb_rust::dom::visual_viewport::DocumentVisualViewport;
 
 use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
@@ -83,16 +86,6 @@ pub(crate) enum CompositorScrollRequest {
     ProgrammaticJumpEvenIfUnmoved,
 }
 
-/// Laid out as Bindings::ScrollBehavior.
-#[repr(u8)]
-#[allow(dead_code, reason = "C++ passes the variants")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScrollBehavior {
-    Auto,
-    Instant,
-    Smooth,
-}
-
 impl From<crate::css::css::ScrollBehavior> for ScrollBehavior {
     fn from(behavior: crate::css::css::ScrollBehavior) -> Self {
         match behavior {
@@ -103,10 +96,56 @@ impl From<crate::css::css::ScrollBehavior> for ScrollBehavior {
     }
 }
 
+/// The scrolls that libweb_rust asks for.
+pub(crate) const HOOKS: ScrollHooks = ScrollHooks {
+    scroll_into_view: |target, block, inline, scroll_mode| {
+        scroll_into_view::scroll_into_view(target, ScrollBehavior::Auto, block, inline, scroll_mode);
+    },
+    perform_a_scroll: perform_a_scroll_of_element,
+    scroll_window: |window, x, y, behavior, relative_displacement, promise| {
+        window_scroll::scroll(
+            core::ptr::from_ref(window).cast_mut().cast(),
+            Some(x),
+            Some(y),
+            behavior,
+            promise.map(StoredPromise::from),
+            relative_displacement,
+        );
+    },
+};
+
+/// Performs a scroll of `element` to `position` with `behavior` where its document has a navigable, as for the
+/// displacement of a scrollBy() call if there is one, and resolves `promise` with the promise that returns, or else
+/// with undefined.
+fn perform_a_scroll_of_element(
+    element: &NodeCell,
+    position: CssPixelPoint,
+    behavior: ScrollBehavior,
+    relative_displacement: Option<CssPixelPoint>,
+    promise: Option<PromiseRef>,
+) {
+    let document = cssom_view::node_document(on_main_thread(), element);
+    // SAFETY: The node document of a live element is live.
+    let scroll_promise = scrolling_of_document(unsafe { document.as_ref() }).map(|scrolling| {
+        let element = (
+            CppCell::of_node(element),
+            cssom_view::unique_id_of(on_main_thread(), element),
+        );
+        scrolling.perform_a_scroll(Some(element), position, behavior, relative_displacement)
+    });
+    if let Some(promise) = promise.map(StoredPromise::from) {
+        let vm = Vm::of_this_thread();
+        match scroll_promise {
+            Some(scroll_promise) => promise.resolve(vm, scroll_promise),
+            None => promise.resolve(vm, Value::UNDEFINED),
+        }
+    }
+}
+
 /// The facts of the navigable that its scrolls read, as C++ writes them.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-pub(crate) struct NavigableFacts {
+struct NavigableFacts {
     has_compositor_context: bool,
     device_pixels_per_css_pixel: f64,
     viewport_rect: FfiCssPixelRect,
@@ -189,7 +228,7 @@ fn scrolling_of_document(document: &NodeCell) -> Option<ScrollingRef> {
 /// it to `wait`.
 pub(crate) fn wait_for_wheel_scrolls(document: &CppDocument, wait: &mut dyn FnMut(StoredPromise)) {
     if let Some(scrolling) = scrolling_of_document(document.cell()) {
-        let _call_in = scrolling.call_in(None);
+        let _call_in = scrolling.call_in();
         scrolling.wait_for_wheel_scrolls(wait);
     }
 }
@@ -210,7 +249,7 @@ pub(crate) fn wait_for_async_scroll_operation(
     let Some(scrolling) = scrolling else {
         return queue_resolution_of(vm, promise);
     };
-    let _call_in = scrolling.call_in(None);
+    let _call_in = scrolling.call_in();
     let ended = scrolling
         .state
         .borrow_mut()
@@ -352,6 +391,9 @@ struct InFlightScroll {
 struct ScrollRequestState {
     last_request_id: u64,
     unsent_request: Option<ScrollRequest>,
+    /// Whether the answer to the last request is to say where the compositor keeps the box, since a layout clamped it
+    /// here and no jump moved it after that.
+    awaits_offset_report: bool,
 }
 
 /// Held user input, such as a pressed key or a scrollbar thumb the compositor drags, keeps the gesture of each box it
@@ -411,7 +453,7 @@ impl Drop for UserScrollGestureHold {
         let Some(scrolling) = self.scrolling.get() else {
             return;
         };
-        let _call_in = scrolling.call_in(None);
+        let _call_in = scrolling.call_in();
         // NB: Ending the hold of a box can end the gesture of every box that is not held, this one's included, so each
         //     box is let go of before it is reported.
         while let Some(scroll_box) = self.held_boxes.get_mut().pop() {
@@ -753,13 +795,9 @@ impl NavigableScrolling {
         self.navigable.as_ptr()
     }
 
-    /// Notes a call into the cell from C++, which `facts`, if given, are the facts of the navigable for.
-    pub(crate) fn call_in(&self, facts: Option<&NavigableFacts>) -> CallIn<'_> {
-        let mut state = self.state.borrow_mut();
-        state.calls_in += 1;
-        if let Some(facts) = facts {
-            state.facts = Some(*facts);
-        }
+    /// Notes a call into the cell from C++.
+    pub(crate) fn call_in(&self) -> CallIn<'_> {
+        self.state.borrow_mut().calls_in += 1;
         CallIn(self)
     }
 
@@ -869,7 +907,7 @@ impl NavigableScrolling {
     }
 
     fn run_deadlines_that_passed(&self) {
-        let _call_in = self.call_in(None);
+        let _call_in = self.call_in();
         let now = MonotonicTime::now();
         let passed = {
             let mut state = self.state.borrow_mut();

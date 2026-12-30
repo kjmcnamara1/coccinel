@@ -84,7 +84,17 @@ impl ReplyTo {
                 }
             }
             Some(Poster::Cpp(poster)) => {
+                if let Err(error) = crate::validate_message_size(bytes.len(), attachments.len()) {
+                    ak::warnln!("IPC: Letting go of a request, as the response cannot be sent: {error}");
+                    let endpoint_magic = MessageHeader::read(&bytes).map_or(0, |header| header.endpoint_magic);
+                    return Self {
+                        poster: Some(Poster::Cpp(poster)),
+                        request_id: self.request_id,
+                    }
+                    .abandon(endpoint_magic);
+                }
                 poster.try_post_encoded(&bytes, attachments);
+                poster.forget_cancellation_callback(self.request_id);
             }
             None => {}
         }
@@ -119,7 +129,7 @@ impl<Response: EndpointMessage> Reply<Response> {
                     poster.set_cancellation_callback(to.request_id, Some(Box::new(callback)));
                 }
             }
-            Some(Poster::Cpp(_)) => unimplemented!("a C++ connection does not tell Rust of a cancelled request"),
+            Some(Poster::Cpp(poster)) => poster.set_cancellation_callback(to.request_id, Box::new(callback)),
             None => {}
         }
     }

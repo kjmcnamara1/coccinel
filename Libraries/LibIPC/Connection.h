@@ -165,14 +165,6 @@ protected:
         Yes,
     };
 
-    template<typename MessageType>
-    OwnPtr<MessageType> wait_for_specific_endpoint_message(MayCancel may_cancel = MayCancel::No)
-    {
-        if (auto message = wait_for_specific_endpoint_message_impl(MessageType::ENDPOINT_MAGIC, MessageType::static_message_id(), may_cancel))
-            return message.template release_nonnull<MessageType>();
-        return {};
-    }
-
     template<typename ResponseType>
     OwnPtr<ResponseType> wait_for_response(u64 request_id, MayCancel may_cancel, Optional<MonotonicTime> deadline = {})
     {
@@ -185,14 +177,6 @@ protected:
 
     virtual void shutdown_with_error(Error const&);
     virtual OwnPtr<Message> try_parse_message(ReceivedMessageBytes const&, Queue<Attachment>&) = 0;
-    // Called as a message that arrives raw is parsed, before the connection gets to handle it.
-    virtual void did_parse_raw_message(RawMessage&) { }
-
-    // Has the connection ask, before it handles each message, whether that message can be handled yet. When the check
-    // says no, the connection handles nothing more, that message or what arrived after it, until
-    // resume_handling_messages(). What arrives meanwhile queues behind, in order. Both run on the owner thread.
-    void set_message_readiness_check(Function<bool(Message const&)>);
-    void resume_handling_messages();
 
     // Answers with the request ID that the response will carry.
     ErrorOr<u64> post_sync_request(Message const&, i32 response_message_id);
@@ -224,7 +208,6 @@ protected:
 
     Vector<OwnPtr<Message>> m_unprocessed_messages;
     Vector<Span<OwnPtr<Message>>> m_dispatching_message_batches;
-    Function<bool(Message const&)> m_is_message_ready;
 
     struct UnansweredRequest {
         u32 endpoint_magic { 0 };
@@ -248,8 +231,6 @@ protected:
     RefPtr<ThreadSafeMessagePoster> m_reply_poster;
 
     u32 m_local_endpoint_magic { 0 };
-    bool m_dispatch_paused { false };
-    bool m_dispatch_deferred { false };
 
     bool m_peer_owns_this_process { false };
     bool m_is_waiting_for_sync_response { false };
@@ -291,9 +272,7 @@ protected:
             Vector<Attachment> attachments_of_message;
             while (!attachments.is_empty())
                 attachments_of_message.append(attachments.dequeue());
-            auto message = make<RawMessage>(*header, *message_name, received_bytes, move(attachments_of_message));
-            did_parse_raw_message(*message);
-            return message;
+            return make<RawMessage>(*header, *message_name, received_bytes, move(attachments_of_message));
         }
 
         auto local_message = LocalEndpoint::decode_message(bytes, attachments);

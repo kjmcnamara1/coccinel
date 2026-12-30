@@ -14,7 +14,9 @@ use core::mem::offset_of;
 use ak::{Utf16FlyString, Utf16String};
 use libcompositing_rust::ipc_types::Web_UIEvents_KeyCode as KeyCode;
 use libjs_rust::api::{Trace, Vm};
-use libweb_rust::dom::bindings::{EventCell, InputType, PlatformKeyboardEvent, UserInputEventType, produces_keypress};
+use libweb_rust::dom::bindings::{
+    EventCell, InputType, PlatformKeyboardEvent, UserInputEventType, event_target_of_node, produces_keypress,
+};
 use libweb_rust::dom::direct_getters::{Field, FieldKind};
 use libweb_rust::dom::event::EventKind;
 use libweb_rust::dom::node::NodeCell;
@@ -27,6 +29,7 @@ use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{AnyEvent, EventInit, EventInterface};
+use crate::dom::event_target::run_activation_notification_steps_before_dispatching;
 use libweb_rust::dom::bindings::EventRef;
 
 /// The KeyModifier flags of a key event from the platform, see LibWebCommon/UIEvents/KeyCode.h.
@@ -81,10 +84,6 @@ fn is_ascii_lower_alpha(code_point: u32) -> bool {
     (u32::from(b'a')..=u32::from(b'z')).contains(&code_point)
 }
 
-fn is_ascii_upper_alpha(code_point: u32) -> bool {
-    (u32::from(b'A')..=u32::from(b'Z')).contains(&code_point)
-}
-
 fn key_in_range(key: KeyCode, first: KeyCode, last: KeyCode) -> bool {
     (first as u8..=last as u8).contains(&(key as u8))
 }
@@ -107,8 +106,36 @@ fn optionally_fixed_key_code(key: KeyCode) -> Option<u32> {
     }
 }
 
+/// The virtual key code of a key that the numeric keypad has a code of its own for.
+fn numpad_key_code(key: KeyCode) -> Option<u32> {
+    if key_in_range(key, KeyCode::Key_0, KeyCode::Key_9) {
+        return Some(96 + u32::from(key as u8 - KeyCode::Key_0 as u8));
+    }
+    match key {
+        KeyCode::Key_Asterisk => Some(106),
+        KeyCode::Key_Plus => Some(107),
+        KeyCode::Key_Comma => Some(108),
+        KeyCode::Key_Minus => Some(109),
+        KeyCode::Key_Period => Some(110),
+        KeyCode::Key_Slash => Some(111),
+        _ => None,
+    }
+}
+
 // https://www.w3.org/TR/uievents/#determine-keydown-keyup-keyCode
-fn determine_key_code(platform_key: KeyCode, physical_key: KeyCode, unmodified_key: KeyCode, code_point: u32) -> u32 {
+fn determine_key_code(
+    platform_key: KeyCode,
+    physical_key: KeyCode,
+    unmodified_key: KeyCode,
+    code_point: u32,
+    modifiers: u32,
+) -> u32 {
+    if modifiers & MOD_KEYPAD != 0
+        && let Some(key_code) = numpad_key_code(platform_key)
+    {
+        return key_code;
+    }
+
     // If input key when pressed without modifiers would insert a numerical character (0-9), return the ASCII code of that numerical character.
     if is_ascii_digit(code_point) {
         return code_point;
@@ -175,17 +202,30 @@ fn determine_key_code(platform_key: KeyCode, physical_key: KeyCode, unmodified_k
         return key_code;
     }
 
-    // NB: No operating system has a virtual key code for the clipboard keys.
-    if matches!(platform_key, KeyCode::Key_Copy | KeyCode::Key_Cut | KeyCode::Key_Paste) {
-        return 0;
-    }
-
-    if key_in_range(platform_key, KeyCode::Key_F13, KeyCode::Key_F19) {
-        return 124 + u32::from(platform_key as u8 - KeyCode::Key_F13 as u8);
-    }
-
     // Return the virtual key code from the operating system.
-    u32::from(platform_key as u8)
+    // NB: The values of KeyCode are our own, so none is handed to a page. A key without a virtual key code reports 0.
+    match platform_key {
+        KeyCode::Key_PauseBreak => 19,
+        KeyCode::Key_PrintScreen | KeyCode::Key_SysRq => 44,
+        KeyCode::Key_Insert => 45,
+        KeyCode::Key_Delete => 46,
+        KeyCode::Key_LeftSuper => 91,
+        KeyCode::Key_RightSuper if cfg!(target_os = "macos") => 93,
+        KeyCode::Key_RightSuper => 92,
+        KeyCode::Key_Menu => 93,
+        KeyCode::Key_NumLock => 144,
+        KeyCode::Key_ScrollLock => 145,
+        KeyCode::Key_AltGr => 225,
+        key if key_in_range(key, KeyCode::Key_0, KeyCode::Key_9) => u32::from(key as u8),
+        key if key_in_range(key, KeyCode::Key_A, KeyCode::Key_Z) => u32::from(key as u8),
+        key if key_in_range(key, KeyCode::Key_F1, KeyCode::Key_F12) => {
+            112 + u32::from(key as u8 - KeyCode::Key_F1 as u8)
+        }
+        key if key_in_range(key, KeyCode::Key_F13, KeyCode::Key_F19) => {
+            124 + u32::from(key as u8 - KeyCode::Key_F13 as u8)
+        }
+        _ => 0,
+    }
 }
 
 // https://www.w3.org/TR/uievents/#dom-keyboardevent-charcode
@@ -245,10 +285,10 @@ fn get_event_named_key(platform_key: KeyCode) -> Option<&'static str> {
         KeyCode::Key_Menu => "ContextMenu",
         KeyCode::Key_Escape => "Escape",
         // FIXME: Help
-        // FIXME: Pause
+        KeyCode::Key_PauseBreak => "Pause",
 
         // 3.7. Device Keys, https://www.w3.org/TR/uievents-key/#keys-device
-        KeyCode::Key_PrintScreen => "PrintScreen",
+        KeyCode::Key_PrintScreen | KeyCode::Key_SysRq => "PrintScreen",
 
         // 3.9. General-Purpose Function Keys, https://www.w3.org/TR/uievents-key/#keys-function
         KeyCode::Key_F1 => "F1",
@@ -271,6 +311,48 @@ fn get_event_named_key(platform_key: KeyCode) -> Option<&'static str> {
         KeyCode::Key_F18 => "F18",
         KeyCode::Key_F19 => "F19",
 
+        _ => return None,
+    })
+}
+
+/// The character that the key types, as a lower case letter if it is one.
+fn character_of_key(key: KeyCode) -> Option<char> {
+    if key_in_range(key, KeyCode::Key_0, KeyCode::Key_9) || key_in_range(key, KeyCode::Key_A, KeyCode::Key_Z) {
+        return Some(char::from(key as u8).to_ascii_lowercase());
+    }
+    Some(match key {
+        KeyCode::Key_ExclamationPoint => '!',
+        KeyCode::Key_DoubleQuote => '"',
+        KeyCode::Key_Hashtag => '#',
+        KeyCode::Key_Dollar => '$',
+        KeyCode::Key_Percent => '%',
+        KeyCode::Key_Ampersand => '&',
+        KeyCode::Key_Apostrophe => '\'',
+        KeyCode::Key_LeftParen => '(',
+        KeyCode::Key_RightParen => ')',
+        KeyCode::Key_Asterisk => '*',
+        KeyCode::Key_Plus => '+',
+        KeyCode::Key_Comma => ',',
+        KeyCode::Key_Minus => '-',
+        KeyCode::Key_Period => '.',
+        KeyCode::Key_Slash => '/',
+        KeyCode::Key_Colon => ':',
+        KeyCode::Key_Semicolon => ';',
+        KeyCode::Key_LessThan => '<',
+        KeyCode::Key_Equal => '=',
+        KeyCode::Key_GreaterThan => '>',
+        KeyCode::Key_QuestionMark => '?',
+        KeyCode::Key_AtSign => '@',
+        KeyCode::Key_LeftBracket => '[',
+        KeyCode::Key_Backslash => '\\',
+        KeyCode::Key_RightBracket => ']',
+        KeyCode::Key_Circumflex => '^',
+        KeyCode::Key_Underscore => '_',
+        KeyCode::Key_Backtick => '`',
+        KeyCode::Key_LeftBrace => '{',
+        KeyCode::Key_Pipe => '|',
+        KeyCode::Key_RightBrace => '}',
+        KeyCode::Key_Tilde => '~',
         _ => return None,
     })
 }
@@ -324,17 +406,16 @@ fn get_event_key(platform_key: KeyCode, code_point: u32, modifiers: u32) -> Utf1
     }
 
     // 4. Else, if the key event has any modifier keys other than glyph modifier keys, then
-    if !is_glyph_modifier_key(platform_key) {
+    if !is_glyph_modifier_key(platform_key)
+        && let Some(mut character) = character_of_key(platform_key)
+    {
         // 1. Set key to the key string that would have been generated by this event if it had been typed with all
         //    modifier keys removed except for glyph modifier keys.
-        let mut code_point = u32::from(platform_key as u8);
-        let modifiers = remove_non_glyph_modifier_keys(modifiers);
-
-        if is_ascii_upper_alpha(code_point) && modifiers & MOD_SHIFT == 0 {
-            code_point += 0x20;
+        if remove_non_glyph_modifier_keys(modifiers) & MOD_SHIFT != 0 {
+            character.make_ascii_uppercase();
         }
 
-        if let Some(key_string) = get_event_key_string(code_point) {
+        if let Some(key_string) = get_event_key_string(character.into()) {
             return key_string;
         }
     }
@@ -428,8 +509,7 @@ fn get_event_code(platform_key: KeyCode, modifiers: u32) -> &'static str {
 
         // 3.1.2. Functional Keys, https://www.w3.org/TR/uievents-code/#key-alphanumeric-functional
         KeyCode::Key_LeftAlt => "AltLeft",
-        KeyCode::Key_RightAlt => "AltRight",
-        KeyCode::Key_AltGr => "AltGraph",
+        KeyCode::Key_RightAlt | KeyCode::Key_AltGr => "AltRight",
         KeyCode::Key_Backspace => "Backspace",
         KeyCode::Key_CapsLock => "CapsLock",
         KeyCode::Key_Menu => "ContextMenu",
@@ -673,7 +753,7 @@ impl KeyboardEvent {
         r#type: Utf16String,
         event_init_dict: KeyboardEventInit,
     ) -> WebIdlResult<Ref<Self>> {
-        let ui_event = UIEvent::new::<Self>(cx.realm(), &r#type, &event_init_dict.parent.parent);
+        let ui_event = UIEvent::new::<Self>(&r#type, &event_init_dict.parent.parent);
         let code = Utf16FlyString::from_utf16_string(&event_init_dict.code);
         Ok(Self::create(cx.vm(), ui_event, event_init_dict, code))
     }
@@ -888,27 +968,15 @@ pub(crate) fn create_keyboard_event(target: &NodeCell, platform_event: &Platform
         )
     };
 
-    // https://html.spec.whatwg.org/multipage/interaction.html#activation-triggering-input-event
-    // An activation triggering input event is any event whose isTrusted attribute is true and whose type is one of:
-    // - keydown, provided the key is neither the Esc key nor a shortcut key reserved by the user agent.
-    // NB: As the keyCode of the event says it, which is that of an input method's keydown where it has one.
-    let is_activation_triggering_input_event = platform_event.event_type == UserInputEventType::Keydown && {
-        let key_code = if platform_event.has_input_method_key_code {
-            platform_event.input_method_key_code
-        } else {
-            determine_key_code(platform_key, physical_key, unmodified_key, platform_event.code_point)
-        };
-        key_code != KeyCode::Key_Escape as u32
-    };
-
-    let (ui_event, _) = UIEvent::new_for_user_input::<KeyboardEvent>(
+    let vm = Vm::of_this_thread();
+    let (ui_event, _) = UIEvent::new_for_user_input_at::<KeyboardEvent>(
         target,
         platform_event.event_type,
         InputType::InsertText,
-        is_activation_triggering_input_event,
+        platform_event.unsafe_creation_time,
     );
     let object = create_keyboard_event_from_platform_event(
-        Vm::of_this_thread(),
+        vm,
         ui_event,
         platform_event.event_type == UserInputEventType::Keypress,
         platform_key,
@@ -928,7 +996,10 @@ pub(crate) fn create_keyboard_event(target: &NodeCell, platform_event: &Platform
             object.is_composing.set(true);
         }
     }
-    AnyEvent::from(object).event_ref()
+
+    let event = AnyEvent::from(object);
+    run_activation_notification_steps_before_dispatching(vm, event_target_of_node(target), event);
+    event.event_ref()
 }
 
 #[allow(clippy::too_many_arguments, reason = "the members of a key event from the platform")]
@@ -952,7 +1023,7 @@ fn create_keyboard_event_from_platform_event(
         },
         modifiers,
     );
-    let mut key_code = determine_key_code(platform_key, physical_key, unmodified_key, code_point);
+    let mut key_code = determine_key_code(platform_key, physical_key, unmodified_key, code_point, modifiers);
     let char_code = determine_char_code(is_keypress, code_point);
 
     // For character-producing keypress events, browsers report the character code
@@ -980,7 +1051,7 @@ fn create_keyboard_event_from_platform_event(
     KeyboardEvent::create(vm, ui_event, init, Utf16FlyString::from_utf8(code))
 }
 
-pub(crate) fn create_keyboard_event_for_create_event(vm: &Vm, time_stamp: f64) -> Ref<KeyboardEvent> {
+pub(crate) fn create_keyboard_event_for_create_event(vm: &Vm) -> Ref<KeyboardEvent> {
     let init = KeyboardEventInit {
         parent: plain_event_modifier_init(false, false, false),
         key: Utf16String::from_utf8(""),
@@ -991,7 +1062,7 @@ pub(crate) fn create_keyboard_event_for_create_event(vm: &Vm, time_stamp: f64) -
         char_code: 0,
         key_code: 0,
     };
-    let ui_event = UIEvent::new_for_create_event::<KeyboardEvent>(EventKind::Other, time_stamp);
+    let ui_event = UIEvent::new_for_create_event::<KeyboardEvent>(EventKind::Other);
     KeyboardEvent::create(vm, ui_event, init, ak::fly_string!(""))
 }
 

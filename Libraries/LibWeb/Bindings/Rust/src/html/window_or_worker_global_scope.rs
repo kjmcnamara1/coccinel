@@ -13,13 +13,14 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::borrow::Cow;
 use std::collections::HashMap;
 
-use ak::{Base64Alphabet, LastChunkHandling, Utf16String, Utf16StringUnits, decode_base64, encode_base64};
+use ak::Utf16String;
+use ak::base64;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Object, Realm, Trace, Value, Vm,
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm,
 };
+use liburl_rust::origin::Origin;
 use libweb_rust::dom::bindings as dom_bindings;
 
 use crate::bindings::callback::CallbackFunction;
@@ -43,6 +44,7 @@ use crate::css::screen::Screen;
 use crate::fetch::request::{RequestInfo, RequestInit, fetch_steps};
 use crate::html::animation_frame_callbacks;
 use crate::html::bar_prop::BarProp;
+use crate::html::environments::entry_settings_object;
 use crate::html::exception_reporting::{OmitError, report_an_exception};
 use crate::html::external::External;
 use crate::html::location::Location;
@@ -105,43 +107,43 @@ pub(crate) fn trusted_types(global_object: Gc<Object>) -> Ref<TrustedTypePolicyF
 #[derive(Default, Trace)]
 pub(crate) struct GlobalScopeObjects {
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location
-    pub(crate) location: Cell<Option<Ref<Location>>>,
+    pub(crate) location: RecordedCell<Option<Ref<Location>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-locationbar
-    pub(crate) locationbar: Cell<Option<Ref<BarProp>>>,
+    pub(crate) locationbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-menubar
-    pub(crate) menubar: Cell<Option<Ref<BarProp>>>,
+    pub(crate) menubar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-personalbar
-    pub(crate) personalbar: Cell<Option<Ref<BarProp>>>,
+    pub(crate) personalbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-scrollbars
-    pub(crate) scrollbars: Cell<Option<Ref<BarProp>>>,
+    pub(crate) scrollbars: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-statusbar
-    pub(crate) statusbar: Cell<Option<Ref<BarProp>>>,
+    pub(crate) statusbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-toolbar
-    pub(crate) toolbar: Cell<Option<Ref<BarProp>>>,
+    pub(crate) toolbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
-    pub(crate) external: Cell<Option<Ref<External>>>,
+    pub(crate) external: RecordedCell<Option<Ref<External>>>,
     /// https://wicg.github.io/speech-api/#dom-window-speechsynthesis
-    pub(crate) speech_synthesis: Cell<Option<Ref<SpeechSynthesis>>>,
+    pub(crate) speech_synthesis: RecordedCell<Option<Ref<SpeechSynthesis>>>,
     /// https://drafts.csswg.org/cssom-view/#dom-window-screen
-    pub(crate) screen: Cell<Option<Ref<Screen>>>,
-    crypto: Cell<Option<Ref<Crypto>>>,
-    caches: Cell<Option<Ref<CacheStorage>>>,
-    indexed_db: Cell<Option<Ref<IDBFactory>>>,
-    trusted_types: Cell<Option<Ref<TrustedTypePolicyFactory>>>,
+    pub(crate) screen: RecordedCell<Option<Ref<Screen>>>,
+    crypto: RecordedCell<Option<Ref<Crypto>>>,
+    caches: RecordedCell<Option<Ref<CacheStorage>>>,
+    indexed_db: RecordedCell<Option<Ref<IDBFactory>>>,
+    trusted_types: RecordedCell<Option<Ref<TrustedTypePolicyFactory>>>,
     /// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator
-    pub(crate) navigator: Cell<Option<Ref<Navigator>>>,
+    pub(crate) navigator: RecordedCell<Option<Ref<Navigator>>>,
     /// https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-location
     // NOTE: While the WorkerLocation object is created after the WorkerGlobalScope object, this is not problematic as it
     //       cannot be observed from script.
-    pub(crate) worker_location: Cell<Option<Ref<WorkerLocation>>>,
+    pub(crate) worker_location: RecordedCell<Option<Ref<WorkerLocation>>>,
     /// https://html.spec.whatwg.org/multipage/workers.html#dom-worker-navigator
-    pub(crate) worker_navigator: Cell<Option<Ref<WorkerNavigator>>>,
+    pub(crate) worker_navigator: RecordedCell<Option<Ref<WorkerNavigator>>>,
     // https://storage.spec.whatwg.org/#api
     // Each environment settings object has an associated StorageManager object.
-    pub(crate) storage_manager: Cell<Option<Ref<StorageManager>>>,
+    pub(crate) storage_manager: RecordedCell<Option<Ref<StorageManager>>>,
     // https://w3c.github.io/web-locks/#navigator-mixins
     // Each environment settings object has a LockManager object.
-    pub(crate) lock_manager: Cell<Option<Ref<LockManager>>>,
+    pub(crate) lock_manager: RecordedCell<Option<Ref<LockManager>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
     #[gc(untraced)]
     pub(crate) status: RefCell<Utf16String>,
@@ -156,13 +158,13 @@ pub(crate) struct GlobalScopeObjects {
     /// The objects that this global keeps alive while they have pending activity, by address.
     pub(crate) objects_with_pending_activity: GcRefCell<HashMap<usize, CppEventTarget>>,
     /// The associated CookieStore of a Window or a ServiceWorkerGlobalScope, https://cookiestore.spec.whatwg.org/#globals
-    pub(crate) cookie_store: Cell<Option<Ref<CookieStore>>>,
+    pub(crate) cookie_store: RecordedCell<Option<Ref<CookieStore>>>,
     /// https://w3c.github.io/ServiceWorker/#service-worker-global-scope-clients
-    pub(crate) service_worker_clients: Cell<Option<Ref<Clients>>>,
+    pub(crate) service_worker_clients: RecordedCell<Option<Ref<Clients>>>,
     /// The font computer of a WorkerGlobalScope, once something asks for its fonts. That of a Window is its document's.
-    pub(crate) worker_font_computer: Cell<Option<FontComputerRef>>,
+    pub(crate) worker_font_computer: RecordedCell<Option<FontComputerRef>>,
     /// The state of an AudioWorkletGlobalScope, which the AudioWorklet that created it makes with it.
-    pub(crate) audio_worklet_global_scope: Cell<Option<Gc<EmbedderCell<AudioWorkletGlobalScope>>>>,
+    pub(crate) audio_worklet_global_scope: RecordedCell<Option<Gc<EmbedderCell<AudioWorkletGlobalScope>>>>,
 }
 
 static GLOBAL_SCOPE_OBJECTS_CLASS: EmbedderClass<GlobalScopeObjects> = EmbedderClass::new("GlobalScopeObjects");
@@ -226,7 +228,7 @@ pub extern "C" fn web_html_clear_objects_with_pending_activity(
 pub(crate) fn global_scope_object_in<T: Interface>(
     vm: &Vm,
     realm: Gc<Realm>,
-    slot: fn(&GlobalScopeObjects) -> &Cell<Option<Ref<T>>>,
+    slot: fn(&GlobalScopeObjects) -> &RecordedCell<Option<Ref<T>>>,
     create: impl FnOnce() -> Ref<T>,
 ) -> Ref<T> {
     let objects = global_scope_objects(vm, realm);
@@ -243,7 +245,7 @@ pub(crate) fn global_scope_object_in<T: Interface>(
 pub(crate) fn wrapped_global_scope_object<T: Interface>(
     this: &DomEventTarget,
     cx: &BrandedCallContext<'_>,
-    slot: fn(&GlobalScopeObjects) -> &Cell<Option<Ref<T>>>,
+    slot: fn(&GlobalScopeObjects) -> &RecordedCell<Option<Ref<T>>>,
     create: impl FnOnce(&Vm, Gc<Realm>) -> Ref<T>,
 ) -> WebIdlResult<Value> {
     let realm = global_object_of(this).shape().realm();
@@ -286,7 +288,7 @@ pub(crate) enum TimerHandler {
     TrustedScript(Ref<TrustedScript>),
 }
 
-/// The global scope that a binding runs on, as LibWeb's exports for the bindings take it: the start of its cell.
+/// The start of the cell of the global scope that a binding runs on.
 #[inline(always)]
 pub(crate) fn global_scope_cell(this: &DomEventTarget) -> *mut c_void {
     core::ptr::from_ref(this.cell()).cast_mut().cast()
@@ -299,6 +301,19 @@ pub(crate) fn relevant_settings_object_of(this: &DomEventTarget) -> CppEnvironme
     let wrapper = unsafe { main_world_wrapper(NonNull::from(this.cell()).cast()) }
         .expect("a global scope has a wrapper in its relevant realm");
     relevant_settings_object(wrapper)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#windoworworkerglobalscope-mixin:extract-an-origin
+pub(crate) fn extract_an_origin(this: &DomEventTarget, vm: &Vm) -> Option<Origin> {
+    let relevant_origin = relevant_settings_object_of(this).origin();
+
+    // 1. If this's relevant settings object's origin is not same origin-domain with the entry settings object's origin, then return null.
+    if !relevant_origin.is_same_origin_domain(&entry_settings_object(vm).origin()) {
+        return None;
+    }
+
+    // 2. Return this's relevant settings object's origin.
+    Some(relevant_origin)
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-origin
@@ -345,23 +360,26 @@ pub(crate) fn btoa(
     data: Utf16String,
 ) -> WebIdlResult<Utf16String> {
     // The btoa(data) method must throw an "InvalidCharacterError" DOMException if data contains any character whose code point is greater than U+00FF.
-    // NB: A code point above U+00FF is either a code unit above 0xFF or a surrogate pair, whose code units are too.
-    let byte_string: Cow<'_, [u8]> = match data.as_units() {
-        Utf16StringUnits::Ascii(bytes) | Utf16StringUnits::Latin1(bytes) => Cow::Borrowed(bytes),
-        Utf16StringUnits::Utf16(units) => {
-            if units.iter().any(|&unit| unit > 0xff) {
-                return Err(Exception::Dom(
-                    "InvalidCharacterError",
-                    Utf16String::from_ascii(b"Data contains characters outside the range U+0000 and U+00FF"),
-                ));
-            }
-            Cow::Owned(units.iter().map(|&unit| unit as u8).collect())
-        }
+    let invalid_character = || {
+        Exception::dom(
+            "InvalidCharacterError",
+            "Data contains characters outside the range U+0000 and U+00FF",
+        )
     };
 
     // Otherwise, the user agent must convert data to a byte sequence whose nth byte is the eight-bit representation of the nth code point of data,
     // and then must apply forgiving-base64 encode to that byte sequence and return the result.
-    Ok(encode_base64(&byte_string, Base64Alphabet::Base64, false))
+    if base64::encoded_length(data.length_in_code_units(), false)
+        .is_none_or(|length| length > libjs_rust::api::max_js_string_length())
+    {
+        // NB: Normally the encoder checks the code units as it goes. Preserve the error order even
+        //     if the result would be too long to allocate.
+        if !ak::Utf16View::from(data.as_units()).fits_in_latin1() {
+            return Err(invalid_character());
+        }
+        return Err(Exception::range_error("Invalid string length"));
+    }
+    base64::encode_latin1(&data).ok_or_else(invalid_character)
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#dom-atob
@@ -371,18 +389,18 @@ pub(crate) fn atob(
     data: Utf16String,
 ) -> WebIdlResult<ByteString> {
     // 1. Let decodedData be the result of running forgiving-base64 decode on data.
-    let decoded_data = decode_base64(data.as_units(), Base64Alphabet::Base64, LastChunkHandling::Loose, None);
+    let decoded_data = base64::decode_to_latin1(&data);
 
     // 2. If decodedData is failure, then throw an "InvalidCharacterError" DOMException.
-    if decoded_data.error.is_some() {
-        return Err(Exception::Dom(
+    let Some(decoded_data) = decoded_data else {
+        return Err(Exception::dom(
             "InvalidCharacterError",
-            Utf16String::from_ascii(b"Input string is not valid base64 data"),
+            "Input string is not valid base64 data",
         ));
-    }
+    };
 
     // 3. Return decodedData.
-    Ok(ByteString::from_bytes(decoded_data.bytes))
+    Ok(ByteString::from_latin1_string(decoded_data))
 }
 
 /// The global object of the global scope, a Window or a WorkerGlobalScope: its wrapper in the main world.

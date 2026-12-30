@@ -13,6 +13,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
     Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, IntegrityLevel, MarkedVec, Must, Object, Realm,
     Trace, Value, Vm,
@@ -23,7 +24,7 @@ use liburl_rust::url::{BasicParseOptions, ExcludeFragment, Url, basic_parse};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent, set_event_handler_attribute};
+use crate::bindings::event_target::{CppEventTarget, set_event_handler_attribute};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
     Interface, Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context,
@@ -124,12 +125,6 @@ impl Wrappable for ServiceWorkerContainer {
     }
 }
 
-impl GetTheParent for ServiceWorkerContainer {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 /// What the methods of a container read of its service worker client.
 pub(crate) struct ServiceWorkerClient {
     pub(crate) api_base_url: Url,
@@ -200,6 +195,11 @@ pub(crate) enum ServiceWorkerRequestKind {
 // SAFETY: A kind of request holds no cells.
 unsafe impl Trace for ServiceWorkerRequestKind {
     fn trace<'c>(&'c self, _: &mut libjs_rust::api::Visitor<'c>) {}
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The value holds no cells.
+        unsafe { EdgeStores::assume_no_edges() }
+    }
 }
 
 #[derive(Trace)]
@@ -475,9 +475,9 @@ impl ServiceWorkerContainer {
         // 6. If clientURL's origin is not same origin with client's origin, then return a promise rejected with a
         //    "SecurityError" DOMException.
         if !client_url.origin().is_same_origin(&client.origin) {
-            return reject(Exception::Dom(
+            return reject(Exception::dom(
                 "SecurityError",
-                Utf16String::from_utf8("clientURL is not the same origin as the client's origin"),
+                "clientURL is not the same origin as the client's origin",
             ));
         }
 
@@ -664,9 +664,9 @@ pub(crate) fn schedule_job(
     {
         promise.reject_with_exception(
             vm,
-            Exception::Dom(
+            Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_utf8("The service worker client's document is not fully active"),
+                "The service worker client's document is not fully active",
             ),
         );
         return;
@@ -726,10 +726,7 @@ pub(crate) fn service_worker_job_settled(vm: &Vm, request: PendingRequestRef, re
                 .reject_with_exception(vm, Exception::type_error("Service worker registration failed")),
             ServiceWorkerJobResult::SecurityError => settlement.promise.reject_with_exception(
                 vm,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("Service worker registration is not allowed"),
-                ),
+                Exception::dom("SecurityError", "Service worker registration is not allowed"),
             ),
         });
     });
@@ -933,7 +930,7 @@ fn dispatch_client_message(vm: &Vm, realm: Gc<Realm>, message: ClientMessage) {
         event_init.origin = UsvString::from_utf8(&message.origin);
         event_init.source = Some(MessageEventSource::ServiceWorker(source));
         let Ok(deserialize_record) = deserialize_record else {
-            let event = MessageEvent::create(vm, realm, &Utf16String::from_utf8("messageerror"), event_init, None);
+            let event = MessageEvent::create(vm, &Utf16String::from_utf8("messageerror"), event_init, None);
             event.event().core().set_is_trusted(true);
             destination.event_target.dispatch_event(event);
             return;
@@ -954,7 +951,7 @@ fn dispatch_client_message(vm: &Vm, realm: Gc<Realm>, message: ClientMessage) {
         //        the ports attribute initialized to newPorts.
         event_init.data = deserialize_record.deserialized.into();
         event_init.ports = new_ports;
-        let event = MessageEvent::create(vm, realm, &Utf16String::from_utf8("message"), event_init, None);
+        let event = MessageEvent::create(vm, &Utf16String::from_utf8("message"), event_init, None);
         event.event().core().set_is_trusted(true);
         destination.event_target.dispatch_event(event);
     });
@@ -973,7 +970,7 @@ pub(crate) fn notify_controller_change(vm: &Vm, realm: Gc<Realm>) {
         realm,
         |vm, realm| {
             let container = ServiceWorkerContainer::of_service_worker_client(vm, realm);
-            let event = Event::create(realm, "controllerchange", false, false, false);
+            let event = Event::create("controllerchange", false, false, false);
             event.core().set_is_trusted(true);
             container.event_target.dispatch_event(event);
         },

@@ -16,7 +16,7 @@ use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
@@ -60,12 +60,6 @@ impl Wrappable for PermissionStatus {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for PermissionStatus {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -159,7 +153,7 @@ impl PermissionStatus {
 
         // 4. Queue a task on the permissions task source to fire an event named change at status.
         queue_a_global_task(vm, global, TaskSource::Permissions, this, |_, this| {
-            let event = Event::create(this.realm, "change", false, false, false);
+            let event = Event::create("change", false, false, false);
             this.event_target.dispatch_event(event);
         });
     }

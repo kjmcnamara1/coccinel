@@ -15,7 +15,6 @@ use crate::painting::corner_shape::{CornerShapes, Insets, append_border_contour_
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::recorder::{DisplayListRecorder, PaintStyleOrColor, StrokePathParams};
 use crate::painting::force_dark::ForceDarkRole;
-use crate::painting::paintable_geometry;
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::paint::border::{
     self, BorderDataDevicePixels, BordersDataDevicePixels, paint_all_borders,
@@ -31,7 +30,6 @@ pub(crate) fn paint_outline_phase<O: Observer>(recorder: &mut PaintRecorder<'_, 
         node,
         recorder.inputs.accessibility_focus_target,
         || recorder.window_is_focused(),
-        recorder.inputs.outline_auto_color.0,
     );
     if outline.is_some() {
         for (border_box_rect, border_radii) in recorder.border_boxes_of_fragments(paintable) {
@@ -55,12 +53,11 @@ pub(crate) fn outline_data_and_offset(
     node: NodeSlotId,
     accessibility_focus_target: Option<NodeSlotId>,
     window_is_focused: impl FnOnce() -> bool,
-    auto_outline_color: u32,
 ) -> (Option<crate::painting::style_queries::OutlineData>, CssPixels) {
     let outline = if Some(node) == accessibility_focus_target {
-        Some(crate::painting::style_queries::auto_outline_data(auto_outline_color))
+        Some(crate::painting::style_queries::auto_outline_data())
     } else {
-        crate::painting::style_queries::outline_data(arena, node, window_is_focused, auto_outline_color)
+        crate::painting::style_queries::outline_data(arena, node, window_is_focused)
     };
     (outline, crate::painting::style_queries::outline_offset(arena, node))
 }
@@ -286,7 +283,7 @@ fn paint_focused_area_outline<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
     if outline.image != paintable || !recorder.window_is_focused() {
         return;
     }
-    let image_rect = paintable_geometry::absolute_rect(recorder.source, paintable);
+    let image_rect = recorder.content_box_rect(paintable);
     let Some(path) = recorder.source.image_map_area_shape_path(
         outline.image,
         outline.area,
@@ -297,7 +294,7 @@ fn paint_focused_area_outline<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
     };
     let converter = recorder.converter;
     let scale = recorder.inputs.device_pixels_per_css_pixel as f32;
-    let color = recorder.inputs.outline_auto_color;
+    let color = crate::painting::style_queries::auto_outline_color();
     let device_origin = converter.rounded_device_point(image_rect.location());
     let transformed = path.copy_transformed([scale, 0.0, 0.0, scale, device_origin.x as f32, device_origin.y as f32]);
 

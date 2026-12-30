@@ -30,6 +30,7 @@
 #include <LibGfx/Palette.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/SystemTheme.h>
+#include <LibIPC/Limits.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
@@ -45,6 +46,7 @@
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
 #include <UI/Qt/FindInPageWidget.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
 #include <UI/Qt/ScreenshotViewer.h>
@@ -122,14 +124,12 @@ constexpr bool AllocatedWithSystemAllocator<QKeyEvent> = true;
 
 namespace Ladybird {
 
-// A website color scheme of its own wins over the interface theme, so pages can stay light in a dark window.
+// The system preference for websites is independent of the browser's own appearance.
 static bool websites_prefer_dark()
 {
     auto const& appearance = Application::settings().appearance();
     switch (appearance.website_color_scheme) {
     case WebView::ThemePreference::System:
-        if (appearance.interface_theme != WebView::ThemePreference::System)
-            return appearance.interface_theme == WebView::ThemePreference::Dark;
         return SystemAppearance::the().prefers_dark();
     case WebView::ThemePreference::Light:
         return false;
@@ -168,6 +168,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
               .page_host_id = initial_state.id_of_page_host_in_hub,
               .websites_prefer_dark = websites_prefer_dark(),
               .is_tab = initial_state.is_tab,
+              .wait_for_window_report = initial_state.wait_for_window_report,
+              .restore_extension_values_from = initial_state.restore_extension_values_from,
+              .duplicate = initial_state.duplicate,
           })
 {
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
@@ -699,6 +702,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_9, Web::UIEvents::Key_9 },
         { Qt::Key_A, Web::UIEvents::Key_A },
         { Qt::Key_Alt, Web::UIEvents::Key_LeftAlt },
+        { Qt::Key_AltGr, Web::UIEvents::Key_AltGr },
         { Qt::Key_Ampersand, Web::UIEvents::Key_Ampersand },
         { Qt::Key_Apostrophe, Web::UIEvents::Key_Apostrophe },
         { Qt::Key_AsciiCircum, Web::UIEvents::Key_Circumflex },
@@ -763,6 +767,11 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_Left, Web::UIEvents::Key_Left },
         { Qt::Key_Less, Web::UIEvents::Key_LessThan },
         { Qt::Key_M, Web::UIEvents::Key_M },
+        { Qt::Key_MediaNext, Web::UIEvents::Key_NextTrack },
+        { Qt::Key_MediaPlay, Web::UIEvents::Key_PlayPause },
+        { Qt::Key_MediaPrevious, Web::UIEvents::Key_PreviousTrack },
+        { Qt::Key_MediaStop, Web::UIEvents::Key_Stop },
+        { Qt::Key_MediaTogglePlayPause, Web::UIEvents::Key_PlayPause },
         { Qt::Key_Menu, Web::UIEvents::Key_Menu },
         { Qt::Key_Meta, Web::UIEvents::Key_LeftSuper },
         { Qt::Key_Minus, Web::UIEvents::Key_Minus },
@@ -776,6 +785,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_ParenLeft, Web::UIEvents::Key_LeftParen },
         { Qt::Key_ParenRight, Web::UIEvents::Key_RightParen },
         { Qt::Key_Paste, Web::UIEvents::Key_Paste },
+        { Qt::Key_Pause, Web::UIEvents::Key_PauseBreak },
         { Qt::Key_Percent, Web::UIEvents::Key_Percent },
         { Qt::Key_Period, Web::UIEvents::Key_Period },
         { Qt::Key_Plus, Web::UIEvents::Key_Plus },
@@ -1434,6 +1444,12 @@ void WebContentView::dragEnterEvent(QDragEnterEvent* event)
     if (!event->mimeData()->hasUrls())
         return;
 
+    // The page gets every file as an attachment of a single message.
+    if (static_cast<size_t>(event->mimeData()->urls().size()) > IPC::MAX_MESSAGE_FD_COUNT) {
+        event->ignore();
+        return;
+    }
+
     enqueue_native_event(Web::DragEvent::Type::DragStart, *event);
     event->acceptProposedAction();
 }
@@ -1587,11 +1603,6 @@ void WebContentView::did_change_whether_page_host_shows_view()
 #else
     update();
 #endif
-}
-
-void WebContentView::did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect)
-{
-    (void)damage_rect;
 }
 
 #if !defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
@@ -2492,6 +2503,7 @@ void WebContentView::did_open_view()
     update_viewport_size();
     set_system_visibility_state(isVisible() ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
     set_has_system_focus(hasFocus());
+    emit view_opened_on_retry();
 }
 
 void WebContentView::update_viewport_size()
@@ -3328,13 +3340,12 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
                 return;
             }
             auto const& bitmap = *image_cursor.bitmap.bitmap();
-            auto qimage = image_borrowing_bitmap(bitmap);
+            auto qimage = image_from_bitmap(bitmap);
             if (qimage.isNull()) {
                 dbgln("Failed to set cursor: Null QImage.");
                 return;
             }
-            // NB: QPixmap can share the image's pixels, and the system may draw the cursor after we unmap the bitmap.
-            auto qpixmap = QPixmap::fromImage(qimage.copy());
+            auto qpixmap = QPixmap::fromImage(qimage);
             if (qpixmap.isNull()) {
                 dbgln("Failed to set cursor: Couldn't create QPixmap from QImage.");
                 return;
@@ -3379,6 +3390,10 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
 
 void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
+    if (request.hide_default_items && request.extension_menus.is_empty()) {
+        HubConnection::the().async_view_hide_extension_menu(view_id(), request.id);
+        return;
+    }
     auto& menu = create_context_menu(*this, request);
     execute_context_menu_later(m_context_menu, menu, map_point_to_global_position(request.widget_position));
 }

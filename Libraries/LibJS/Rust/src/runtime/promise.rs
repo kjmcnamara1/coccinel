@@ -5,7 +5,6 @@
  */
 
 use core::cell::Cell;
-use core::ops::Deref;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -16,7 +15,7 @@ use crate::gc::defer_gc::DeferGc;
 use crate::gc::heap_function::create_heap_function;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::member::NullableMember;
+use crate::layout::member::{NullableMember, RecordedCell};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
@@ -361,20 +360,12 @@ pub struct Promise {
     has_resolver: Cell<bool>,
     /// [[PromiseFulfillReactions]] and [[PromiseRejectReactions]], as a list that starts at the reactions added last.
     reactions: NullableMember<PromiseReaction>,
-    result: Cell<Value>, // [[PromiseResult]]
+    result: RecordedCell<Value>, // [[PromiseResult]]
 }
 
 const _: () = assert!(size_of::<Promise>() == 48);
 
 define_cell!(Promise, Object, extends: [Object]);
-
-impl Deref for Promise {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Promise {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<Promise> {
@@ -394,7 +385,7 @@ impl Promise {
             is_handled: Cell::new(false),
             has_resolver: Cell::new(false),
             reactions: NullableMember::null(),
-            result: Cell::new(Value::UNDEFINED),
+            result: RecordedCell::new(Value::UNDEFINED),
         }
     }
 

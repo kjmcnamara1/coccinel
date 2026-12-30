@@ -35,6 +35,7 @@ use crate::editing::spelling::{self, Spelling};
 use crate::editing::writing_suggestions::{self, WritingSuggestions};
 use crate::html::focus::focused_area;
 use crate::html::text_control;
+use crate::page;
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
 
@@ -169,6 +170,7 @@ pub(crate) fn update_follows_caret(document: NodeRef) {
 }
 
 /// A node that the editing state holds weakly, which dies as soon as nothing else keeps it alive.
+#[derive(Clone)]
 pub(crate) struct WeakNode(WeakImpl);
 
 impl WeakNode {
@@ -283,5 +285,5 @@ pub(crate) fn did_end_composition(main_thread: &mut MainThread<'_>, document: No
     let tasks = spelling::did_end_composition(document, services)
         | writing_suggestions::did_end_composition(document, services);
     update_follows_caret(document);
-    hooks::queue_user_edit_tasks(main_thread, document, tasks);
+    page::queue_editing_tasks(document, tasks);
 }

@@ -401,7 +401,7 @@ pub(super) fn linear_document() -> (StyleEngine, Vec<StyleNodeID>) {
     (engine, nodes)
 }
 
-fn nested_document() -> (StyleEngine, Vec<StyleNodeID>) {
+pub(super) fn nested_document() -> (StyleEngine, Vec<StyleNodeID>) {
     let mut engine = StyleEngine::new();
     let mut raw = [0_u32; 4];
     engine.allocate_style_nodes(&mut raw);
@@ -502,10 +502,7 @@ fn container_conditions_evaluate_over_any_record_source() {
     };
     // `@container card`, which holds wherever a container of that name is above the subject.
     let conditions = [std::sync::Arc::new(ContainerConditionsData {
-        conditions: Box::new([ContainerConditionData {
-            name: Some(CssString::from_utf16(&name)),
-            query: None,
-        }]),
+        conditions: Box::new([ContainerConditionData::new(Some(CssString::from_utf16(&name)), None)]),
     })];
     let installed = engine
         .retained
@@ -879,7 +876,9 @@ fn rule_existence_commits_at_the_transaction_barrier() {
     assert!(!engine.current_rule_is_live(rule));
     let transaction = engine.take_transaction();
     assert!(!engine.rules.rule_is_live(rule));
+    assert!(engine.rules.has_departed_rules());
     engine.release_transaction(transaction);
+    assert!(!engine.rules.has_departed_rules());
 }
 
 #[test]
@@ -1095,6 +1094,29 @@ fn engine_atom_reuse_replaces_custom_property_names() {
         engine.custom_property_environments.name(new_name).unwrap().raw(),
         new_text.raw_identity()
     );
+}
+
+#[test]
+fn a_sweep_keeps_the_names_of_inline_custom_properties() {
+    let (mut engine, nodes) = linear_document();
+    let block = native_rules("* { --retained-inline-property: auto; }")
+        .rule_at(0)
+        .cascade_declarations()
+        .unwrap();
+    super::bridge::register_element_custom_properties(&mut engine, nodes[0], block.custom_properties());
+    let name = engine
+        .atoms
+        .intern(&ak::Utf16FlyString::from_utf8("--retained-inline-property"));
+    discard_transaction(&mut engine);
+    for raw in 0x2000..0x2100 {
+        engine.atoms.intern_test_token(raw);
+    }
+
+    engine.sweep_style_atoms();
+
+    let reclaimed = &engine.host.reclaimed_style_atoms;
+    assert!(!reclaimed.is_empty());
+    assert!(!reclaimed.iter().any(|reclaimed| reclaimed.atom == name));
 }
 
 fn style_row(style_node: u32, pseudo_kind: u8, record: u64) -> bridge::FfiStyleDelta {

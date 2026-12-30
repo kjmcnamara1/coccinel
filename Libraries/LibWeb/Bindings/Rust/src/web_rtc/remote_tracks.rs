@@ -184,13 +184,8 @@ impl<'vm> RemoteTrackChanges<'vm> {
         for init in self.track_event_inits.values().iter() {
             let event = RTCTrackEvent::create(
                 self.vm,
-                connection.realm(),
                 &Utf16String::from_ascii(b"track"),
-                &EventInit {
-                    bubbles: false,
-                    cancelable: false,
-                    composed: false,
-                },
+                &EventInit::default(),
                 init.receiver,
                 init.track,
                 &init.streams,
@@ -201,7 +196,7 @@ impl<'vm> RemoteTrackChanges<'vm> {
 
         // For each track in muteTracks, set the muted state of track to the value true.
         for track in self.mute_tracks.values().iter() {
-            track.set_muted(self.vm, true);
+            track.set_muted(true);
         }
     }
 }

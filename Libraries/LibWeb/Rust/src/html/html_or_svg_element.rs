@@ -8,9 +8,8 @@
 //! The nonce and the autofocus steps of the HTML, SVG and MathML elements, which include HTMLOrSVGOrMathMLElement.
 //! https://html.spec.whatwg.org/multipage/dom.html#htmlorsvgelement
 
-use crate::dom::attributes::{changed_attribute_value, name_filter_bit};
+use crate::dom::attributes::{changed_attribute_value, literal_name_filter_bit};
 use crate::dom::element::as_element;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -60,11 +59,15 @@ pub(crate) fn is_html_or_svg_or_math_ml_element(node: NodeRef) -> bool {
         || class.is_a(NodeClassId::MathMLElement)
 }
 
-fn attribute_value<'a>(main_thread: &'a MainThread<'_>, element: NodeRef, name: usize) -> Option<&'a StringField> {
+/// The value of the attribute `name` of `element`, where `filter_bit` is the bit of the subtree name filters for `name`.
+fn attribute_value<'a>(
+    main_thread: &'a MainThread<'_>,
+    element: NodeRef,
+    name: usize,
+    filter_bit: u64,
+) -> Option<&'a StringField> {
     let element = as_element(main_thread, element);
     // OPTIMIZATION: The subtree name filter rules out the attribute for most elements without a lookup.
-    // SAFETY: The callers name static strings.
-    let filter_bit = unsafe { name_filter_bit(name) };
     if element.subtree_name_filter() & filter_bit == 0 {
         return None;
     }
@@ -107,7 +110,14 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
 
     // 6. If insertedNode is an element with an autofocus attribute and is in a document tree, then register an
     //    autofocus candidate given insertedNode.
-    if attribute_value(main_thread, inserted_node, ak::fly_string_raw!("autofocus")).is_some()
+    const AUTOFOCUS_FILTER_BIT: u64 = literal_name_filter_bit("autofocus");
+    if attribute_value(
+        main_thread,
+        inserted_node,
+        ak::fly_string_raw!("autofocus"),
+        AUTOFOCUS_FILTER_BIT,
+    )
+    .is_some()
         && is_in_a_document_tree(inserted_node)
     {
         register_an_autofocus_candidate(main_thread, inserted_node);
@@ -122,8 +132,9 @@ fn hide_an_elements_nonce(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // 2. If CSP list contains a header-delivered Content Security Policy, and element has a nonce content attribute
     //    whose value is not the empty string:
+    const NONCE_FILTER_BIT: u64 = literal_name_filter_bit("nonce");
     // SAFETY: The document is live.
-    if attribute_value(main_thread, element, ak::fly_string_raw!("nonce"))
+    if attribute_value(main_thread, element, ak::fly_string_raw!("nonce"), NONCE_FILTER_BIT)
         .is_some_and(|nonce| !nonce.units().is_empty())
         && unsafe { web_html_document_has_header_delivered_csp(element.document()) }
     {
@@ -141,11 +152,4 @@ fn hide_an_elements_nonce(main_thread: &mut MainThread<'_>, element: NodeRef) {
         // 2.3. Set element's [[CryptographicNonce]] to nonce.
         set_nonce(main_thread, element, nonce);
     }
-}
-
-/// The [[CryptographicNonce]] of `element`, as the raw word of a string that the caller owns.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_nonce(element: EntryNode<'_>) -> usize {
-    let (_main_thread, element) = element.enter();
-    nonce(element).into_raw()
 }

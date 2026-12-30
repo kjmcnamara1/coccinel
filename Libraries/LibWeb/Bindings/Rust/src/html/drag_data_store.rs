@@ -10,6 +10,7 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::compositor::connection::CompositorConnection;
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -19,8 +20,8 @@ use libjs_rust::api::{Gc, Realm, Utf16View, Vm};
 
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::compositor_connection::{CompositorConnection, CompositorContext};
+use crate::bindings::interface::{Ref, allocate};
+use crate::compositor_connection::CompositorContext;
 use crate::entries_api::file_system_entry::AnyFileSystemEntry;
 use crate::entries_api::file_system_file_entry::FileSystemFileEntry;
 use crate::file_api::blob::{BlobPropertyBag, EndingType};
@@ -29,9 +30,11 @@ use crate::file_api::file::{File, FilePropertyBag};
 unsafe extern "C" {
     fn web_drag_data_store_delete_byte_buffer(owner: NonNull<NativeByteBuffer>);
     /// The image that a script sets the element as. Answers false if the element has no rendering.
+    #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
     fn web_drag_data_store_generate_drag_image(element: NonNull<c_void>, image: &mut NativeDragImage) -> bool;
     /// The drag data store default feedback for a drag of the element that started at the point, in the coordinates of
     /// the viewport. Answers false if the element has no rendering.
+    #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
     fn web_drag_data_store_generate_default_feedback(
         element: *mut c_void,
         drag_origin_x: f64,
@@ -70,7 +73,7 @@ impl Drop for NativeFileBytes {
 /// kept over, or null for an image that shows nothing. The size and the hot spot are in CSS pixels.
 #[repr(C)]
 struct NativeDragImage {
-    connection: *mut c_void,
+    connection: *const CompositorConnection,
     snapshot_token: u64,
     width: f64,
     height: f64,
@@ -88,22 +91,20 @@ pub(super) struct DragImage {
 }
 
 struct Snapshot {
-    connection: CompositorConnection,
+    connection: Rc<CompositorConnection>,
     token: u64,
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
         self.connection.post(ReleaseSnapshot { token: self.token });
-        // SAFETY: The value owns a reference to the connection, which it does not use after this.
-        unsafe { self.connection.release() };
     }
 }
 
 impl DragImage {
     fn generate(generate: impl FnOnce(&mut NativeDragImage) -> bool) -> Option<Self> {
         let mut image = NativeDragImage {
-            connection: core::ptr::null_mut(),
+            connection: core::ptr::null(),
             snapshot_token: 0,
             width: 0.0,
             height: 0.0,
@@ -111,9 +112,9 @@ impl DragImage {
             hot_spot_y: 0.0,
         };
         generate(&mut image).then(|| Self {
-            snapshot: NonNull::new(image.connection).map(|connection| Snapshot {
-                // SAFETY: LibWeb hands over a reference to the connection, which the snapshot keeps.
-                connection: unsafe { CompositorConnection::lent(connection) },
+            // SAFETY: LibWeb hands over a reference to the connection, which the snapshot keeps.
+            snapshot: unsafe { CompositorConnection::adopt(image.connection) }.map(|connection| Snapshot {
+                connection,
                 token: image.snapshot_token,
             }),
             size: (image.width, image.height),
@@ -336,11 +337,10 @@ impl DragDataStore {
     }
 
     pub(super) fn add_file(&self, file: Ref<File>) {
-        let blob = file.parent();
-        let type_string = Utf16FlyString::from_utf16_string(&blob.type_string().to_ascii_lowercase());
+        let type_string = Utf16FlyString::from_utf16_string(&file.type_string().to_ascii_lowercase());
         self.add_file_data(
             type_string,
-            FileBytes::Rust(blob.raw_bytes().to_vec()),
+            FileBytes::Rust(file.raw_bytes().to_vec()),
             file.name_string().clone(),
             Some(file.last_modified_value()),
         );

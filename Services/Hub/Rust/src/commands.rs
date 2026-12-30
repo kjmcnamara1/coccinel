@@ -16,6 +16,7 @@ unsafe extern "C" {
     pub fn hub_quit();
     pub fn hub_prepare_close(view: *mut CppView) -> PreparedClose;
     pub fn hub_close_immediately(view: *mut CppView);
+    pub fn hub_keep_extension_session_values(source: u64, is_window: bool, tab: *const CppView);
 }
 
 macro_rules! application_commands {
@@ -371,6 +372,22 @@ impl Handler for Rc<Service> {
         Ok(messages::ViewNeedsBeforeunloadCheckResponse { needs_check })
     }
 
+    fn view_close_preflight_state(
+        &mut self,
+        message: messages::ViewClosePreflightState,
+    ) -> Result<messages::ViewClosePreflightStateResponse, Misbehavior> {
+        let view = self.browser.with_traversable(message.view_id);
+        Ok(message.apply(view))
+    }
+
+    fn view_confirm_extension_close(
+        &mut self,
+        message: messages::ViewConfirmExtensionClose,
+    ) -> Result<messages::ViewConfirmExtensionCloseResponse, Misbehavior> {
+        let view = self.browser.with_traversable(message.view_id);
+        Ok(message.apply(view))
+    }
+
     fn view_session_history_traversal_items(
         &mut self,
         message: messages::ViewSessionHistoryTraversalItems,
@@ -379,6 +396,30 @@ impl Handler for Rc<Service> {
             -1 | 1 => self.browser.with_traversable(message.view_id),
             _ => None,
         };
+        Ok(message.apply(view))
+    }
+
+    fn view_bookmark_menu_items(
+        &mut self,
+        message: messages::ViewBookmarkMenuItems,
+    ) -> Result<messages::ViewBookmarkMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
+        Ok(message.apply(view))
+    }
+
+    fn view_tab_menu_items(
+        &mut self,
+        message: messages::ViewTabMenuItems,
+    ) -> Result<messages::ViewTabMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
+        Ok(message.apply(view))
+    }
+
+    fn view_tools_menu_items(
+        &mut self,
+        message: messages::ViewToolsMenuItems,
+    ) -> Result<messages::ViewToolsMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
         Ok(message.apply(view))
     }
 
@@ -405,7 +446,7 @@ impl Handler for Rc<Service> {
         let discarded_tab_state_id = self
             .browser
             .with_traversable(message.view_id)
-            .and_then(|view| view.keep_state_for_discarding());
+            .and_then(|view| view.keep_state_for_discarding(message.generation));
         Ok(messages::ViewKeepStateForDiscardingResponse { discarded_tab_state_id })
     }
 
@@ -447,6 +488,9 @@ impl Handler for Rc<Service> {
     // Extension commands and toolbar actions belong to tabs, never popups or picture-in-picture windows.
     view_commands! { tab {
         extension_command_activated => ExtensionCommandActivated,
+        view_extension_omnibox_query => ViewExtensionOmniboxQuery,
+        view_delete_extension_suggestion => ViewDeleteExtensionSuggestion,
+        view_extension_omnibox_entered => ViewExtensionOmniboxEntered,
     } }
 
     fn extension_action_clicked(&mut self, message: messages::ExtensionActionClicked) -> Result<(), Misbehavior> {
@@ -476,12 +520,28 @@ impl Handler for Rc<Service> {
         Ok(message.apply(view))
     }
 
+    fn extension_keep_session_values(
+        &mut self,
+        message: messages::ExtensionKeepSessionValues,
+    ) -> Result<(), Misbehavior> {
+        let tab = if message.is_window {
+            None
+        } else {
+            self.browser.tab_for_closed_session(message.source)
+        };
+        let view = tab.as_ref().map_or(std::ptr::null(), |tab| tab.as_ptr().cast_const());
+        // SAFETY: We retain the optional tab for the duration of the call.
+        unsafe { hub_keep_extension_session_values(message.source, message.is_window, view) };
+        Ok(())
+    }
+
     application_commands! {
         add_web_ui_page => AddWebUiPage,
         send_web_ui_message => SendWebUiMessage,
         toggle_devtools_enabled => ToggleDevtoolsEnabled,
         check_for_updates => CheckForUpdates,
         skip_update_version => SkipUpdateVersion,
+        download_update => DownloadUpdate,
         set_preferred_contrast => SetPreferredContrast,
         set_preferred_motion => SetPreferredMotion,
         set_user_agent_string => SetUserAgentString,
@@ -524,9 +584,12 @@ impl Handler for Rc<Service> {
         pause_active_downloads => PauseActiveDownloads,
         cancel_unresumable_downloads => CancelUnresumableDownloads,
         window_did_report => WindowDidReport,
+        bookmark_changed => BookmarkChanged,
         history_page_visited => HistoryPageVisited,
+        history_title_changed => HistoryTitleChanged,
         history_pages_removed => HistoryPagesRemoved,
-        closed_tabs_changed => ClosedTabsChanged,
+        closed_sessions_changed => ClosedSessionsChanged,
+        extension_release_session_values => ExtensionReleaseSessionValues,
         update_settings => UpdateSettings,
         set_private_force_dark_for_host => SetPrivateForceDarkForHost,
         destroy_view => DestroyView,
@@ -548,6 +611,7 @@ impl Handler for Rc<Service> {
         view_ignore_misspelling => ViewIgnoreMisspelling,
         view_learn_misspelling => ViewLearnMisspelling,
         view_do_context_menu_navigation_action => ViewDoContextMenuNavigationAction,
+        view_hide_extension_menu => ViewHideExtensionMenu,
         view_set_reports_session_history => ViewSetReportsSessionHistory,
         view_set_compositor_layer_hidden => ViewSetCompositorLayerHidden,
         view_set_selected_compositor_layers => ViewSetSelectedCompositorLayers,
@@ -559,6 +623,7 @@ impl Handler for Rc<Service> {
         view_set_viewport => ViewSetViewport,
         view_set_system_theme => ViewSetSystemTheme,
         view_set_screen_rects => ViewSetScreenRects,
+        view_allow_scripts_to_close => ViewAllowScriptsToClose,
         view_set_pinned => ViewSetPinned,
         view_set_current_tab_of_window => ViewSetCurrentTabOfWindow,
         view_get_source => ViewGetSource,
@@ -574,7 +639,6 @@ impl Handler for Rc<Service> {
         view_set_site_permission => ViewSetSitePermission,
         view_set_page_background_color_to_system_canvas => ViewSetPageBackgroundColorToSystemCanvas,
         view_load => ViewLoad,
-        view_load_html => ViewLoadHtml,
         view_find_in_page => ViewFindInPage,
         view_set_window_position => ViewSetWindowPosition,
         view_set_window_size => ViewSetWindowSize,

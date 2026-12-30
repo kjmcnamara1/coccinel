@@ -12,7 +12,8 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashMap;
 
-use ak::{Base64Alphabet, Utf16String, Utf16StringUnits, encode_base64};
+use ak::Utf16String;
+use ak::base64;
 use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpace};
 use libcompositing_rust::display_list::commands::CanvasId;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
@@ -22,6 +23,7 @@ use libgc_api::WeakImpl;
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::{IntRect, IntSize};
 use libjs_rust::api::{ThrowCompletionOr, Trace, Value, Vm};
+use libweb_rust::compositor::connection::CompositorConnection;
 use libweb_rust::dom::bindings::{
     self as dom_bindings, CanvasContextMode, CanvasPresentation, OnMainThread, ReflectedAttribute,
 };
@@ -41,7 +43,7 @@ use crate::bindings::world::{self, BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::Canvas;
 use crate::canvas_2d::exports::{create_on_screen_context, notify_backing_storage_lost};
-use crate::compositor_connection::{CompositorConnection, SharedBuffer};
+use crate::compositor_connection::SharedBuffer;
 use crate::file_api::blob::Blob;
 use crate::html::canvas_bitmap::{CanvasBitmap, ReadIn, bitmap_size_for_dimensions, read_in_for_serialization};
 use crate::html::canvas_rendering_context2d::CanvasRenderingContext2D;
@@ -52,17 +54,15 @@ use crate::html::offscreen_canvas::{OffscreenCanvas, PlaceholderLink, serialize_
 use crate::html::predefined_color_space::PredefinedColorSpace;
 use crate::media_capture::media_stream::MediaStream;
 use crate::web_gl::exports::create_context;
-use crate::web_gl::state::{ContextRef, ContextState as WebGLContext, WebGLVersion, drawing_buffer_dimension};
+use crate::web_gl::state::{ContextRef, ContextState as WebGLContext, WebGLVersion};
 use crate::web_gl::web_gl_rendering_context::WebGLRenderingContext;
 use crate::web_gl::web_gl_rendering_context_base::WebGLContextAttributes;
 use crate::web_gl::web_gl2_rendering_context::WebGL2RenderingContext;
 
 unsafe extern "C" {
     /// The Web::Compositor::CompositorConnection of the page of the canvas element, or null if it has none.
-    fn web_html_canvas_element_compositor_connection(canvas: *mut c_void) -> *mut c_void;
-
-    /// The frame with its pixels taken to be in sRGB, allocated with new.
-    fn web_canvas_frame_reinterpreted_in_srgb(frame: *const c_void) -> *mut c_void;
+    #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
+    fn web_html_canvas_element_compositor_connection(canvas: *mut c_void) -> *const CompositorConnection;
 
     /// Queues an element task on the canvas blob serialization task source given the canvas element, which runs the
     /// steps with the cell.
@@ -136,7 +136,7 @@ impl RenderingContextSettings {
     }
 
     /// The settings, which are an ImageBitmapRenderingContextSettings.
-    fn bitmap_renderer_settings(&self) -> ImageBitmapRenderingContextSettings {
+    pub(crate) fn bitmap_renderer_settings(&self) -> ImageBitmapRenderingContextSettings {
         match self {
             Self::ImageBitmapRenderingContextSettings(settings) => *settings,
             _ => unreachable!("the context id of a bitmap renderer converts its options to its settings"),
@@ -285,19 +285,7 @@ pub(crate) fn frame(this: &DomNode, read_in: ReadIn) -> Option<ImageFrameHandle>
         Some(RenderingContext::CanvasRenderingContext2D(context)) => CanvasBitmap::TwoD(context),
         Some(RenderingContext::WebGLRenderingContext(context)) => CanvasBitmap::WebGL(context),
         Some(RenderingContext::WebGL2RenderingContext(context)) => CanvasBitmap::WebGL(context),
-        Some(RenderingContext::ImageBitmapRenderingContext(context)) => {
-            if let Some(frame) = context.valid_output_bitmap() {
-                return match read_in {
-                    ReadIn::ColorSpaceOfContext => frame,
-                    // FIXME: Convert bitmap data that isn't in the sRGB color space.
-                    // SAFETY: The handle keeps the frame live, and LibWeb hands over the one that it returns.
-                    ReadIn::Srgb => frame.map(|frame| unsafe {
-                        ImageFrameHandle::adopt(web_canvas_frame_reinterpreted_in_srgb(frame.as_raw()))
-                    }),
-                };
-            }
-            CanvasBitmap::Nothing
-        }
+        Some(RenderingContext::ImageBitmapRenderingContext(context)) => CanvasBitmap::BitmapRenderer(context),
         None => {
             if mode == CanvasContextMode::Placeholder
                 && !size.is_empty()
@@ -327,7 +315,7 @@ fn placeholder_frame(this: &DomNode, size: IntSize) -> Option<ImageFrameHandle> 
         .checked_mul(usize::try_from(height).ok()?)?
         .checked_mul(4)?;
     let pixels = SharedBuffer::create(byte_count)?;
-    let response = compositor_connection(this)?.send_sync(GetPlaceholderCanvasPixels {
+    let response = compositor_connection(this)?.request(GetPlaceholderCanvasPixels {
         canvas_id,
         rect: IntRect::new(0, 0, width, height),
         pixels: pixels.for_message(),
@@ -342,7 +330,7 @@ fn placeholder_frame(this: &DomNode, size: IntSize) -> Option<ImageFrameHandle> 
 /// Links the placeholder canvas element to a new canvas in the Compositor, if its page has one.
 fn link_placeholder(this: &DomNode) -> Option<PlaceholderLink> {
     let size = bitmap_size(this);
-    let response = compositor_connection(this)?.send_sync(AllocatePlaceholderCanvas { size })?;
+    let response = compositor_connection(this)?.request(AllocatePlaceholderCanvas { size })?;
     let canvas_id = response.canvas_id.0;
     presentation(this.cell()).placeholder_canvas_id.set(Some(canvas_id));
     // SAFETY: The node is a live cell.
@@ -367,17 +355,21 @@ fn push_paint_facts(this: &DomNode) {
 }
 
 /// The connection of the page of the canvas element to the Compositor, if it has one.
-fn compositor_connection(this: &DomNode) -> Option<CompositorConnection> {
+fn compositor_connection(this: &DomNode) -> Option<&CompositorConnection> {
     // SAFETY: The node is a live canvas element, whose page keeps its connection while this runs on the main thread.
-    unsafe {
-        NonNull::new(web_html_canvas_element_compositor_connection(this.as_ptr()))
-            .map(|connection| CompositorConnection::lent(connection))
-    }
+    unsafe { web_html_canvas_element_compositor_connection(this.as_ptr()).as_ref() }
 }
 
 /// Notes that the context of the canvas element drew something.
 pub(crate) fn did_change_content(canvas: &NodeCell) {
     presentation(canvas).has_unpresented_content.set(true);
+}
+
+/// Whether the canvas element already has content that the next frame which shows it presents, and nothing captures the
+/// canvas, so that another draw of its context has nobody to tell.
+pub(crate) fn next_frame_presents_content(canvas: &NodeCell) -> bool {
+    let presentation = presentation(canvas);
+    presentation.has_unpresented_content.get() && !presentation.has_capture_sources()
 }
 
 /// Presents what the canvas element drew since it was presented last.
@@ -491,8 +483,7 @@ pub extern "C" fn web_html_canvas_element_bitmap_renderer_frame(canvas: &NodeCel
 }
 
 /// Gives the bitmap of the canvas element the size that its dimensions have now, and resets its context.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_canvas_element_did_change_dimensions(canvas: &NodeCell) {
+pub(crate) fn canvas_dimensions_changed(canvas: &NodeCell) {
     let canvas = element_from(canvas);
     let size = bitmap_size(&canvas);
     // NB: A blank output bitmap of an ImageBitmapRenderingContext takes the size of the canvas when something reads it,
@@ -501,10 +492,7 @@ pub extern "C" fn web_html_canvas_element_did_change_dimensions(canvas: &NodeCel
         context.set_size(size);
         context.reset_to_default_state();
     } else if let Some(state) = context_of(&canvas).1.as_ref().and_then(RenderingContext::webgl_state) {
-        state.proxy.set_drawing_buffer_size(
-            drawing_buffer_dimension(size.width),
-            drawing_buffer_dimension(size.height),
-        );
+        state.resize_drawing_buffer(size);
     }
 }
 
@@ -537,11 +525,10 @@ pub extern "C" fn web_html_canvas_element_ensure_backing_storage(canvas: &NodeCe
 }
 
 /// Gives up the canvas of the canvas element in the Compositor, as nothing reaches the element anymore.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_canvas_element_finalize(canvas: &NodeCell) {
+pub(crate) fn finalize_canvas(canvas: &NodeCell) {
     let canvas = element_from(canvas);
     if let Some(context) = context_2d(&canvas) {
-        context.discard_backing_storage();
+        context.finalize_backing_storage();
     } else if context_of(&canvas).0 == CanvasContextMode::Placeholder
         && let Some(canvas_id) = presentation(canvas.cell()).placeholder_canvas_id.get()
     {
@@ -588,9 +575,9 @@ fn set_dimension(
     // placeholder, the user agent must throw an "InvalidStateError" DOMException and leave the attribute's value
     // unchanged.
     if context_of(this).0 == CanvasContextMode::Placeholder {
-        return Err(Exception::Dom(
+        return Err(Exception::dom(
             "InvalidStateError",
-            Utf16String::from_ascii(b"Cannot resize a placeholder canvas"),
+            "Cannot resize a placeholder canvas",
         ));
     }
 
@@ -630,10 +617,7 @@ pub(crate) fn capture_stream(
 ) -> WebIdlResult<Ref<MediaStream>> {
     // This method throws a NotSupportedError if frameRequestRate is negative.
     if frame_request_rate.is_some_and(|rate| rate < 0.0 || rate.is_nan()) {
-        return Err(Exception::Dom(
-            "NotSupportedError",
-            Utf16String::from_ascii(b"The frame rate can't be negative"),
-        ));
+        return Err(Exception::dom("NotSupportedError", "The frame rate can't be negative"));
     }
 
     // This method throws a SecurityError exception if the canvas is not origin-clean.
@@ -646,10 +630,7 @@ pub(crate) fn capture_stream(
         )
     };
     if stream.is_null() {
-        return Err(Exception::Dom(
-            "SecurityError",
-            Utf16String::from_ascii(b"Canvas is not origin-clean"),
-        ));
+        return Err(Exception::dom("SecurityError", "Canvas is not origin-clean"));
     }
 
     // SAFETY: LibWeb returns the live cell of a MediaStream.
@@ -702,9 +683,9 @@ pub(crate) fn get_context(
     // NB: See the spec for the full table.
     let (mode, bound_context) = context_of(this);
     if mode == CanvasContextMode::Placeholder {
-        return Err(Exception::Dom(
+        return Err(Exception::dom(
             "InvalidStateError",
-            Utf16String::from_ascii(b"Canvas has transferred control to an OffscreenCanvas"),
+            "Canvas has transferred control to an OffscreenCanvas",
         ));
     }
     if requested_mode == CanvasContextMode::None {
@@ -777,9 +758,9 @@ pub(crate) fn transfer_control_to_offscreen(
 ) -> WebIdlResult<Ref<OffscreenCanvas>> {
     // 1. If this canvas element's context mode is not set to none, throw an "InvalidStateError" DOMException.
     if context_of(this).0 != CanvasContextMode::None {
-        return Err(Exception::Dom(
+        return Err(Exception::dom(
             "InvalidStateError",
-            Utf16String::from_ascii(b"Canvas already has a rendering context"),
+            "Canvas already has a rendering context",
         ));
     }
 
@@ -834,7 +815,7 @@ fn quality_if_number(quality: Option<world::Value<'_>>) -> Option<f64> {
 /// A copy of the bitmap of the canvas element for a serialization of it as a file of the type, or None if it has no
 /// pixels. Throws a "SecurityError" DOMException if the bitmap is not origin-clean.
 fn copy_of_bitmap(this: &DomNode, r#type: &Utf16String) -> WebIdlResult<Option<ImageFrameHandle>> {
-    let security_error = || Exception::Dom("SecurityError", Utf16String::from_ascii(b"Canvas is not origin-clean"));
+    let security_error = || Exception::dom("SecurityError", "Canvas is not origin-clean");
     if !is_origin_clean(this) {
         return Err(security_error());
     }
@@ -869,23 +850,19 @@ pub(crate) fn to_data_url(
     };
 
     // 3. Let file be a serialization of this canvas element's bitmap as a file, passing type and quality if given.
-    // NB: The bytes of the file are encoded as base64 while the encoder lends them, rather than copied first.
-    let file = serialize_bitmap(&bitmap, &r#type, quality_if_number(quality), |bytes| {
-        encode_base64(bytes, Base64Alphabet::Base64, false)
+    // OPTIMIZATION: Write the data URL in one allocation while the encoder lends us the file.
+    let file = serialize_bitmap(&bitmap, &r#type, quality_if_number(quality), |bytes, mime_type| {
+        let prefix = format!("data:{mime_type};base64,");
+        base64::encode_with_affixes(&prefix, bytes, "", libjs_rust::api::max_js_string_length())
     });
 
     // 4. If file is null, then return "data:,".
-    let Some((encoded, mime_type)) = file else {
+    let Some(url) = file.flatten() else {
         return Ok(UsvString::from_ascii(b"data:,"));
     };
 
     // 5. Return a data: URL representing file. [RFC2397]
-    let mut url = format!("data:{mime_type};base64,").into_bytes();
-    match encoded.as_units() {
-        Utf16StringUnits::Ascii(encoded) | Utf16StringUnits::Latin1(encoded) => url.extend_from_slice(encoded),
-        Utf16StringUnits::Utf16(_) => unreachable!("base64 is ASCII"),
-    }
-    Ok(UsvString::from_ascii(&url))
+    Ok(UsvString::from_ascii_string(url))
 }
 
 /// The bytes of an encoded file, and its type.
@@ -936,7 +913,12 @@ pub(crate) fn to_blob(
         // 1. If result is non-null, then set result to a serialization of result as a file with type and quality if
         //    given.
         serialization.file.set(serialization.result.take().and_then(|result| {
-            serialize_bitmap(&result, &serialization.r#type, serialization.quality, <[u8]>::to_vec)
+            serialize_bitmap(
+                &result,
+                &serialization.r#type,
+                serialization.quality,
+                |bytes, mime_type| (bytes.to_vec(), mime_type),
+            )
         }));
 
         // 2. Queue an element task on the canvas blob serialization task source given the canvas element to run these

@@ -7,6 +7,7 @@
 
 //! The canvas element, https://html.spec.whatwg.org/multipage/canvas.html#the-canvas-element
 
+use crate::dom::element_visibility::is_being_rendered;
 use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -14,6 +15,8 @@ use core::ptr::NonNull;
 
 use crate::dom::hooks;
 use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_update};
+use crate::dom::node_class::NodeClassId;
+use crate::dom::node_object_hooks;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
@@ -28,6 +31,30 @@ unsafe extern "C" {
     fn web_html_canvas_element_unregister(canvas: RawNodeRef);
     fn web_html_canvas_element_push_paint_facts(canvas: RawNodeRef);
     fn web_html_canvas_element_drop_capture_sources(capture_sources: NonNull<c_void>);
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#the-canvas-element
+pub(crate) fn represents_embedded_content(main_thread: &mut MainThread<'_>, canvas: NodeRef) -> bool {
+    // In interactive visual media, if scripting is enabled for the canvas element, and if support for canvas elements
+    // has been enabled, then the canvas element represents embedded content consisting of a dynamically created image,
+    // the element's bitmap.
+    !hooks::scripting_is_disabled(main_thread, canvas)
+}
+
+/// https://html.spec.whatwg.org/multipage/canvas.html#being-used-as-relevant-canvas-fallback-content
+pub(crate) fn is_being_used_as_relevant_canvas_fallback_content(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+) -> bool {
+    // An element whose nearest canvas element ancestor is being rendered and represents embedded content is an element
+    // that is being used as relevant canvas fallback content.
+    let Some(canvas) = element
+        .ancestors()
+        .find(|ancestor| ancestor.class_id() == NodeClassId::HTMLCanvasElement)
+    else {
+        return false;
+    };
+    is_being_rendered(main_thread, canvas) && represents_embedded_content(main_thread, canvas)
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-context-mode
@@ -55,6 +82,13 @@ pub struct CanvasPresentation {
     connection_serial: Cell<Option<u64>>,
     /// A CanvasCaptureSources that C++ allocates.
     capture_sources: Cell<Option<NonNull<c_void>>>,
+}
+
+impl CanvasPresentation {
+    /// Whether a stream may capture the canvas as it changes.
+    pub fn has_capture_sources(&self) -> bool {
+        self.capture_sources.get().is_some()
+    }
 }
 
 impl Drop for CanvasPresentation {
@@ -111,7 +145,7 @@ pub(crate) fn creation_steps(_: &mut MainThread<'_>, canvas: NodeRef) {
 }
 
 pub(crate) fn finalize(canvas: NodeRef) {
-    hooks::finalize_canvas(canvas);
+    (node_object_hooks::hooks().finalize_canvas)(canvas.cell());
     // SAFETY: The element stays intact until the collector destroys it.
     unsafe { web_html_canvas_element_unregister(canvas) };
 }
@@ -125,7 +159,7 @@ pub(crate) fn attribute_change_steps(
 ) {
     let name = name.local_name().raw_identity();
     if name == ak::fly_string_raw!("width") || name == ak::fly_string_raw!("height") {
-        hooks::canvas_dimensions_changed(main_thread, canvas);
+        (node_object_hooks::hooks().canvas_dimensions_changed)(canvas.cell());
         // SAFETY: The element is live.
         unsafe { web_html_canvas_element_push_paint_facts(canvas) };
         set_needs_layout_update(main_thread, canvas, LayoutUpdateReason::CanvasWidthOrHeightChange);

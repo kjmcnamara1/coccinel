@@ -54,9 +54,12 @@ pub(crate) unsafe extern "C" fn web_page_pointers_set_active_document(
     active_document: *mut c_void,
 ) {
     // SAFETY: Guaranteed by the caller.
-    pointers
-        .active_document
-        .set(unsafe { DomNode::from_ptr(active_document) });
+    let document = unsafe { DomNode::from_ptr(active_document) };
+    if pointers.active_document.get() != document {
+        pointers.context_menu_target.clear();
+        pointers.context_menu_target_id.set(0);
+    }
+    pointers.active_document.set(document);
 }
 
 /// See [`Pointers::handle_mouse_input`].
@@ -339,6 +342,7 @@ pub(crate) unsafe extern "C" fn web_page_pointers_release_mouse(pointers: &LentP
     let mouse = &pointers.mouse;
     match release {
         MouseRelease::PointerLock => {
+            mouse.end_media_controls_slider_drag(Vm::of_this_thread());
             mouse.slider_drag.replace(None);
             mouse.pending_capture_target.set(None);
         }
@@ -350,10 +354,14 @@ pub(crate) unsafe extern "C" fn web_page_pointers_release_mouse(pointers: &LentP
             if mouse.is_captured() && pointers.active_document.get().is_some() {
                 pointers.release_pointer_capture_implicitly(Vm::of_this_thread(), mouse);
             }
+            // NB: The mouseup event may have gone to another document, but the choice stays, so the page hears of it.
+            mouse.end_list_box_press(Vm::of_this_thread(), false);
         }
         MouseRelease::PrimaryButtonReleasedElsewhere => {
             pointers.press.is_drag_candidate.set(false);
             pointers.stop_selection();
+            mouse.end_media_controls_slider_drag(Vm::of_this_thread());
+            mouse.end_list_box_press(Vm::of_this_thread(), false);
         }
         MouseRelease::MiddleButtonScrollEnds => pointers.clear_press(pointers.press.click_count.get()),
         MouseRelease::NavigableDestroyed => pointers.drop_drag_feedback(),

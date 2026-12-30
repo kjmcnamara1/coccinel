@@ -16,6 +16,7 @@
 #include <LibWebView/ExtensionToolbarIcons.h>
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/PictureInPictureWindow.h>
+#include <LibWebView/ProcessSnapshot.h>
 
 namespace Hub {
 
@@ -52,11 +53,14 @@ public:
     // Puts the toolbar button of the extension with the ID in the toolbar, or takes it off, as the user asked.
     void set_extension_pinned(StringView extension_id, bool pinned);
 
+    // What the task manager shows for the extension that the URL belongs to, if it belongs to one.
+    Optional<WebView::ProcessExtensionSnapshot> extension_snapshot_for_url(URL::URL const&);
+
 private:
     Application();
     View* create_view(View::InitialState, WebView::CanonicalTraversable*);
 
-    Optional<Gfx::ShareableBitmap> extension_action_icon(WebView::Extension const&, WebView::ExtensionActionState const&, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use);
+    Optional<Gfx::ShareableBitmap> extension_action_icon(WebView::Extension const&, WebView::ExtensionButton, WebView::ExtensionActionState const&, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use);
 
     // ^WebView::Application
     virtual void create_platform_arguments(Core::ArgsParser&) override;
@@ -72,8 +76,11 @@ private:
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const override;
     virtual void display_error_dialog(StringView error_message) const override;
     virtual void display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const&) override;
+    virtual void did_open_system_prompt() override;
+    virtual void did_close_system_prompt() override;
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     virtual void display_update_check_result(WebView::UpdateCheckResult const&, WebView::UpdateCheckTrigger) override;
+    virtual void finish_update_download(String const& version, WebView::UpdateDownloadResult, ByteString path) override;
 #endif
     virtual void set_clipboard_text(String, ClipboardType) override;
     virtual void insert_clipboard_item(Web::Clipboard::SystemClipboardItem) override;
@@ -98,7 +105,7 @@ private:
     virtual bool supports_picture_in_picture() const override;
     virtual OwnPtr<WebView::PictureInPictureWindow> create_picture_in_picture_window(WebView::WebContentPage& requesting_page, WebView::CanonicalTraversable& canonical_traversable, Gfx::IntSize video_size) override;
     virtual OwnPtr<WebView::ExtensionSidebar> create_extension_sidebar(WebView::ViewImplementation&, u64 window_id, String extension_id) override;
-    virtual OwnPtr<WebView::ExtensionPopup> create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id) override;
+    virtual OwnPtr<WebView::ExtensionPopup> create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id, WebView::ExtensionButton) override;
     virtual Vector<String> browser_shortcuts() const override;
     void send_extension_actions_to_ui();
     void send_extension_shortcuts_to_ui();
@@ -129,7 +136,6 @@ private:
     FFI::Browser const* m_browser;
     // NB: The Hub lives as long as the process does, and so does what its icons call back.
     WebView::ExtensionToolbarIcons m_extension_toolbar_icons { [this] { send_extension_actions_to_ui(); } };
-    WebView::ExtensionToolbarIcons m_extension_sidebar_icons { [this] { send_extension_actions_to_ui(); } };
     // The icons that extensions set their toolbar buttons to show, by their serials.
     HashMap<u64, Gfx::ShareableBitmap> m_extension_action_icons;
     IPC::ReplyScope m_extension_permission_prompt;

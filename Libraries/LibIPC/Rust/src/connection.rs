@@ -61,7 +61,7 @@ pub enum CallError {
 }
 
 /// Names an asynchronous request that was sent, for `Connection::cancel_call()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CallId(pub u64);
 
 /// An asynchronous request that was not sent. Dropping this drops the callback without a call.
@@ -160,6 +160,13 @@ impl<Local: Endpoint, Peer: Endpoint> Connection<Local, Peer> {
         (connection, dispatcher)
     }
 
+    /// Has `prepare` get each message on the IPC IO thread as it arrives, in order, before the dispatcher can. The thread
+    /// that dispatches calls this before it has dispatched anything. `prepare` runs while the IO thread holds a lock, so it
+    /// should only pass on what it gets, for which it may take the payload out of the message.
+    pub fn prepare_messages(&self, prepare: impl Fn(&mut ReceivedMessage) + Send + 'static) {
+        self.transport.set_message_preparer(Box::new(prepare));
+    }
+
     /// How many messages are waiting to be sent, so a producer can slow down.
     pub fn pending_message_count(&self) -> usize {
         self.transport.pending_message_count()
@@ -181,6 +188,27 @@ impl<Local: Endpoint, Peer: Endpoint> Connection<Local, Peer> {
         self.transport
             .post_payload(payload, attachments)
             .map_err(PostError::Transport)
+    }
+
+    /// The peer may wait for the response for as long as the connection is open, so one that cannot be sent abandons the
+    /// request.
+    fn post_response(&self, bytes: Vec<u8>, attachments: Vec<Attachment>) {
+        let header = MessageHeader::read(&bytes);
+        if self.transport.post_message(bytes, attachments).is_ok() || !self.transport.is_open() {
+            return;
+        }
+        let Some(header) = header else {
+            return;
+        };
+        let mut encoder = Encoder::new();
+        let abandonment = MessageHeader {
+            message_id: ABANDONED_REQUEST_MESSAGE_ID,
+            ..header
+        };
+        if encoder.encode(&abandonment).is_ok() {
+            let (bytes, attachments) = encoder.finish();
+            let _ = self.transport.post_message(bytes, attachments);
+        }
     }
 
     /// Blocks the calling thread until the response arrives. Messages that arrive meanwhile wait for the dispatcher.
@@ -467,15 +495,18 @@ impl<Local: Endpoint, Peer: Endpoint> Dispatcher<Local, Peer> {
                 }
                 continue;
             };
-            let outcome = self
-                .decode(message)
+            let outcome = Local::decode(message)
                 .map_err(DispatchError::from)
                 .and_then(|message| Local::handle(handler, message, self.reply_to(request_id)));
             match outcome {
                 Ok(None) => {}
                 Ok(Some((mut bytes, attachments))) => {
                     set_request_id(&mut bytes, request_id);
-                    let _ = self.connection.transport.post_message(bytes, attachments);
+                    self.connection.post_response(bytes, attachments);
+                }
+                Err(DispatchError::EncodeResponse(error)) => {
+                    ak::warnln!("IPC: A response does not encode: {error:?}");
+                    self.reply_to(request_id).abandon(Local::MAGIC);
                 }
                 Err(error) => {
                     ak::warnln!("IPC: Closing a connection over a message: {error:?}");
@@ -486,7 +517,7 @@ impl<Local: Endpoint, Peer: Endpoint> Dispatcher<Local, Peer> {
                         DispatchError::Misbehavior(Misbehavior(what_the_peer_did)) => self
                             .connection
                             .close_over_peer_misbehavior(what_the_peer_did.to_string()),
-                        DispatchError::EncodeResponse(_) => self.connection.close(),
+                        DispatchError::EncodeResponse(_) => unreachable!("handled above"),
                     }
                     self.finish(handler);
                 }
@@ -552,6 +583,11 @@ impl<Local: Endpoint, Peer: Endpoint> Dispatcher<Local, Peer> {
             taken_messages.clear();
         }
         !taken_messages.is_empty()
+    }
+
+    /// The header of the first message that `dispatch()` hands out without taking more of what arrives.
+    pub(crate) fn header_of_next_taken_message(&self) -> Option<MessageHeader> {
+        MessageHeader::read(lock(&self.connection.messages_taken_for_dispatch).front()?.bytes())
     }
 
     /// Whether anything is left that no arrival is certain to get dispatched.
@@ -621,13 +657,8 @@ impl<Local: Endpoint, Peer: Endpoint> Dispatcher<Local, Peer> {
         ReplyTo::new(poster, request_id)
     }
 
-    fn decode(&self, message: ReceivedMessage) -> Result<Local::Message, DecodeError> {
-        let (bytes, attachments) = message.into_parts();
-        Local::decode(bytes.as_ref(), attachments)
-    }
-
     fn decode_or_close(&mut self, message: ReceivedMessage) -> Result<Local::Message, ConnectionClosed> {
-        self.decode(message).map_err(|error| {
+        Local::decode(message).map_err(|error| {
             ak::warnln!("IPC: Closing a connection that sent a malformed message: {error:?}");
             self.connection
                 .close_over_peer_misbehavior(format!("Message does not decode: {error:?}"));
@@ -658,7 +689,7 @@ impl<Local: Endpoint, Peer: Endpoint> Drop for Dispatcher<Local, Peer> {
 
 impl<Local: Endpoint, Peer: Endpoint> ReplyPoster for Connection<Local, Peer> {
     fn post_reply(&self, bytes: Vec<u8>, attachments: Vec<Attachment>) {
-        let _ = self.transport.post_message(bytes, attachments);
+        self.post_response(bytes, attachments);
     }
 
     fn set_cancellation_callback(&self, request_id: u64, callback: Option<CancellationCallback>) {

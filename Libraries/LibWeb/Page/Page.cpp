@@ -16,7 +16,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/Font/Font.h>
 #include <LibGfx/FourCC.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibIPC/Decoder.h>
@@ -64,6 +63,7 @@
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 #include <LibWeb/WebDriver/JSON.h>
@@ -75,6 +75,7 @@
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Page/Screenshot.h>
+#include <math.h>
 
 extern "C" {
 
@@ -333,6 +334,14 @@ void Page::queue_screenshot_task(Compositing::ScreenshotRequestId request_id, Op
 // The Browser hears from the compositor whether the screenshot was taken.
 static void ignore_screenshot_result(Compositor::ScreenshotResult) { }
 
+// NB: What is outside the viewport may have skipped its contents, which the screenshot shows.
+static void update_layout_for_screenshot_beyond_viewport(DOM::Document& document)
+{
+    document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+    DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(&document);
+    document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+}
+
 void Page::process_screenshot_requests()
 {
     // Screenshots are of the tab as the view displays it.
@@ -357,7 +366,7 @@ void Page::process_screenshot_requests()
                     return nullptr;
                 // The screenshot reads the node's box as the page's own read of its document's render state.
                 Layout::ForcedReadScope read { dom_node->document() };
-                dom_node->document().update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+                update_layout_for_screenshot_beyond_viewport(dom_node->document());
                 return dom_node->layout_node(read);
             }();
             if (!layout_node || !Painting::has_committed_box(*layout_node)) {
@@ -375,7 +384,7 @@ void Page::process_screenshot_requests()
             navigable->render_screenshot(task.request_id, screenshot_size(rect), paint_config, ignore_screenshot_result, origin);
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
-            navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+            update_layout_for_screenshot_beyond_viewport(*navigable->active_document());
             auto const* layout_node = navigable->active_document()->layout_node(read);
             VERIFY(layout_node && Painting::has_committed_box(*layout_node));
             auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
@@ -679,13 +688,13 @@ EventResult Page::handle_mousecancel()
 
 static WebView::DictionaryLookupTextStyle dictionary_lookup_text_style_from_layout_node(Layout::Node const& layout_node, double scale)
 {
-    auto const& font = layout_node.first_available_font();
+    auto font = layout_node.first_available_font();
     return {
-        .font_family = MUST(font.family().view().to_utf8()),
-        .ui_point_size = font.pixel_size() * static_cast<float>(scale),
-        .optical_size = font.variation_settings().get(Gfx::FourCC("opsz")),
-        .weight = font.weight(),
-        .slope = font.slope(),
+        .font_family = MUST(font.family->view().to_utf8()),
+        .ui_point_size = font.pixel_size * static_cast<float>(scale),
+        .optical_size = isnan(font.optical_size) ? Optional<float> {} : font.optical_size,
+        .weight = font.weight,
+        .slope = font.slope,
     };
 }
 
@@ -707,10 +716,9 @@ static Optional<Gfx::IntPoint> dictionary_lookup_baseline_origin(DOM::Range cons
     if (!navigable || rect.width() <= 0 || rect.height() <= 0)
         return {};
 
-    auto const& font = layout_node.first_available_font();
     CSSPixelPoint baseline_origin {
         CSSPixels::nearest_value_for(rect.x()),
-        CSSPixels::nearest_value_for(rect.y() + font.pixel_metrics().ascent),
+        CSSPixels::nearest_value_for(rect.y() + layout_node.first_available_font().ascent),
     };
     return page.css_to_device_point(navigable->to_page_position(baseline_origin)).to_type<int>();
 }
@@ -943,6 +951,8 @@ Compositing::KeyboardScrollState Page::take_keyboard_scroll_state_for_compositor
     m_keyboard_scroll_event_path = move(snapshot.event_path);
     m_keyboard_scroll_dom_target = snapshot.scroll_target;
     auto document = local_traversable()->active_document();
+    if (document)
+        DOM::RustFFI::rust_html_note_keyboard_scroll_state_taken(document.ptr());
     m_keyboard_scroll_focus_is_editable = document && DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr);
     auto state = snapshot.state;
     state.generation = m_keyboard_scroll_state_generation;
@@ -1514,10 +1524,10 @@ void Page::run_steps_after_dialog_closed()
         on_closed->function()();
 }
 
-void Page::color_picker_update(Optional<Color> picked_color, HTML::ColorPickerUpdateState state)
+void Page::color_picker_update(u64 request_id, Optional<Color> picked_color, HTML::ColorPickerUpdateState state)
 {
     auto color = picked_color.map([](auto const& color) { return color.to_utf16_string_without_alpha().into_raw(); });
-    web_page_color_picker_update(m_state, color.has_value() ? &color.value() : nullptr, state == HTML::ColorPickerUpdateState::Closed);
+    web_page_color_picker_update(m_state, request_id, color.has_value() ? &color.value() : nullptr, state == HTML::ColorPickerUpdateState::Closed);
 }
 
 CSSPixelRect Page::request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, u64 request_id)
@@ -1609,12 +1619,12 @@ void Page::handle_media_session_action(Bindings::MediaSessionAction action, Opti
     }));
 }
 
-void Page::register_media_element(Badge<HTML::HTMLMediaElement>, UniqueNodeID media_id)
+void Page::register_media_element(UniqueNodeID media_id)
 {
     m_media_elements.append(media_id);
 }
 
-void Page::unregister_media_element(Badge<HTML::HTMLMediaElement>, UniqueNodeID media_id)
+void Page::unregister_media_element(UniqueNodeID media_id)
 {
     m_media_elements.remove_all_matching([&](auto candidate_id) {
         return candidate_id == media_id;
@@ -1644,7 +1654,7 @@ bool Page::has_media_element_playing_audio(DOM::Document const& document) const
 {
     for (auto media_id : m_media_elements) {
         auto* node = DOM::Node::from_unique_id(media_id);
-        if (node && &node->document() == &document && as<HTML::HTMLMediaElement>(*node).is_playing_audio())
+        if (node && &node->document() == &document && HTML::is_media_playing_audio(as<HTML::HTMLMediaElement>(*node)))
             return true;
     }
     return false;
@@ -1654,39 +1664,47 @@ void Page::sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Docu
 {
     for_each_media_element([&](auto& media_element) {
         auto document_was_laid_out = any_of(laid_out_documents, [&](auto const& document) { return document.ptr() == &media_element.document(); });
-        media_element.sync_video_sink_ticking(document_was_laid_out ? HTML::HTMLMediaElement::DocumentWasLaidOut::Yes : HTML::HTMLMediaElement::DocumentWasLaidOut::No);
+        HTML::sync_video_sink_ticking(media_element, document_was_laid_out ? HTML::DocumentWasLaidOut::Yes : HTML::DocumentWasLaidOut::No);
     });
 }
 
-void Page::hold_screenshot_until_finished(Compositing::ScreenshotRequestId request_id, Function<void(Page&)> name_frame_again)
+void Page::begin_screenshot(Compositing::ScreenshotRequestId request_id, Function<void(Compositor::ScreenshotResult)> on_frame)
 {
-    m_screenshots_held_until_finished.set(request_id, move(name_frame_again));
+    m_pending_screenshots.set(request_id, { move(on_frame), {} });
+}
+
+void Page::set_screenshot_retry(Compositing::ScreenshotRequestId request_id, Function<void(Page&)> retry)
+{
+    if (auto it = m_pending_screenshots.find(request_id); it != m_pending_screenshots.end())
+        it->value.retry = move(retry);
+}
+
+void Page::did_name_screenshot_frame(Compositing::ScreenshotRequestId request_id)
+{
+    // A replacement compositor may need the frame again. Answer the caller only the first time.
+    if (auto it = m_pending_screenshots.find(request_id); it != m_pending_screenshots.end()) {
+        if (auto on_frame = move(it->value.on_frame))
+            on_frame(Compositor::ScreenshotResult::FrameNamed);
+    }
 }
 
 void Page::screenshot_finished(Compositing::ScreenshotRequestId request_id)
 {
-    m_screenshots_held_until_finished.remove(request_id);
+    // The Browser can cancel while remote descendants paint or we wait for a new compositor.
+    if (auto pending = m_pending_screenshots.take(request_id); pending.has_value() && pending->on_frame)
+        pending->on_frame(Compositor::ScreenshotResult::Failed);
 }
 
 void Page::cancel_screenshot(Compositing::ScreenshotRequestId request_id)
 {
-    m_screenshots_held_until_finished.remove(request_id);
     client().page_did_cancel_screenshot(request_id);
+    screenshot_finished(request_id);
 }
 
 void Page::cancel_queued_screenshots()
 {
     while (!m_screenshot_tasks.is_empty())
         cancel_screenshot(m_screenshot_tasks.dequeue().request_id);
-}
-
-void Page::when_compositor_reconnects(Function<void()> callback)
-{
-    if (!m_compositor_lost) {
-        callback();
-        return;
-    }
-    m_waiting_for_compositor_reconnection.append(move(callback));
 }
 
 void Page::did_lose_compositor()
@@ -1701,40 +1719,30 @@ void Page::did_reconnect_compositor()
 
 void Page::did_finish_reconnecting_compositor()
 {
-    // The screenshots whose frames the callbacks below name are held anew, and aren't named twice.
-    auto held_screenshots = exchange(m_screenshots_held_until_finished, {});
-
-    // The relaunched process can be lost too, and what hasn't run by then waits again, ahead of anything queued since.
-    auto callbacks = exchange(m_waiting_for_compositor_reconnection, {});
-    for (size_t i = 0; i < callbacks.size(); ++i) {
-        if (m_compositor_lost) {
-            Vector<Function<void()>> still_waiting;
-            for (; i < callbacks.size(); ++i)
-                still_waiting.append(move(callbacks[i]));
-            still_waiting.extend(move(m_waiting_for_compositor_reconnection));
-            m_waiting_for_compositor_reconnection = move(still_waiting);
-            for (auto& [request_id, name_frame_again] : held_screenshots)
-                m_screenshots_held_until_finished.ensure(request_id, [&] { return move(name_frame_again); });
-            return;
-        }
-        callbacks[i]();
+    // A retry can finish a request, install a fresh retry, or lose the replacement compositor.
+    // Leave the other requests in the map so they can still be canceled in the meantime.
+    for (auto request_id : m_pending_screenshots.keys()) {
+        if (m_compositor_lost)
+            break;
+        auto it = m_pending_screenshots.find(request_id);
+        if (it == m_pending_screenshots.end())
+            continue;
+        if (auto retry = move(it->value.retry))
+            retry(*this);
     }
-
-    for (auto& [_, name_frame_again] : held_screenshots)
-        name_frame_again(*this);
 }
 
 void Page::restore_all_media_element_video_sinks()
 {
     for_each_media_element([&](auto& media_element) {
-        media_element.add_current_video_sink();
+        HTML::add_current_video_sink(media_element);
     });
 }
 
 void Page::detach_all_media_element_video_sinks_after_compositor_lost()
 {
     for_each_media_element([&](auto& media_element) {
-        media_element.detach_video_sink_edge();
+        HTML::detach_video_sink_edge(media_element);
     });
 }
 
@@ -1821,7 +1829,7 @@ void Page::copy_context_menu_image()
         return;
     // NB: The copy holds the image's own pixels, which an image shown smaller than its natural size may only have once it
     //     is decoded at its full size, so that waits until the copy is asked for.
-    auto frame = HTML::shown_image_of(*image_element)->default_frame();
+    auto frame = HTML::shown_image_of(*image_element)->default_frame(HTML::up_to_date_vector_image_color_scheme_of(*image_element));
     if (!frame.has_value())
         return;
     auto encoded = Gfx::PNGWriter::encode(*frame->bitmap_sharing_pixels());
@@ -1833,10 +1841,10 @@ void Page::copy_context_menu_image()
     client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv, {});
 }
 
-void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation, HTML::ResourceRequestSettings const& request_settings)
+void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation, HTML::ResourceRequestSettings const& request_settings, String extension_options)
 {
     m_media_context_menu_element_id = media_id;
-    client().page_did_request_media_context_menu(local_root_id, navigable_id, position, target, modifiers, menu, move(navigation), request_settings);
+    client().page_did_request_media_context_menu(local_root_id, navigable_id, position, target, modifiers, menu, move(navigation), request_settings, move(extension_options));
 }
 
 void Page::toggle_media_play_state()
@@ -1845,10 +1853,10 @@ void Page::toggle_media_play_state()
     if (!media_element)
         return;
 
-    if (media_element->potentially_playing())
-        media_element->pause();
+    if (HTML::is_media_potentially_playing(*media_element))
+        HTML::pause_media(*media_element);
     else
-        media_element->play_from_user_interaction();
+        HTML::play_media_from_user_interaction(*media_element);
 }
 
 void Page::toggle_media_mute_state()
@@ -1860,7 +1868,7 @@ void Page::toggle_media_mute_state()
     // AD-HOC: An execution context is required for Promise creation hooks.
     HTML::TemporaryExecutionContext execution_context { media_element->document().relevant_settings_object() };
 
-    media_element->set_muted(!media_element->muted());
+    HTML::set_media_muted(*media_element, !HTML::is_media_muted(*media_element));
 }
 
 void Page::toggle_media_loop_state()
@@ -1884,7 +1892,7 @@ void Page::toggle_media_statistics_state()
     if (!media_element || !is<HTML::HTMLVideoElement>(*media_element))
         return;
 
-    media_element->set_showing_statistics(!media_element->is_showing_statistics());
+    HTML::set_media_showing_statistics(*media_element, !HTML::is_media_showing_statistics(*media_element));
 }
 
 void Page::set_media_playback_rate(double playback_rate)
@@ -1893,7 +1901,7 @@ void Page::set_media_playback_rate(double playback_rate)
     if (!media_element)
         return;
 
-    media_element->set_playback_rate_from_user(playback_rate);
+    HTML::set_media_playback_rate_from_user(*media_element, playback_rate);
 }
 
 void Page::toggle_media_fullscreen_state()
@@ -1903,7 +1911,7 @@ void Page::toggle_media_fullscreen_state()
         return;
 
     HTML::TemporaryExecutionContext execution_context { media_element->document().relevant_settings_object() };
-    media_element->toggle_fullscreen();
+    HTML::toggle_media_fullscreen(*media_element);
 }
 
 void Page::toggle_media_picture_in_picture_state()
@@ -1924,7 +1932,7 @@ void Page::toggle_media_picture_in_picture_state()
     // The request is the page's own, so a page that has changed since the menu opened can still reject it.
     auto promise = WebIDL::create_promise_for(document.relevant_settings_object());
     WebIDL::mark_promise_as_handled(promise);
-    video_element->request_picture_in_picture(promise);
+    HTML::request_picture_in_picture(*video_element, promise);
 }
 
 void Page::toggle_media_controls_state()
@@ -1952,7 +1960,7 @@ void Page::set_picture_in_picture_window_controls_in_use(bool in_use)
         return;
 
     document->for_each_in_inclusive_subtree_of_type<HTML::HTMLMediaElement>([&](auto& media_element) {
-        media_element.set_picture_in_picture_window_controls_in_use(in_use);
+        HTML::set_picture_in_picture_window_controls_in_use(media_element, in_use);
         return TraversalDecision::Continue;
     });
 }
@@ -1984,7 +1992,7 @@ void Page::set_user_style(Utf16String source)
     invalidate_user_style();
 }
 
-void Page::invalidate_user_style()
+void Page::invalidate_user_style(RefreshRemovalRules refresh_removal_rules)
 {
     if (!has_top_level_traversable())
         return;
@@ -1993,8 +2001,10 @@ void Page::invalidate_user_style()
     //     match. It is attached now, so a style read before the next style update sees it pending. Its rules
     //     match in shadow trees as in the document, and the animations naming its @keyframes, which the document's
     //     scope publishes, are planned again, so no element of a shadow tree restyles for it otherwise.
-    auto invalidate_document = [](DOM::Document& document) {
+    auto invalidate_document = [refresh_removal_rules](DOM::Document& document) {
         document.invalidate_content_blocker_style_sheet();
+        if (refresh_removal_rules == RefreshRemovalRules::Yes)
+            document.refresh_content_blocker_removals();
         document.style_scope().invalidate_user_style_sheet();
         if (document.style_computer_if_created())
             CSS::record_non_author_stylesheets(document);
@@ -2012,8 +2022,9 @@ void Page::invalidate_style_for_preference_change()
     if (!has_top_level_traversable())
         return;
 
-    auto invalidate_document = [](DOM::Document& document) {
-        document.record_style_environment_change(DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures);
+    auto changes = DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures;
+    auto invalidate_document = [changes](DOM::Document& document) {
+        document.record_style_environment_change(changes);
         document.update_favicon(HTML::FaviconChangeCause::MediaQuery);
     };
 
@@ -2031,6 +2042,7 @@ void Page::invalidate_style_for_preference_change()
             }));
         }
     }
+    SVG::redraw_svg_images_for_environment_change(*this, changes);
     m_client->request_frame();
 }
 
@@ -2050,10 +2062,8 @@ void Page::set_content_blocking_policy(bool enabled, ReadonlySpan<String> disabl
     HashTable<String> sites;
     sites.ensure_capacity(disabled_sites.size());
 
-    for (auto const& site : disabled_sites) {
-        if (auto host = canonical_content_blocking_host(site); host.has_value())
-            sites.set(host.release_value());
-    }
+    for (auto const& site : disabled_sites)
+        sites.set(site);
 
     m_content_blocking_enabled = enabled;
     m_content_blocking_disabled_sites = move(sites);
@@ -2273,6 +2283,8 @@ void web_page_client_request_extension_change_for_testing(HTML::Window& window, 
 
 // Called by Bindings/Rust/src/page/page.rs.
 PageClient* web_page_client(Page&);
+bool web_page_pdf_viewer_supported(Page const&);
+bool web_page_is_webdriver_active(Page const&);
 void web_page_window_position(Page const&, Gfx::IntPoint&);
 void web_page_window_size(Page const&, Gfx::IntSize&);
 void web_page_prepare_canvas_contexts_for_compositing(Page&);
@@ -2280,6 +2292,7 @@ void web_page_hosted_navigables(Page const&, void* navigables, void (*on_navigab
 
 // Called by Bindings/Rust/src/page/page_client.rs.
 u64 web_page_client_id(PageClient const&);
+void web_page_client_allocate_cross_process_id(PageClient&, HTML::CrossProcessId&);
 double web_page_client_device_pixels_per_css_pixel(PageClient const&);
 double web_page_client_maximum_frames_per_second(PageClient const&);
 bool web_page_client_wait_for_display_tick(PageClient&);
@@ -2304,7 +2317,8 @@ void web_page_client_request_spelling_menu_action_for_testing(PageClient&, Spell
 void web_page_client_request_translation(PageClient&, ReadonlySpan<TranslationRunABI>, GC::Cell& unit, void (*on_answer)(GC::Cell*, ReadonlySpan<TranslationRunABI> const*));
 void web_page_client_request_page_translation_for_testing(PageClient&, FlatPtr target_language);
 void web_page_client_close_select_dropdown(DOM::Node&);
-void web_page_client_request_color_picker(DOM::Node& input, u32 color);
+void web_page_client_withdraw_picker(DOM::Node&);
+void web_page_client_request_color_picker(DOM::Node& input, u64 request_id, u32 color);
 void web_page_client_request_date_picker(DOM::Node& input, FlatPtr input_type, FlatPtr value);
 
 bool web_page_translation_viewport_rect(DOM::Node const* document, CSSPixelRect* rect)
@@ -2354,6 +2368,16 @@ PageClient* web_page_client(Page& page)
     return &page.client();
 }
 
+bool web_page_pdf_viewer_supported(Page const& page)
+{
+    return page.pdf_viewer_supported();
+}
+
+bool web_page_is_webdriver_active(Page const& page)
+{
+    return page.is_webdriver_active();
+}
+
 void web_page_window_position(Page const& page, Gfx::IntPoint& position)
 {
     position = page.window_position().to_type<int>();
@@ -2378,6 +2402,11 @@ void web_page_hosted_navigables(Page const& page, void* navigables, void (*on_na
 u64 web_page_client_id(PageClient const& page_client)
 {
     return page_client.id().value();
+}
+
+void web_page_client_allocate_cross_process_id(PageClient& page_client, HTML::CrossProcessId& id)
+{
+    id = page_client.allocate_cross_process_id();
 }
 
 double web_page_client_device_pixels_per_css_pixel(PageClient const& page_client)
@@ -2526,9 +2555,14 @@ void web_page_client_close_select_dropdown(DOM::Node& document)
     document.document().page().client().page_did_close_select_dropdown();
 }
 
-void web_page_client_request_color_picker(DOM::Node& input, u32 color)
+void web_page_client_withdraw_picker(DOM::Node& document)
 {
-    input.document().page().client().page_did_request_color_picker(Color::from_bgra(color));
+    document.document().page().client().page_did_withdraw_picker();
+}
+
+void web_page_client_request_color_picker(DOM::Node& input, u64 request_id, u32 color)
+{
+    input.document().page().client().page_did_request_color_picker(request_id, Color::from_bgra(color));
 }
 
 void web_page_client_request_date_picker(DOM::Node& input, FlatPtr input_type, FlatPtr value)
@@ -2600,7 +2634,7 @@ void web_page_unfullscreen_descendant_documents(DOM::Document& document)
 void web_page_take_held_viewport_size(Page& page)
 {
     if (page.has_local_traversable())
-        page.local_traversable()->take_viewport_size_held_for_rendering_update_in_flight();
+        page.local_traversable()->take_held_viewport_size();
 }
 
 // Called by Bindings/Rust/src/page/translation.rs.
@@ -2639,6 +2673,30 @@ void Page::update_documents_with_mutation_listeners()
     });
     for (auto& document : documents)
         document->update_has_mutation_listener();
+}
+
+void DOM::RustFFI::web_page_keyboard_scroll_event_path_changed(DOM::Node* document, DOM::EventTarget* target)
+{
+    as<DOM::Document>(*document).page().keyboard_scroll_event_path_changed(*target);
+}
+
+void DOM::RustFFI::web_page_invalidate_compositor_wheel_event_listener_state(DOM::Node* document)
+{
+    auto& node_document = as<DOM::Document>(*document);
+    node_document.page().invalidate_compositor_wheel_event_listener_state(node_document);
+}
+
+void DOM::RustFFI::web_page_request_rendering_update(DOM::Node* document)
+{
+    auto& node_document = as<DOM::Document>(*document);
+    set_rendering_pending(node_document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+    node_document.page().client().request_frame();
+}
+
+void DOM::RustFFI::web_page_update_needs_beforeunload_check(DOM::Node* document)
+{
+    if (auto navigable = as<DOM::Document>(*document).navigable())
+        navigable->page().update_needs_beforeunload_check();
 }
 
 }

@@ -16,6 +16,7 @@ use super::composite_order::composite_order;
 use super::easing::CompactEasing;
 use super::effect::{AnimationEffectCell, EffectHandle};
 use super::effect::{EffectTimingAtLocalTime, resolve_effect_timing};
+use super::ffi::animations_effect_invalidate;
 use super::ffi::element_tree_order;
 use super::ffi::{SCROLLER_NEAREST, retained_view_inset};
 use super::ffi::{
@@ -27,6 +28,7 @@ use super::timeline::{TimelineHandle, TimelineKind, ViewTimelineInset, ViewTimel
 use super::timing::{AnimationEffectTiming, FillMode, SpecifiedEffectTiming, TimeValue};
 use crate::css::absolutize::{Absolutized, absolutize_with_element_facts};
 use crate::css::animation::FfiCompositeOperation;
+pub use crate::css::animation::IterationCompositeOperation;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::effect_descriptions::easing_from_computed_timing_function;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData, retain_style_value};
@@ -291,11 +293,6 @@ impl KeyframeSetRef {
     }
 }
 
-fn invalidate_effect(effect: &AnimationEffectCell) {
-    effect.borrow_mut().forget_what_the_host_concluded();
-    super::compositor_update::set_needs_animated_style_update(effect);
-}
-
 /// Sets the host's `DOM::Element` that `effect` targets, or none, and where `update`, notes what its keyframes read of
 /// the element and invalidates the style the effect produces.
 pub(crate) fn set_effect_target_element(effect: &EffectHandle, element: Option<NonNull<c_void>>, update: bool) {
@@ -311,7 +308,7 @@ pub(crate) fn set_effect_target_element(effect: &EffectHandle, element: Option<N
     if let Some(target) = element {
         note_attr_names_read_by_keyframes(effect, target);
     }
-    invalidate_effect(effect);
+    animations_effect_invalidate(effect);
     // FIXME: We don't remove the animated style from the old target element as part of normal animated style update and
     //        it will remain "stuck" until its style is fully invalidated for some other reason.
 }
@@ -381,7 +378,7 @@ impl EffectRecordRef {
 
     /// Invalidates the style the effect produces, forgetting what the host concluded of it.
     pub fn invalidate(&self) {
-        invalidate_effect(&self.0);
+        animations_effect_invalidate(&self.0);
     }
 
     /// Sets the host's `DOM::Element` that the effect targets, or none, and where `update`, notes what its keyframes
@@ -552,6 +549,15 @@ impl EffectRecordRef {
         self.0.borrow_mut().set_composite(composite);
     }
 
+    #[must_use]
+    pub fn iteration_composite(&self) -> IterationCompositeOperation {
+        self.0.borrow().iteration_composite()
+    }
+
+    pub fn set_iteration_composite(&self, iteration_composite: IterationCompositeOperation) {
+        self.0.borrow_mut().set_iteration_composite(iteration_composite);
+    }
+
     /// Whether the effect's keyframes come from CSS: from a `@keyframes` rule, or a CSS transition.
     #[must_use]
     pub fn keyframes_from_css(&self) -> bool {
@@ -565,9 +571,9 @@ impl EffectRecordRef {
 
     /// The keyframes of CSS the effect runs as `getKeyframes()` returns them.
     #[must_use]
-    pub fn computed_css_keyframes(&self) -> Vec<CssKeyframeValues> {
+    pub fn computed_css_keyframes(&self, cx: impl OnMainThread) -> Vec<CssKeyframeValues> {
         let effect = super::keyframe_reflection::ReflectedEffect::of(&self.0.borrow());
-        super::keyframe_reflection::computed_css_keyframes(&effect)
+        super::keyframe_reflection::computed_css_keyframes(&mut MainThread::of(cx), &effect)
             .into_iter()
             .map(Into::into)
             .collect()
@@ -700,6 +706,7 @@ impl TimelineRecordRef {
     /// As script observes it.
     #[must_use]
     pub fn current_time_for_observation(&self) -> Option<TimeValue> {
+        super::timeline_host::prepare_to_take_frame_in(&self.0);
         super::timeline_host::current_time_for_observation(&self.0)
     }
 
@@ -1306,6 +1313,12 @@ impl EffectRecordRef {
 }
 
 impl TimelineRecordRef {
+    /// Whether script sees the timeline as the timeline of its animations.
+    #[must_use]
+    pub fn is_exposed_to_script(&self) -> bool {
+        self.0.is_exposed_to_script()
+    }
+
     /// The current time of the timeline, or none where it is inactive.
     #[must_use]
     pub fn current_time(&self) -> Option<TimeValue> {
@@ -1414,28 +1427,24 @@ pub use super::pending_animation_events::{
     FfiPendingAnimationEvent as PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
 
-/// https://www.w3.org/TR/web-animations-1/#update-animations-and-send-events
-/// Takes the events of the pending animation event queue of a document, whose animations the host's
-/// `DocumentAnimations` `animations` are, in the order to dispatch them in, each with the animation it is of.
+/// Appends `event` of `animation` to the pending animation event queue of the host's `DOM::Document` `document`.
 ///
 /// # Safety
-/// `animations` must be what a live document knows of animations, which nothing else reaches for the call.
-pub unsafe fn take_pending_animation_events_to_dispatch(
-    animations: NonNull<c_void>,
-) -> Vec<(AnimationRecordRef, PendingAnimationEvent)> {
+/// `document` must be live.
+pub unsafe fn append_pending_animation_event(
+    document: NonNull<c_void>,
+    animation: AnimationRecordRef,
+    event: PendingAnimationEvent,
+) {
     // SAFETY: Guaranteed by the caller.
-    let animations = unsafe {
-        animations
-            .cast::<super::document_animations::DocumentAnimations>()
-            .as_mut()
-    };
-    // NB: Steps 4 to 6 take and sort the events.
-    animations
-        .pending_events
-        .take_events_to_dispatch(&mut element_tree_order())
-        .into_iter()
-        .map(|event| (AnimationRecordRef::from_handle(event.animation), event.event))
-        .collect()
+    let document = unsafe { NodeRef::from_cell_unchecked(document.cast()) };
+    super::animation_frame::append_pending_animation_event(
+        document,
+        super::pending_animation_events::PendingAnimationEvent {
+            animation: animation.into_handle(),
+            event,
+        },
+    );
 }
 
 /// The name of the host's `CSS::PseudoElement` `kind`, without its colons.

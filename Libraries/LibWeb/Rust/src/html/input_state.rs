@@ -10,6 +10,7 @@
 //! An input element keeps its value and its flags in the TextControlCore of html/text_control.rs, and what applies to
 //! it in each type attribute state is ladybird_input_type_facts, which C++ reads too.
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::clone::CloneError;
@@ -17,8 +18,11 @@ use crate::dom::clone::Cloning;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
+use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
+use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
 use crate::dom::element_core::INPUT_TYPE_STATE_FILE_UPLOAD;
-use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
+use crate::dom::element_core::INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME;
+use crate::dom::element_core::INPUT_TYPE_STATE_MONTH;
 use crate::dom::element_core::INPUT_TYPE_STATE_NUMBER;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
@@ -26,24 +30,21 @@ use crate::dom::element_core::INPUT_TYPE_STATE_SEARCH;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
-use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks;
-use crate::dom::hooks::FocusStep;
+use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
+use crate::dom::element_core::INPUT_TYPE_STATE_URL;
+use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::editing::history::forget_steps_for;
 use crate::html::color_well;
-use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
-use crate::html::constraint_validation::VALIDITY_TOO_LONG;
-use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
 use crate::html::constraint_validation::VALIDITY_VALUE_MISSING;
+use crate::html::constraint_validation::with_length_validity_flags;
 use crate::html::date_time_fields;
 use crate::html::document_accessibility;
 use crate::html::file_input;
 use crate::html::form_controls::is_disabled_form_control;
-use crate::html::form_controls::non_negative_attribute;
 use crate::html::form_owner::form_owner;
 use crate::html::input;
 use crate::html::input::InputException;
@@ -133,9 +134,7 @@ pub const INPUT_FACT_SUPPORTS_A_PICKER: u32 = 1 << 20;
 /// The element is a submit button.
 /// https://html.spec.whatwg.org/multipage/forms.html#concept-submit-button
 pub const INPUT_FACT_IS_SUBMIT_BUTTON: u32 = 1 << 21;
-/// The control can have a text editing cursor.
-pub const INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR: u32 = 1 << 22;
-pub const INPUT_FACT_DATA_LIST_SUGGESTIONS: u32 = 1 << 23;
+pub const INPUT_FACT_DATA_LIST_SUGGESTIONS: u32 = 1 << 22;
 
 /// What applies to the states that edit text on one line: the Text, Search, Telephone and Password states.
 /// NB: For web compatibility, the Email and Number states are one line plain text edit controls as well, which the URL
@@ -151,8 +150,7 @@ const TEXT_EDIT: u32 = INPUT_FACT_VALUE_MODE_VALUE
     | INPUT_FACT_MAXLENGTH_APPLIES
     | INPUT_FACT_CHANGE_EVENT_APPLIES
     | INPUT_FACT_HAS_SELECTABLE_TEXT
-    | INPUT_FACT_IS_SINGLE_LINE
-    | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR;
+    | INPUT_FACT_IS_SINGLE_LINE;
 
 /// What applies to the dates and times states: the Date, Month, Week, Time and Local Date and Time states.
 /// NB: These are edited one field at a time, and hold no text to select.
@@ -162,23 +160,21 @@ const DATE_AND_TIME: u32 = INPUT_FACT_VALUE_MODE_VALUE
     | INPUT_FACT_READONLY_APPLIES
     | INPUT_FACT_CHANGE_EVENT_APPLIES
     | INPUT_FACT_HAS_DATE_PICKER
-    | INPUT_FACT_SUPPORTS_A_PICKER
-    | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR;
+    | INPUT_FACT_SUPPORTS_A_PICKER;
 
 /// What applies to the Checkbox and Radio Button states.
 const CHECKABLE: u32 = INPUT_FACT_VALUE_MODE_DEFAULT_ON
     | INPUT_FACT_REQUIRED_APPLIES
     | INPUT_FACT_CHECKED_APPLIES
     | INPUT_FACT_CHANGE_EVENT_APPLIES
-    | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
-    | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR;
+    | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR;
 
 /// What applies to an input element in each type attribute state, as INPUT_FACT_* bits, by INPUT_TYPE_STATE_*.
 /// https://html.spec.whatwg.org/multipage/input.html#do-not-apply
 #[unsafe(no_mangle)]
 pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
     // Hidden
-    INPUT_FACT_VALUE_MODE_DEFAULT | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+    INPUT_FACT_VALUE_MODE_DEFAULT,
     // Text
     TEXT_EDIT | INPUT_FACT_DATA_LIST_SUGGESTIONS,
     // Search
@@ -211,18 +207,16 @@ pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
         | INPUT_FACT_PLACEHOLDER_APPLIES
         | INPUT_FACT_CHANGE_EVENT_APPLIES
         | INPUT_FACT_HAS_SELECTABLE_TEXT
-        | INPUT_FACT_IS_SINGLE_LINE
-        | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+        | INPUT_FACT_IS_SINGLE_LINE,
     // Range
-    INPUT_FACT_VALUE_MODE_VALUE | INPUT_FACT_CHANGE_EVENT_APPLIES | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+    INPUT_FACT_VALUE_MODE_VALUE | INPUT_FACT_CHANGE_EVENT_APPLIES,
     // Color
     INPUT_FACT_VALUE_MODE_VALUE
         | INPUT_FACT_SELECT_APPLIES
         | INPUT_FACT_CHANGE_EVENT_APPLIES
         | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
         | INPUT_FACT_USES_BUTTON_LAYOUT
-        | INPUT_FACT_SUPPORTS_A_PICKER
-        | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+        | INPUT_FACT_SUPPORTS_A_PICKER,
     // Checkbox
     CHECKABLE,
     // Radio Button
@@ -235,8 +229,7 @@ pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
         | INPUT_FACT_CHANGE_EVENT_APPLIES
         | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
         | INPUT_FACT_USES_BUTTON_LAYOUT
-        | INPUT_FACT_SUPPORTS_A_PICKER
-        | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+        | INPUT_FACT_SUPPORTS_A_PICKER,
     // Submit Button
     INPUT_FACT_VALUE_MODE_DEFAULT
         | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
@@ -244,10 +237,7 @@ pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
         | INPUT_FACT_IS_SUBMIT_BUTTON,
     // Image Button
     // NB: Although the Image Button state is a submit button, it does not use button layout.
-    INPUT_FACT_VALUE_MODE_DEFAULT
-        | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
-        | INPUT_FACT_IS_SUBMIT_BUTTON
-        | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+    INPUT_FACT_VALUE_MODE_DEFAULT | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR | INPUT_FACT_IS_SUBMIT_BUTTON,
     // Reset Button
     INPUT_FACT_VALUE_MODE_DEFAULT | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR | INPUT_FACT_USES_BUTTON_LAYOUT,
     // Button
@@ -447,7 +437,7 @@ pub(crate) fn set_relevant_value(main_thread: &mut MainThread<'_>, input: NodeRe
 
     // AD-HOC: Changing the value may change which validity pseudo-classes match.
     if core.value != old_value {
-        hooks::invalidate_style_after_validity_change(main_thread, input);
+        invalidate_after_validity_change(main_thread, input);
     }
 
     input_shadow_tree::update_text_input_decorations(main_thread, input);
@@ -508,7 +498,7 @@ fn set_value_impl(
             //     stays the same, as it does for fields that do not yet make a value.
             date_time_fields::forget_shown_value(input);
             input_shadow_tree::update_shadow_tree(main_thread, input);
-            hooks::invalidate_style_after_validity_change(main_thread, input);
+            invalidate_after_validity_change(main_thread, input);
             return Ok(());
         }
         input_shadow_tree::show_value_set_by_script(main_thread, input, changed);
@@ -680,7 +670,7 @@ fn reset_algorithm_of(main_thread: &mut MainThread<'_>, input: NodeRef, reset_in
     // OPTIMIZATION: Only a connected element records a state for the style engine, so the invalidation does nothing
     //               for an element that is not connected and has no form owner, such as one the parser just made.
     if input.is_connected() || form_owner(input).is_some() {
-        hooks::invalidate_style_after_validity_change(main_thread, input);
+        invalidate_after_validity_change(main_thread, input);
     }
 }
 
@@ -778,13 +768,6 @@ pub(crate) fn is_mutable(main_thread: &MainThread<'_>, input: NodeRef, facts: u3
             && has_attribute(as_element(main_thread, input), ak::fly_string_raw!("readonly")))
 }
 
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
-    type_state(input) != INPUT_TYPE_STATE_HIDDEN
-        && !is_disabled_form_control(main_thread, input)
-        && hooks::focus_step(main_thread, input, FocusStep::MeetsFocusableAreaRenderingRequirements).0
-}
-
 /// https://html.spec.whatwg.org/multipage/input.html#file-upload-state-(type%3Dfile)%3Asuffering-from-being-missing
 /// Whether `input`, in the File Upload state, is suffering from being missing.
 pub(crate) fn file_upload_suffering_from_being_missing(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
@@ -829,38 +812,8 @@ pub(crate) fn validity_flags(main_thread: &MainThread<'_>, input: NodeRef, wante
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#do-not-apply
-    if wanted & (VALIDITY_TOO_LONG | VALIDITY_TOO_SHORT) == 0
-        || (wanted & VALIDITY_STOP_AT_FIRST != 0 && flags != 0)
-        || facts & INPUT_FACT_MAXLENGTH_APPLIES == 0
-        || !core.has(TEXT_CONTROL_DIRTY_VALUE)
-        || !core.has(TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT)
-    {
-        return flags;
-    }
-    let length = i64::try_from(core.value().length_in_code_units()).unwrap_or(i64::MAX);
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#limiting-user-input-length:-the-maxlength-attribute
-    // Constraint validation: If an element has a maximum allowed value length, its dirty value flag is true, its value
-    // was last changed by a user edit (as opposed to a change made by a script), and the length of the element's API
-    // value is greater than the element's maximum allowed value length, then the element is suffering from being too
-    // long.
-    if wanted & VALIDITY_TOO_LONG != 0 {
-        let maximum_length = non_negative_attribute(element, ak::fly_string_raw!("maxlength"));
-        if maximum_length >= 0 && length > maximum_length {
-            flags |= VALIDITY_TOO_LONG;
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#setting-minimum-input-length-requirements:-the-minlength-attribute
-    // Constraint validation: If an element has a minimum allowed value length, its dirty value flag is true, its value
-    // was last changed by a user edit (as opposed to a change made by a script), its value is not the empty string, and
-    // the length of the element's API value is less than the element's minimum allowed value length, then the element
-    // is suffering from being too short.
-    if wanted & VALIDITY_TOO_SHORT != 0 && !(wanted & VALIDITY_STOP_AT_FIRST != 0 && flags != 0) {
-        let minimum_length = non_negative_attribute(element, ak::fly_string_raw!("minlength"));
-        if minimum_length >= 0 && length != 0 && length < minimum_length {
-            flags |= VALIDITY_TOO_SHORT;
-        }
+    if facts & INPUT_FACT_MAXLENGTH_APPLIES != 0 {
+        flags = with_length_validity_flags(element, core, wanted, flags, core.value().length_in_code_units());
     }
     flags
 }
@@ -870,9 +823,31 @@ pub(crate) fn type_keyword(input: NodeRef) -> ak::Utf16FlyString {
     ak::Utf16FlyString::from_utf8(TYPE_KEYWORDS[usize::from(type_state(input))])
 }
 
-/// See [`type_keyword`], whose string passes to the caller as a raw reference, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_input_type_keyword(input: EntryNode<'_>) -> usize {
-    let (_, input) = input.enter();
-    type_keyword(input).into_raw()
+/// Whether an input element in the type attribute state `type_state` is a devolvable widget.
+pub(super) fn is_devolvable_widget(type_state: u8) -> bool {
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+        // An input element whose type attribute is in the Text, Telephone, URL, or Email state, is a devolvable widget.
+        INPUT_TYPE_STATE_TEXT | INPUT_TYPE_STATE_TELEPHONE | INPUT_TYPE_STATE_URL | INPUT_TYPE_STATE_EMAIL
+        // An input element whose type attribute is in the Search state is a devolvable widget.
+        | INPUT_TYPE_STATE_SEARCH
+        // An input element whose type attribute is in the Password state is a devolvable widget.
+        | INPUT_TYPE_STATE_PASSWORD
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-domain-specific-widgets
+        // An input element whose type attribute is in the Date state is a devolvable widget [...]
+        // An input element whose type attribute is in the Month state is a devolvable widget [...]
+        // An input element whose type attribute is in the Week state is a devolvable widget [...]
+        // An input element whose type attribute is in the Time state is a devolvable widget [...]
+        // An input element whose type attribute is in the Local Date and Time state is a devolvable widget [...]
+        // An input element whose type attribute is in the Number state is a devolvable widget [...]
+        | INPUT_TYPE_STATE_DATE | INPUT_TYPE_STATE_MONTH | INPUT_TYPE_STATE_WEEK | INPUT_TYPE_STATE_TIME
+        | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME | INPUT_TYPE_STATE_NUMBER => true,
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-file-upload-control
+        // NB: Only the button of a file upload control uses button layout, so the control itself is not a devolvable
+        //     widget.
+        INPUT_TYPE_STATE_FILE_UPLOAD => false,
+        // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
+        // When an element uses button layout, it is a devolvable widget [...]
+        _ => facts(type_state) & INPUT_FACT_USES_BUTTON_LAYOUT != 0,
+    }
 }

@@ -18,9 +18,11 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashSet;
 
+use ak::Utf16View;
 use libgc_api::Trace;
-use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
+use liburl_rust::{BasicParseOptions, Url, basic_parse};
 use libwebcommon_rust::high_resolution_time::clocks::coarsened_shared_current_time;
+use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use super::event_loop::task::{TaskSource, queue_an_element_task};
@@ -28,6 +30,7 @@ use super::navigable::{
     LocalNavigableRef, NavigableMember, NavigableRef, NavigateParams, NavigationHistoryBehavior, RawLocalNavigableRef,
     RawNavigableRef, RawNullableNavigableRef, inclusive_ancestor_navigables_with_url, navigate,
 };
+use super::navigation_hooks;
 use super::presentational_hints::{attribute, attribute_in_no_namespace};
 use super::script::web_dom_document_schedule_html_parser_end_check;
 use super::{embed, iframe, object};
@@ -35,6 +38,7 @@ use crate::crypto::crypto::generate_random_uuid;
 use crate::dom::bindings::main_thread_and_node as main_thread_and_node_of_call;
 use crate::dom::dispatch::{LOAD, fire_an_event};
 use crate::dom::element::as_element;
+use crate::dom::layout_invalidation::{publish_dom_paint_facts, set_needs_repaint_and_hit_test};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DocumentLifecycleFlag;
@@ -45,21 +49,10 @@ use crate::painting::host::FfiNaturalSize;
 use crate::stage::{MainThread, OnMainThread};
 
 unsafe extern "C" {
-    /// The node navigable of `document`, or null.
-    fn web_html_node_navigable(document: RawNodeRef) -> RawNullableNavigableRef;
     /// Lays the content document of `container` out again, and reports the state of `container` to the UI process.
     fn web_html_navigable_container_viewport_scrolling_changed(container: RawNodeRef);
-    /// Whether the origins of the documents are same origin-domain.
-    fn web_html_navigable_container_documents_are_same_origin_domain(a: RawNodeRef, b: RawNodeRef) -> bool;
-    fn web_html_navigable_container_document_is_svg(document: RawNodeRef) -> bool;
     /// Reports the state of `container`, which has a content navigable, to the UI process.
     fn web_html_navigable_container_report_state(container: RawNodeRef);
-    /// Performs the URL and history update steps given the active document of the content navigable of `container` and
-    /// `url`, a URL::FFI::RustUrl, for the creation of the navigable.
-    fn web_html_navigable_container_perform_url_and_history_update_steps(container: RawNodeRef, url: *const c_void);
-    /// Creates a new browsing context and document given the node document of `embedder`, `embedder` and the group of its
-    /// top-level browsing context, and returns the document, which keeps the browsing context.
-    fn web_html_create_a_new_browsing_context_and_document(embedder: RawNodeRef) -> RawNodeRef;
     /// Returns a new navigable, initialized given a new document state and `parent`. `target_name` is the raw
     /// word of the navigable target name, or 0 for null.
     fn web_html_create_and_initialize_a_child_navigable(
@@ -67,9 +60,6 @@ unsafe extern "C" {
         target_name: usize,
         parent: RawLocalNavigableRef,
     ) -> RawLocalNavigableRef;
-    fn web_html_document_is_loading_for_a_history_traversal(document: RawNodeRef) -> bool;
-    /// Updates what `container` paints, for a change of its content navigable.
-    fn web_html_navigable_container_content_navigable_changed(container: RawNodeRef);
     /// Has the UI process append the session history traversal steps for the creation of `navigable`, the content
     /// navigable of `container`.
     fn web_html_append_the_steps_for_creating_a_child_navigable(container: RawNodeRef, navigable: RawLocalNavigableRef);
@@ -181,6 +171,11 @@ pub(crate) fn any_navigable_container(predicate: impl Fn(NodeRef) -> bool) -> bo
     NAVIGABLE_CONTAINERS.with_borrow(|containers| containers.iter().any(|&container| predicate(container)))
 }
 
+/// `on_container` must neither make nor collect a navigable container.
+pub(crate) fn for_each_navigable_container(on_container: impl FnMut(NodeRef)) {
+    NAVIGABLE_CONTAINERS.with_borrow(|containers| containers.iter().copied().for_each(on_container));
+}
+
 /// Calls `on_container` with `context` and each navigable container, which must neither make nor collect one.
 ///
 /// # Safety
@@ -191,23 +186,49 @@ pub unsafe extern "C" fn rust_html_for_each_navigable_container(
     context: *mut c_void,
     on_container: unsafe extern "C" fn(context: *mut c_void, container: RawNodeRef),
 ) {
-    NAVIGABLE_CONTAINERS.with_borrow(|containers| {
-        for &container in containers {
-            // SAFETY: The container is live, and the caller passes the context that the callback takes.
-            unsafe { on_container(context, container) };
-        }
-    });
+    // SAFETY: The container is live, and the caller passes the context that the callback takes.
+    for_each_navigable_container(|container| unsafe { on_container(context, container) });
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#content-navigable
-pub(super) fn content_navigable(container: NodeRef) -> Option<NavigableRef> {
+pub(crate) fn content_navigable(container: NodeRef) -> Option<NavigableRef> {
     state(container)?.content_navigable.get()
 }
 
+/// Updates what `container` paints, for a change of its content navigable or of what stands for its document.
+fn content_navigable_changed(main_thread: &mut MainThread<'_>, container: NodeRef) {
+    publish_dom_paint_facts(main_thread, container);
+    set_needs_repaint_and_hit_test(main_thread, container);
+}
+
+/// See [`content_navigable_changed`], for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_content_navigable_changed(container: EntryNode<'_>) {
+    let (mut main_thread, container) = container.enter();
+    content_navigable_changed(&mut main_thread, container);
+}
+
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#node-navigable
-pub(super) fn node_navigable(node: NodeRef) -> Option<LocalNavigableRef> {
-    // SAFETY: The document is live.
-    Option::<NavigableRef>::from(unsafe { web_html_node_navigable(node.document()) })?.as_local()
+pub(crate) fn node_navigable(node: NodeRef) -> Option<LocalNavigableRef> {
+    node.document_core().node_navigable().get()
+}
+
+/// The container of the node navigable of `document`, if that has one in this process.
+pub(crate) fn container_of_node_navigable(document: NodeRef) -> Option<NodeRef> {
+    node_navigable(document)?.container()
+}
+
+/// The active document of the top-level traversable of the node navigable of `document`, if this process hosts it.
+pub(crate) fn top_level_document(document: NodeRef) -> Option<NodeRef> {
+    node_navigable(document)?
+        .top_level_traversable()
+        .as_local()?
+        .active_document()
+}
+
+/// Whether the node navigable of `document` is a top-level traversable.
+pub(crate) fn is_top_level_document(document: NodeRef) -> bool {
+    node_navigable(document).is_some_and(|navigable| navigable.is_top_level_traversable())
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
@@ -221,8 +242,9 @@ pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, eleme
 
     // 3. Let browsingContext and document be the result of creating a new browsing context and document given element's
     //    node document, element, and group.
-    // SAFETY: The element is live.
-    let document = unsafe { web_html_create_a_new_browsing_context_and_document(element) };
+    let document = (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
+    // SAFETY: The bindings give a live document.
+    let document = unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
 
     // 4. Let targetName be null.
     let mut target_name = None;
@@ -254,15 +276,13 @@ pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, eleme
     state.content_navigable.set(Some(*navigable));
     forget_reports(element);
     navigable.set_container(Some(element));
-    // SAFETY: The element is live.
-    unsafe { web_html_navigable_container_content_navigable_changed(element) };
+    content_navigable_changed(main_thread, element);
 
     // AD-HOC: In a document created for a history traversal, completing this navigable's creation can restore its
     //         session history, and the document's load event waits until then.
     state
         .content_navigable_may_be_restored
-        // SAFETY: The document is live.
-        .set(unsafe { web_html_document_is_loading_for_a_history_traversal(element.document()) });
+        .set(element.document_core().is_loading_for_a_history_traversal());
 
     // 10. Let historyEntry be navigable's active session history entry.
     // 11. Let traversable be parentNavigable's traversable navigable.
@@ -293,17 +313,15 @@ pub(super) fn destroy_the_child_navigable(main_thread: &mut MainThread<'_>, cont
     }
     forget_reports(container);
     navigable.set_container(None);
-    // SAFETY: The document and the container are live.
-    unsafe {
-        web_dom_document_schedule_html_parser_end_check(container.document().cell().into());
-        web_html_navigable_container_content_navigable_changed(container);
-    }
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_schedule_html_parser_end_check(container.document().cell().into()) };
+    content_navigable_changed(main_thread, container);
 
     let local_navigable = navigable.as_local();
     if let Some(local_navigable) = local_navigable {
         // AD-HOC: Otherwise, the navigable's "is delaying load events" flag could delay the load event of container's
         //         node document until the navigable is collected.
-        local_navigable.stop_delaying_load_events();
+        local_navigable.set_delaying_load_events(false);
 
         // 4. Inform the navigation API about child navigable destruction given navigable.
         // INTEROP: Step 3 leaves navigable without a container, so its document is no longer fully active and the
@@ -371,7 +389,8 @@ pub(super) fn shared_attribute_processing_steps(
         let maybe_url = container.document_object().encoding_parse_url(src.units());
 
         // 2. If maybeURL is not failure, then set url to maybeURL.
-        if let Some(maybe_url) = maybe_url {
+        // AD-HOC: A URL that's too long counts as failure, so that the element still gets a load event.
+        if let Some(maybe_url) = maybe_url.filter(|url| !is_url_too_long_to_navigate_to(url)) {
             url = maybe_url;
         }
     }
@@ -387,11 +406,15 @@ pub(super) fn shared_attribute_processing_steps(
     // 4. If url matches about:blank and initialInsertion is true, then perform the URL and history update steps given
     //    element's content navigable's active document and url.
     if url_matches_about_blank(&url) && initial_insertion == InitialInsertion::Yes {
-        let url = RustUrl::from_url(&url);
-        // SAFETY: The container is live, and the URL lives for the call.
-        unsafe {
-            web_html_navigable_container_perform_url_and_history_update_steps(container, (&raw const url).cast());
-        }
+        // NB: A newly inserted element's content navigable was created in this process.
+        let active_document = content_navigable(container)
+            .and_then(NavigableRef::as_local)
+            .and_then(LocalNavigableRef::active_document)
+            .expect("a newly inserted element's content navigable has an active document");
+        (navigation_hooks::hooks(main_thread).perform_url_and_history_update_steps_of_creation)(
+            active_document.cell(),
+            &url,
+        );
     }
 
     // 5. Return url.
@@ -549,6 +572,16 @@ pub extern "C" fn rust_html_embed_or_object_document_activity_changed(element: E
     }
 }
 
+/// The natural size of the document that `container` shows in its content navigable, if it is an embed or object element
+/// that shows one.
+pub(crate) fn natural_size_of_shown_content_document(container: NodeRef) -> Option<FfiNaturalSize> {
+    match container.class_id() {
+        NodeClassId::HTMLEmbedElement => embed::natural_size_of_shown_content_document(container),
+        NodeClassId::HTMLObjectElement => object::natural_size_of_shown_content_document(container),
+        _ => None,
+    }
+}
+
 /// Writes the natural size of the document that `container` shows in its content navigable to `natural_size`, and
 /// returns whether it is an embed or object element that shows one.
 #[unsafe(no_mangle)]
@@ -557,11 +590,7 @@ pub extern "C" fn rust_html_navigable_container_natural_size_of_shown_content_do
     natural_size: &mut FfiNaturalSize,
 ) -> bool {
     let (_, container) = container.enter();
-    let shown = match container.class_id() {
-        NodeClassId::HTMLEmbedElement => embed::natural_size_of_shown_content_document(container),
-        NodeClassId::HTMLObjectElement => object::natural_size_of_shown_content_document(container),
-        _ => None,
-    };
+    let shown = natural_size_of_shown_content_document(container);
     if let Some(shown) = shown {
         *natural_size = shown;
     }
@@ -602,7 +631,9 @@ pub(super) fn parse_lent_mime_type(serialization: ak::Span<'_, u8>) -> Option<Mi
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#matches-about:blank
-pub fn url_matches_about_blank(url: &Url) -> bool {
+pub fn url_matches_about_blank<Serialization: AsRef<str>, BlobUrlEntrySlot>(
+    url: &Url<Serialization, BlobUrlEntrySlot>,
+) -> bool {
     // A URL matches about:blank if its scheme is "about", its path contains a single string "blank", its username and
     // password are the empty string, and its host is null.
     url.scheme() == "about"
@@ -613,7 +644,9 @@ pub fn url_matches_about_blank(url: &Url) -> bool {
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#matches-about:srcdoc
-pub(super) fn url_matches_about_srcdoc(url: &Url) -> bool {
+pub(crate) fn url_matches_about_srcdoc<Serialization: AsRef<str>, BlobUrlEntrySlot>(
+    url: &Url<Serialization, BlobUrlEntrySlot>,
+) -> bool {
     // A URL matches about:srcdoc if its scheme is "about", its path contains a single string "srcdoc", its query is null,
     // its username and password are the empty string, and its host is null.
     url.scheme() == "about"
@@ -642,8 +675,12 @@ fn content_document_of(container: NodeRef) -> Option<NodeRef> {
     let document = active_document_of_content_navigable(container)?;
 
     // 3. If document's origin and container's node document's origin are not same origin-domain, then return null.
-    // SAFETY: The documents are live.
-    if !unsafe { web_html_navigable_container_documents_are_same_origin_domain(document, container.document()) } {
+    if !document
+        .document_core()
+        .origin
+        .get()
+        .is_same_origin_domain(&container.document().document_core().origin.get())
+    {
         return None;
     }
 
@@ -666,8 +703,7 @@ pub fn get_svg_document(cx: impl OnMainThread, container: &NodeCell) -> Option<N
 
     // 2. If document is non-null and was created by the page load processing model for XML files section because the computed type of the resource in the navigate algorithm was image/svg+xml, then return document.
     if let Some(document) = document
-        // SAFETY: The document is live.
-        && unsafe { web_html_navigable_container_document_is_svg(document) }
+        && Utf16View::from(document.document_core().content_type().units()) == "image/svg+xml"
     {
         return Some(document);
     }

@@ -27,7 +27,7 @@ use crate::css::parser::arbitrary_substitution::SubstitutionFunctionsPresence;
 use crate::css::parser::arbitrary_substitution::collect_arbitrary_substitution_function_presence;
 use crate::css::parser::descriptor_parser::parse_descriptor_text;
 use crate::css::parser::query_parser::{parse_supports_condition_handle, supports_query_matches};
-use crate::css::parser::syntax::{SyntaxNode, rust_parse_syntax, rust_syntax_is_universal};
+use crate::css::parser::syntax::{SyntaxNode, rust_parse_syntax};
 use crate::css::parser::value_parser::{
     ParseContext, RandomFunctionIndex, component_values_from_source, is_css_wide_keyword,
     parse_entire_css_primitive_from_source, parse_standalone_property_value, round_to_nearest_integer,
@@ -45,7 +45,7 @@ use crate::css::style_compute::{
 use crate::css::style_value::style_value_create_grid_track_size_list;
 use crate::css::style_value::{
     CalculatedPayload, RetainedNumericRangeByType, RetainedNumericRangeList, RetainedStyleValueDataList, StyleValueBox,
-    StyleValueData, TransformationPayload, rust_style_value_create_value_list, unresolved_style_value_from_source,
+    StyleValueData, TransformationPayload, unresolved_style_value_from_source,
 };
 pub use crate::css::style_value::{ReifiedUnresolvedSegment, RetainedStyleValueData as RetainedStyleValue};
 use crate::css::style_value_arc::StyleValueArc;
@@ -367,6 +367,31 @@ impl RetainedStyleValue {
         ak::Utf16String::from_utf16(&sink.into_utf16())
     }
 
+    /// The text of a declaration read by a possibly prefixed property name.
+    pub fn serialize_for_property(&self, mode: u8, name: &ak::Utf16String) -> ak::Utf16String {
+        let StyleValueData::Shorthand(shorthand) = self.data() else {
+            return self.serialize(mode);
+        };
+        let mut sink = TextSink::new();
+        crate::css::serialize::serialize_shorthand(
+            &mut sink,
+            self.data(),
+            shorthand,
+            SerializationMode::from_ffi(mode),
+            Some(name),
+        );
+        ak::Utf16String::from_utf16(&sink.into_utf16())
+    }
+
+    /// Only the prefixed mask shorthand can represent these specified box values.
+    pub fn shorthand_accepts_name(&self, name: &ak::Utf16String) -> bool {
+        let StyleValueData::Shorthand(shorthand) = self.data() else {
+            return true;
+        };
+        !crate::css::serialize::shorthand_uses_prefixed_box(shorthand)
+            || name.as_units().eq_ignore_ascii_case("-webkit-mask")
+    }
+
     pub fn is_transformation(&self) -> bool {
         matches!(self.data(), StyleValueData::Transformation(_))
     }
@@ -509,7 +534,8 @@ fn dimension_reification(dimension: DimensionType, value: f64, unit: u8) -> Reif
 /// The steps of https://drafts.css-houdini.org/css-typed-om-1/#reify-stylevalue for the kind of the value.
 pub fn reification_of(value: &RetainedStyleValue) -> Reification {
     match value.data() {
-        StyleValueData::ConicGradient(_)
+        StyleValueData::ColorImage { .. }
+        | StyleValueData::ConicGradient(_)
         | StyleValueData::Image(_)
         | StyleValueData::ImageSet(_)
         | StyleValueData::LinearGradient(_)
@@ -908,21 +934,29 @@ pub fn calculated_style_value(
 
 /// The value of the text for the property, with no document to parse it for.
 pub fn parse_value_for_property(property_id: u16, css_text: &ak::Utf16String) -> Option<RetainedStyleValue> {
-    parse_declaration_value(property_id, css_text, false)
+    parse_declaration_value(property_id, &ak::Utf16String::default(), css_text, false)
 }
 
 pub fn parse_declaration_value(
     property_id: u16,
+    property_name: &ak::Utf16String,
     css_text: &ak::Utf16String,
     in_quirks_mode: bool,
 ) -> Option<RetainedStyleValue> {
-    parse_standalone_property_value(in_quirks_mode, false, property_id, css_text.as_units().into())
-        .map(RetainedStyleValue::from_arc)
+    parse_standalone_property_value(
+        in_quirks_mode,
+        false,
+        property_id,
+        FfiUtf16View::from_units(property_name.as_units()),
+        css_text.as_units().into(),
+    )
+    .map(RetainedStyleValue::from_arc)
 }
 
 // https://drafts.css-houdini.org/css-typed-om-1/#create-an-internal-representation
 pub fn keyword_style_value(
     property_id: u16,
+    property_name: &ak::Utf16String,
     value: &ak::Utf16String,
     perform_type_check: bool,
     property_is_list_valued: bool,
@@ -937,12 +971,17 @@ pub fn keyword_style_value(
     //     scroll-snap-type. So we check if the property accepts the value, as an identifier, when parsed.
     if perform_type_check
         && !is_css_wide
-        && parse_value_for_property(property_id, &serialize_an_identifier(value)).is_none()
+        && parse_declaration_value(property_id, property_name, &serialize_an_identifier(value), false).is_none()
     {
         return None;
     }
 
-    let Some(keyword) = keyword else {
+    // NB: Animation names are case-sensitive. An identifier like EASE is a keyframe name even
+    //     if it is also a keyword of a different property. Only none and CSS-wide keywords
+    //     are keywords of animation-name.
+    let Some(keyword) = keyword
+        .filter(|&keyword| property_id != property_id::ANIMATION_NAME || is_css_wide || keyword == keyword::NONE)
+    else {
         return Some(RetainedStyleValue::from_arc(StyleValueArc::new(
             StyleValueData::CustomIdent {
                 custom_ident: CssString::from_utf16(units.as_ref()),
@@ -958,7 +997,7 @@ pub fn keyword_style_value(
     if !is_css_wide
         && property_id != property_id::CUSTOM
         && !property_is_list_valued
-        && let Some(parsed_value) = parse_value_for_property(property_id, value)
+        && let Some(parsed_value) = parse_declaration_value(property_id, property_name, value, false)
     {
         return Some(parsed_value);
     }
@@ -969,13 +1008,12 @@ pub fn keyword_style_value(
 
 /// A list of the values, separated by commas or spaces.
 pub fn style_value_list(values: Vec<RetainedStyleValue>, comma: bool) -> RetainedStyleValue {
-    let values: Vec<_> = values.into_iter().map(RetainedStyleValue::into_raw).collect();
-    // NB: These are the C++ enumerators StyleValueList::Separator::Space and Comma.
-    let separator = u8::from(comma);
-    // SAFETY: This hands over one strong reference to each of the values.
-    let list = unsafe { rust_style_value_create_value_list(values.as_ptr().cast(), values.len(), separator, false) };
-    // SAFETY: The call hands over a strong reference to a new value.
-    unsafe { RetainedStyleValue::from_raw(list.cast()) }
+    RetainedStyleValue::from_arc(StyleValueArc::new(StyleValueData::ValueList {
+        values: RetainedStyleValueDataList::from_retained_values(values),
+        // NB: These are the C++ enumerators StyleValueList::Separator::Space and Comma.
+        separator: u8::from(comma),
+        collapsible: false,
+    }))
 }
 
 // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-parse
@@ -1071,18 +1109,18 @@ impl RegisteredSyntax {
 
     pub fn is_universal(&self) -> bool {
         // SAFETY: The syntax tree is live.
-        rust_syntax_is_universal(unsafe { &*self.0.cast() })
+        unsafe { &*self.0.cast::<SyntaxNode>() }.is_universal()
     }
 
     pub fn as_ptr(&self) -> *const core::ffi::c_void {
         self.0
     }
 
-    /// Gives up the strong reference, which the caller hands over to C++.
-    pub fn into_raw(self) -> *const core::ffi::c_void {
+    pub fn into_arc(self) -> Arc<SyntaxNode> {
         let pointer = self.0;
         core::mem::forget(self);
-        pointer
+        // SAFETY: This owned one strong reference to the syntax tree, which the result takes.
+        unsafe { Arc::from_raw(pointer.cast()) }
     }
 }
 

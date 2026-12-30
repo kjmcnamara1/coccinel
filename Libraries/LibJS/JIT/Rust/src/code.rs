@@ -232,6 +232,10 @@ pub enum ExitKind {
     /// A call inlined for the callee its call feedback had seen called
     /// another function.
     BadCallTarget,
+    /// A call inlined for the closures of one function that its call feedback
+    /// had seen called something else. This is not `BadCallTarget`, as a site
+    /// where one closure turned into several may still inline their function.
+    BadClosure,
     /// A value the compiled code had folded to the constant it held at
     /// compile time (a method on a prototype, the key of a keyed access)
     /// was another value.
@@ -283,15 +287,21 @@ pub enum ExitKind {
     /// the call, in the executable of the function. Recompiles allocate the
     /// objects among the function's arguments at that call.
     LegacyArgumentsRead,
+    /// An object left a shape that the code relied on objects to keep (see
+    /// `Dependency::StableShape`), so the code was invalidated. No code exits
+    /// with this kind: the runtime records it at the start of the executable.
+    /// Recompiles check shapes again after other code ran instead.
+    UnstableShape,
 }
 
 impl ExitKind {
     /// Every kind, each at the index that is its discriminant.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::NoFeedback,
         Self::NotObject,
         Self::BadShape,
         Self::BadCallTarget,
+        Self::BadClosure,
         Self::UnexpectedValue,
         Self::SlowPath,
         Self::ArgumentsIndex,
@@ -305,6 +315,7 @@ impl ExitKind {
         Self::Invalidated,
         Self::Interrupted,
         Self::LegacyArgumentsRead,
+        Self::UnstableShape,
     ];
 }
 
@@ -347,6 +358,13 @@ pub enum Dependency {
     /// The shape stays stable: no object leaves it, so objects that have it
     /// keep it while other code runs.
     StableShape(CellId),
+    /// The function with the shared data in the cell keeps being the only
+    /// one with it, so that all frames of its code are in its environment.
+    OnlyClosure(CellId),
+    /// Binding `index` of the declarative environment `environment`, which
+    /// is not a global one, is never assigned again. The runtime knows from
+    /// the bytecode it compiles which bindings may be, before that runs.
+    CapturedBindingUnassigned { environment: CellId, index: u32 },
 }
 
 /// What a site of compiled code is. The runtime translates the state of
@@ -392,16 +410,6 @@ pub enum VirtualObjectDescriptorKind {
     Closure { sample_slot: SampleSlot },
 }
 
-/// Set in the return pc (`ExecutionContext::caller_return_pc`) of the frame of
-/// a callee that a call in an inlined callee made without the frames of the
-/// inlined calls it is in (see `SiteKind::Call`): the other bits are the
-/// index of the call's site in the code of the caller frame, which runs the
-/// compiled function. The frame's destination
-/// (`ExecutionContext::caller_dst_raw`) is then the low half of the JIT
-/// frame's frame pointer, from which the site's stack slots are, while the
-/// call runs.
-pub const INLINED_CALL_SITE_BIT: u32 = 1 << 31;
-
 /// Where the interpreter resumes a frame after an exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeMode {
@@ -446,6 +454,7 @@ pub enum ValueLocation {
 pub enum Repr {
     /// A NaN-boxed JS value.
     Tagged,
+    /// The bits of an int32, with zeros in the high 32 bits, so that indices need no extension.
     Int32,
     Float64,
     Bool,

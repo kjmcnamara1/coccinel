@@ -160,8 +160,11 @@ fn counter_style_mutation_preserves_names_and_descriptor_snapshots() {
         assert!(descriptors.remove(data.descriptors[0].id, data.descriptors[0].name.units()));
         assert!(retained.descriptors().descriptors.is_empty());
         assert_eq!(changed.descriptors().descriptors.len(), 1);
-        assert!(counter_style_set_name(&rule, view(&utf16("名前 空白"))));
-        assert_eq!(retained.name().units(), utf16("名前 空白"));
+        for invalid in ["", "123", "inherit", "名前 空白"] {
+            assert!(!counter_style_set_name(&rule, view(&utf16(invalid))));
+        }
+        assert!(counter_style_set_name(&rule, view(&utf16("名前"))));
+        assert_eq!(retained.name().units(), utf16("名前"));
         assert_eq!(changed.name().units(), utf16("upper-roman"));
     }
 }
@@ -371,7 +374,7 @@ fn worker_block_merging_and_shorthand_expansion_only_use_thread_safe_callbacks()
 
 #[test]
 fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
-    use crate::css::style_value::{StyleValueData, rust_style_value_equals};
+    use crate::css::style_value::{StyleValueData, optional_style_values_equal};
     let sheet = parse_shared_on_worker(
         "a { grid-template-columns: repeat(2, [é] minmax(10px, 1fr)); width: calc(1em + 2px); --custom: var(--é, [nested tokens]); content: '😀'; background-image: url(image.png); filter: url(image.png) }",
     );
@@ -397,7 +400,7 @@ fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
             for value in values {
                 for _ in 0..100 {
                     let copy = value.clone();
-                    assert!(rust_style_value_equals(Some(&value), Some(&copy)));
+                    assert!(optional_style_values_equal(Some(&value), Some(&copy)));
                     assert!(!serialize_style_value_to_utf16(&copy).is_empty());
                 }
             }
@@ -425,7 +428,7 @@ fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
     );
     assert!(second.declarations.is_empty());
     let other = &first_rule_block(&second).properties().get(0).unwrap().value;
-    assert!(rust_style_value_equals(Some(&value), Some(other)));
+    assert!(optional_style_values_equal(Some(&value), Some(other)));
 }
 
 #[test]
@@ -627,11 +630,9 @@ fn cached_sheets_share_across_urls_without_capturing_image_resource_contexts() {
     let mut first_context = super::tests::parse_context();
     let first_url = b"https://first.example/path/";
     first_context.document_url = ak::Span::new(first_url);
-    first_context.document_base_url = ak::Span::new(first_url);
     let mut second_context = first_context;
     let second_url = b"https://second.example/other/";
     second_context.document_url = ak::Span::new(second_url);
-    second_context.document_base_url = ak::Span::new(second_url);
 
     let source = utf16(".shared-without-images { display: none !important; --image: url(later.png) }");
     let first = parse(&source, &first_context);
@@ -681,11 +682,6 @@ fn cache_keys_include_parsing_context_and_replay_side_effects() {
     let quirks = parse(&source, &context);
     assert!(!Arc::ptr_eq(&first, &quirks));
     context.in_quirks_mode = false;
-    let base_url = b"https://example.com/directory/";
-    context.document_base_url = ak::Span::new(base_url);
-    let with_base_url = parse(&source, &context);
-    assert!(Arc::ptr_eq(&first, &with_base_url));
-    context.document_base_url = ak::Span::default();
 
     let viewport = crate::css::media_features::FfiViewportSize::default();
     context.viewport_size = Some(&viewport);
@@ -1111,6 +1107,7 @@ fn function_descriptor_blocks_retain_worker_parsed_values() {
         let parse = super::parse_shared_block(
             TokenizerInput::Utf16(&source),
             vec![super::RuleContext::AtFunction],
+            super::Nested::No,
             Some(&super::tests::parse_context()),
             false,
         );
@@ -1230,6 +1227,7 @@ fn fragments_of_functions_hold_function_declarations() {
     let block = super::parse_shared_block(
         TokenizerInput::Utf16(&utf16("result: 60px;")),
         vec![RuleContext::AtFunction],
+        super::Nested::No,
         Some(&context),
         false,
     );

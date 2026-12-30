@@ -14,25 +14,25 @@ use ak::{Utf16FlyString, fly_string, fly_string_raw};
 use libcompositing_rust::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use libjs_rust::api::{MarkedVec, Vm};
 use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::cssom_view::PositionInEventTarget;
 use libweb_rust::dom::event::EventKind;
 use libweb_rust::dom::node::NodeCell;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use super::boundary_events::{BoundaryEvent, BoundaryEventInterface};
 use super::mouse_event::{MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT, MouseEvent, MouseEventData};
-use super::pointer_event::{MOUSE_POINTER_ID, PointerEvent, PointerEventData};
+use super::pointer_event::{MOUSE_POINTER_ID, NON_POINTER_ID, PointerEvent, PointerEventData};
 use super::touch::{Touch, TouchData};
 use super::touch_event::{TouchEvent, TouchEventModifiers};
 use super::ui_event::{UIEvent, UIEventData};
 use super::wheel_event::WheelEvent;
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::event_target::{
-    CppEventTarget, current_high_resolution_time_of_node_document, web_bindings_dispatch_event,
-};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, allocate};
-use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::window_proxy_of_document;
 use crate::dom::event::{AnyEvent, EventInterface, dispatch_an_event_of_the_user_agent};
+use crate::dom::event_target;
 
 /// The UIEvents::KeyModifier flags of PlatformPointerInput::modifiers.
 pub(crate) const KEY_MODIFIER_ALT: u32 = 1 << 0;
@@ -57,6 +57,7 @@ pub(crate) struct PlatformPointerInput {
     pub(crate) page: FfiCssPixelPoint,
     pub(crate) client: FfiCssPixelPoint,
     pub(crate) offset: FfiCssPixelPoint,
+    pub(crate) layer: FfiCssPixelPoint,
     pub(crate) movement: FfiCssPixelPoint,
     /// A UIEvents::MouseButton.
     pub(crate) button: u32,
@@ -81,10 +82,13 @@ impl PlatformPointerInput {
             offset_y: self.offset.y.to_double(),
             movement_x: self.movement.x.to_double(),
             movement_y: self.movement.y.to_double(),
+            layer_x: self.layer.x.floor().to_int(),
+            layer_y: self.layer.y.floor().to_int(),
             button,
             buttons: self.buttons as u16,
             modifiers: mouse_event_modifiers(self.modifiers),
             created_in_isolated_world: false,
+            has_position: true,
         }
     }
 
@@ -118,16 +122,14 @@ impl PlatformPointerInput {
         view: *mut c_void,
         r#type: usize,
         cancelable: bool,
-        time_stamp: f64,
     ) -> UIEvent {
         // SAFETY: Guaranteed by the caller.
-        unsafe { UIEvent::from_data::<T>(kind, &self.ui_event_data(view, r#type, cancelable, time_stamp)) }
+        unsafe { UIEvent::from_data::<T>(kind, &self.ui_event_data(view, r#type, cancelable)) }
     }
 
-    fn ui_event_data(&self, view: *mut c_void, r#type: usize, cancelable: bool, time_stamp: f64) -> UIEventData {
+    fn ui_event_data(&self, view: *mut c_void, r#type: usize, cancelable: bool) -> UIEventData {
         UIEventData {
             r#type,
-            time_stamp,
             view,
             detail: self.detail,
             bubbles: true,
@@ -233,10 +235,9 @@ const DEFAULT_POINTER_EVENT_DATA: PointerEventData = PointerEventData {
 };
 
 /// A mouse event whose attributes but the type have their default values, for WebDriver.
-pub(crate) fn create_mouse_event(vm: &Vm, r#type: &Utf16FlyString, time_stamp: f64) -> Ref<MouseEvent> {
+pub(crate) fn create_mouse_event(vm: &Vm, r#type: &Utf16FlyString) -> Ref<MouseEvent> {
     let event = UIEventData {
         r#type: r#type.raw_identity(),
-        time_stamp,
         view: core::ptr::null_mut(),
         detail: 0,
         bubbles: false,
@@ -252,55 +253,23 @@ pub(crate) fn create_mouse_event(vm: &Vm, r#type: &Utf16FlyString, time_stamp: f
 /// are held. Answers whether it was not canceled.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
 ///
-/// # Safety
-///
-/// The target must be live. Runs script.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn web_ui_events_fire_a_synthetic_pointer_event(
+/// Runs script.
+pub(crate) fn fire_a_synthetic_pointer_event(
     target: &NodeCell,
-    r#type: LentUtf16FlyString<'_>,
+    r#type: Utf16FlyString,
     not_trusted: bool,
     modifiers: u32,
+    unsafe_creation_time: f64,
 ) -> bool {
-    let vm = Vm::of_this_thread();
-    let document = DomNode::from(dom_bindings::node_document(on_main_thread(vm), target));
-    let target = DomNode::from(target);
-
-    // 1. Let event be the result of creating an event using PointerEvent.
-    // 2. Initialize event's type attribute to e.
-    // 3. Initialize event's bubbles and cancelable attributes to true.
-    // 4. Set event's composed flag.
-    // 7. Initialize event's view attribute to target's node document's Window object, if any, and null otherwise.
-    let event = UIEventData {
-        r#type: r#type.raw_identity(),
-        time_stamp: current_high_resolution_time_of_node_document(target.cell()),
-        view: window_proxy_of_document(&document),
-        detail: 0,
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-    };
-    // SAFETY: The caller lends the type for the call, and the view is null or the live WindowProxy of the document.
-    let ui_event = unsafe { UIEvent::from_data::<PointerEvent>(EventKind::PointerEvent, &event) };
-
     // 6. Initialize event's ctrlKey, shiftKey, altKey, and metaKey attributes according to the current state of the key
     //    input device, if any (false for any keys that are not available).
-    let mouse_event = MouseEvent::new(
-        ui_event,
-        MouseEventData {
-            modifiers: mouse_event_modifiers(modifiers),
-            ..MouseEventData::default()
-        },
-    );
-
-    // NB: Synthetic pointer events are not generated by a pointing device. Pointer Events requires their pointerId to
-    //     be -1 and their pointerType to be the empty string.
-    //     https://w3c.github.io/pointerevents/#click-auxclick-and-contextmenu
-    let data = PointerEventData {
-        pointer_id: -1,
-        ..DEFAULT_POINTER_EVENT_DATA
+    let mouse = MouseEventData {
+        modifiers: mouse_event_modifiers(modifiers),
+        ..MouseEventData::default()
     };
-    let event = PointerEvent::create(vm, mouse_event, data, Utf16FlyString::default(), &[], &[]);
+    // SAFETY: The type lives for the call.
+    let event =
+        unsafe { create_synthetic_pointer_event(target, r#type.raw_identity(), unsafe_creation_time, mouse, 0, None) };
 
     // 5. If the not trusted flag is set, initialize event's isTrusted attribute to false.
     if not_trusted {
@@ -311,10 +280,72 @@ pub(crate) unsafe extern "C" fn web_ui_events_fire_a_synthetic_pointer_event(
     //           key input device.
 
     // 9. Return the result of dispatching event at target.
-    dispatch_an_event_of_the_user_agent(target, event)
+    dispatch_an_event_of_the_user_agent(DomNode::from(target), event)
 }
 
-/// The boundary event `event` of the mouse in `document`, whose WindowProxy is `view`. `input` is the platform event that
+/// For MouseEvent.cpp. Runs script.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-click-event
+#[unsafe(no_mangle)]
+extern "C" fn web_ui_events_fire_a_click_event(target: &NodeCell) {
+    let click = Utf16FlyString::from_utf8("click");
+    fire_a_synthetic_pointer_event(target, click, false, 0, unsafe_shared_current_time());
+}
+
+/// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
+///
+/// # Safety
+///
+/// The caller must keep the interned event type alive for the call.
+pub(super) unsafe fn create_synthetic_pointer_event(
+    target: &NodeCell,
+    r#type: usize,
+    unsafe_creation_time: f64,
+    mouse: MouseEventData,
+    detail: i32,
+    source: Option<Ref<PointerEvent>>,
+) -> Ref<PointerEvent> {
+    let vm = Vm::of_this_thread();
+    let document = DomNode::from(dom_bindings::node_document(on_main_thread(vm), target));
+
+    // 1. Let event be the result of creating an event using PointerEvent.
+    // 2. Initialize event's type attribute to e.
+    // 3. Initialize event's bubbles and cancelable attributes to true.
+    // 4. Set event's composed flag.
+    // 7. Initialize event's view attribute to target's node document's Window object, if any, and null otherwise.
+    let event = UIEventData {
+        r#type,
+        view: window_proxy_of_document(&document),
+        detail,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+    };
+    // SAFETY: The caller lends the type for the call, and the view is null or the live WindowProxy of the document.
+    let ui_event =
+        unsafe { UIEvent::from_data_at::<PointerEvent>(EventKind::PointerEvent, &event, unsafe_creation_time) };
+
+    // NB: The input can predate the document, for example when a script dispatches an old click on a label in a
+    //     newly navigated iframe. Resolve the forwarded click against the control's own document in a reused Window.
+    if !dom_bindings::document_is_initial_about_blank(on_main_thread(vm), document.cell()) {
+        ui_event.event().core().use_current_document_timing();
+    }
+
+    let mouse_event = MouseEvent::new(ui_event, mouse);
+
+    // https://w3c.github.io/pointerevents/#click-auxclick-and-contextmenu
+    // For these events, all PointerEvent specific attributes (defined in this spec) other than pointerId and
+    // pointerType MUST have their default values.
+    // NB: A label forwards the pointer that clicked it. A click without a pointing device has pointerId -1 and
+    //     an empty pointerType.
+    let data = PointerEventData {
+        pointer_id: source.map_or(NON_POINTER_ID, |event| event.pointer_id_value()),
+        ..DEFAULT_POINTER_EVENT_DATA
+    };
+    let pointer_type = source.map(|event| event.pointer_type_value()).unwrap_or_default();
+    PointerEvent::create(vm, mouse_event, data, pointer_type, &[], &[])
+}
+
+/// The boundary event of the mouse in the document whose WindowProxy is `view`. `input` is the platform event that
 /// moved the mouse, if one did.
 ///
 /// # Safety
@@ -323,7 +354,6 @@ pub(crate) unsafe extern "C" fn web_ui_events_fire_a_synthetic_pointer_event(
 pub(super) unsafe fn create_mouse_boundary_event(
     vm: &Vm,
     view: *mut c_void,
-    document: DomNode,
     event: &BoundaryEvent,
     input: Option<&PlatformPointerInput>,
 ) -> AnyEvent {
@@ -332,7 +362,6 @@ pub(super) unsafe fn create_mouse_boundary_event(
     let has_view = event.is_over_or_out || is_pointer_event || input.is_some();
     let ui_event = UIEventData {
         r#type: event.event_type,
-        time_stamp: current_high_resolution_time_of_node_document(document.cell()),
         view: if has_view { view } else { core::ptr::null_mut() },
         detail: 0,
         bubbles: event.is_over_or_out,
@@ -341,9 +370,13 @@ pub(super) unsafe fn create_mouse_boundary_event(
     };
     // NB: Boundary events are not moves, so their movementX and movementY stay 0.
     let data = input.map_or_else(MouseEventData::default, |input| {
-        let offset = event.offset.unwrap_or(input.viewport_position());
+        let position = event.position_in_target.unwrap_or(PositionInEventTarget {
+            offset: input.viewport_position(),
+            layer: input.page.into(),
+        });
         PlatformPointerInput {
-            offset: offset.into(),
+            offset: position.offset.into(),
+            layer: position.layer.into(),
             movement: CssPixelPoint::default().into(),
             ..*input
         }
@@ -379,12 +412,9 @@ pub(crate) fn create_platform_mouse_event(
     r#type: usize,
     input: &PlatformPointerInput,
 ) -> AnyEvent {
-    let (view, time_stamp) = (
-        window_proxy_of_document(&document),
-        current_high_resolution_time_of_node_document(document.cell()),
-    );
+    let view = window_proxy_of_document(&document);
     // SAFETY: A constant interns the type, and the view is null or the live WindowProxy of the document.
-    let ui_event = unsafe { input.ui_event::<MouseEvent>(EventKind::MouseEvent, view, r#type, true, time_stamp) };
+    let ui_event = unsafe { input.ui_event::<MouseEvent>(EventKind::MouseEvent, view, r#type, true) };
     allocate(vm, |_| MouseEvent::new(ui_event, input.mouse_event_data())).into()
 }
 
@@ -444,15 +474,13 @@ pub(crate) fn create_platform_pointer_event(
         ),
     };
     let view = window_proxy_of_document(&document);
-    let event = input.ui_event_data(
-        view,
-        r#type,
-        true,
-        current_high_resolution_time_of_node_document(document.cell()),
-    );
+    let event = input.ui_event_data(view, r#type, true);
+    // NB: The dispatched event and its coalesced copy represent the same moment.
+    let unsafe_creation_time = unsafe_shared_current_time();
     let create = |event: &UIEventData, coalesced_events: &[Ref<PointerEvent>]| {
         // SAFETY: A constant interns the type, and the view is null or the live WindowProxy of the document.
-        let ui_event = unsafe { UIEvent::from_data::<PointerEvent>(EventKind::PointerEvent, event) };
+        let ui_event =
+            unsafe { UIEvent::from_data_at::<PointerEvent>(EventKind::PointerEvent, event, unsafe_creation_time) };
         let mouse_event = MouseEvent::new(ui_event, input.mouse_event_data());
         PointerEvent::create(vm, mouse_event, data, pointer_type.clone(), coalesced_events, &[])
     };
@@ -485,7 +513,6 @@ pub(crate) fn create_platform_wheel_event(
             window_proxy_of_document(&document),
             fly_string_raw!("wheel"),
             cancelable,
-            current_high_resolution_time_of_node_document(document.cell()),
         )
     };
     let mouse_event = MouseEvent::new(ui_event, input.mouse_event_data_with_platform_button());
@@ -495,10 +522,7 @@ pub(crate) fn create_platform_wheel_event(
 /// Fires the events of a click of the mouse at `node`. Answers whether the click may run its activation behavior.
 pub(crate) fn fire_click_events(vm: &Vm, node: DomNode, input: &PlatformPointerInput) -> bool {
     let document = DomNode::from(dom_bindings::node_document(on_main_thread(vm), node.cell()));
-    let fire = |event: AnyEvent| {
-        // SAFETY: The node is a live EventTarget, and the event is live.
-        unsafe { web_bindings_dispatch_event(node.as_ptr(), core::ptr::from_ref(event.cell()).cast_mut().cast()) }
-    };
+    let fire = |event: AnyEvent| event_target::dispatch(vm, dom_bindings::event_target_of_node(node.cell()), event);
     let fire_pointer_event = |r#type| fire(create_platform_pointer_event(vm, document, r#type, input, None));
     if input.button != PRIMARY_BUTTON {
         // https://w3c.github.io/pointerevents/#auxclick
@@ -585,12 +609,9 @@ pub(crate) fn fire_touch_event(
     }
 
     let cancelable = event_type != fly_string_raw!("touchcancel");
-    let (view, time_stamp) = (
-        window_proxy_of_document(&document),
-        current_high_resolution_time_of_node_document(target.cell()),
-    );
+    let view = window_proxy_of_document(&document);
     // SAFETY: A constant interns the type, and the view is null or the live WindowProxy of the document.
-    let ui_event = unsafe { input.ui_event::<TouchEvent>(EventKind::Other, view, event_type, cancelable, time_stamp) };
+    let ui_event = unsafe { input.ui_event::<TouchEvent>(EventKind::Other, view, event_type, cancelable) };
     let has_modifier = |modifier| input.modifiers & modifier != 0;
     let event = AnyEvent::from(TouchEvent::create(
         vm,
@@ -614,6 +635,5 @@ pub(crate) fn fire_touch_event(
             dom_bindings::event_path_has_non_passive_listener(on_main_thread(vm), event.cell(), target.cell());
         event.core().set_cancelable(has_non_passive_listener);
     }
-    // SAFETY: The target and the event are live.
-    unsafe { web_bindings_dispatch_event(target.as_ptr(), core::ptr::from_ref(event.cell()).cast_mut().cast()) }
+    event_target::dispatch(vm, dom_bindings::event_target_of_node(target.cell()), event)
 }

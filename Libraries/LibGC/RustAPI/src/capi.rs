@@ -92,7 +92,6 @@ pub struct GCLayout {
     pub local_stride_offset: u32,
     pub heap_allocated_bytes_since_last_gc_offset: u32,
     pub heap_gc_bytes_threshold_offset: u32,
-    pub heap_total_allocated_bytes_offset: u32,
     pub block_size: u32,
     pub block_foreign_type_offset: u32,
     pub heap_region_offset_mask: u64,
@@ -156,6 +155,7 @@ unsafe extern "C" {
         context: *mut c_void,
     );
     pub safe fn gc_heap_did_allocate_external_memory(heap: &GCHeap, size: usize);
+    pub safe fn gc_heap_did_allocate_external_memory_without_collecting(heap: &GCHeap, size: usize);
     pub safe fn gc_heap_did_free_external_memory(heap: &GCHeap, size: usize);
 
     pub fn gc_allocator_create(

@@ -12,7 +12,6 @@
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
-#include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWebCommon/Page/DragEvent.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/InputTrace.h>
@@ -155,6 +154,8 @@ struct ContextMenu {
     CSSPixelPoint visual_viewport_position;
     CSSPixelPoint viewport_position;
     bool is_opened_by_mouse;
+    // The raw word of the UTF-16 JSON of an extension's menu override, or 0. finish_pointer_input() takes it.
+    FlatPtr extension_options;
 };
 
 struct ContextMenuTarget {
@@ -162,12 +163,15 @@ struct ContextMenuTarget {
     GC::Ptr<DOM::Node> node;
     GC::Ptr<HTML::HTMLImageElement> image;
     GC::Ptr<DOM::Element> link;
+    u64 target_element_id;
 };
 
 struct ContextMenuText {
     // The raw misspelled word at the mouse, whose reference this holds, or 0 for none.
     FlatPtr misspelled_word { 0 };
     GC::Ptr<DOM::Range> selected_range;
+    // Whether something is selected where the menu opens, which has no range where it spans shadow roots.
+    bool has_selection { false };
 };
 
 // What a clock lane reads of a drag selecting the page's text by characters, which it shows beside a task.
@@ -265,10 +269,7 @@ DOM::RustFFI::EventResult web_page_pointers_handle_input(GC::ForeignCell&, Point
 // Defined in Bindings/Rust/src/page/pointers/key_input.rs.
 DOM::RustFFI::EventResult web_page_pointers_handle_keydown(GC::ForeignCell&, MouseContext const&, KeyStroke const&, TextEditingCommand const*, size_t command_count);
 DOM::RustFFI::EventResult web_page_pointers_handle_keyup(GC::ForeignCell&, KeyStroke const&);
-DOM::Node* web_page_pointers_active_document(GC::ForeignCell*);
-bool web_page_pointers_of_content(DOM::Node* container, GC::ForeignCell**);
-DOM::Node* web_page_pointers_keyboard_activation_target(GC::ForeignCell*, DOM::RustFFI::KeyboardActivationStep, DOM::Node* element);
-void web_page_pointers_scroll_for_key(GC::ForeignCell*, DOM::Node* document, u32 key, DOM::RustFFI::KeyScroll);
+void web_page_pointers_forget_keyboard_activation_target(GC::ForeignCell&);
 DOM::Node* web_page_pointers_scroll_target_of_keys(GC::ForeignCell&);
 
 // Defined in Page/EventHandler.cpp.
@@ -277,12 +278,10 @@ void web_page_record_input_routing(DOM::Document*, u64 input_event_id, InputTrac
 // Defined in Page/PointersExports.cpp.
 GC::ForeignCell* web_page_event_handler_of_document(DOM::Node* document);
 GC::ForeignCell* web_page_key_input_facts(DOM::Node* document, DOM::RustFFI::KeyInputFacts*);
-void web_dom_element_set_being_activated(DOM::Element*, bool activated);
 bool web_compositor_context_of_document(DOM::Document*, CompositorContextOfDocument&);
 bool web_page_compositor_display_list_is_outdated(DOM::Document*);
 void web_page_adopt_async_scroll_offsets(DOM::Document*);
 GC::ForeignCell* web_page_scrolling_of_compositor_context(DOM::Document*, CompositorContextId);
-void web_page_set_node_and_ancestors_being_activated(DOM::Node*, bool activated);
 void web_page_note_press_event(DOM::Document*, PressEvent);
 void web_page_note_hover_may_be_stale(DOM::Document*);
 bool web_page_show_image_cursor(DOM::Document*, CSS::ComputedValuesFFI::ComputedCursor const*, u32 index, Compositing::RustFFI::NodeSlotId owner_slot, Compositing::RustFFI::NodeSlotId painted_for_slot);

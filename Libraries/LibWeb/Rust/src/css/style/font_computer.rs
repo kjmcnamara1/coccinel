@@ -35,15 +35,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-unsafe extern "C" {
-    /// Whether a style update of `document` flew, whose styles the document has not installed yet.
-    fn web_css_has_flown_style_update(document: &NodeCell) -> bool;
-}
-
-fn has_flown_style_update(document: NodeRef) -> bool {
-    // SAFETY: The document is live.
-    unsafe { web_css_has_flown_style_update(document.cell()) }
-}
+unsafe extern "C" {}
 
 /// Adds the faces of a font computer to the table that it publishes.
 pub type AddFontFaces<'a> = &'a dyn Fn(&mut FontFaceTable);
@@ -170,17 +162,12 @@ impl FontComputerState {
     }
 
     /// Publishes the faces to the style engine of `document`, unless it has those of the current font environment
-    /// generation already, as `published_generation` says. Answers the generation.
-    pub fn publish_to_style_engine(
-        &self,
-        cx: impl OnMainThread,
-        document: &NodeCell,
-        published_generation: u64,
-        add_faces: AddFontFaces<'_>,
-    ) -> u64 {
+    /// generation already.
+    pub fn publish_to_style_engine(&self, cx: impl OnMainThread, document: &NodeCell, add_faces: AddFontFaces<'_>) {
+        let document = crate::dom::bindings::node(cx, document);
         let generation = self.environment_generation.get();
-        if generation != published_generation {
-            let document = crate::dom::bindings::node(cx, document);
+        let published_generation = &host_of(document).engine_memo().published_font_environment_generation;
+        if published_generation.replace(generation) != generation {
             self.publish_font_faces_if_needed(Some(document), add_faces);
             let font_faces = self.font_faces.borrow().clone();
             queue(
@@ -191,7 +178,6 @@ impl FontComputerState {
                 },
             );
         }
-        generation
     }
 
     /// Forgets the font feature values that are declared for some families.
@@ -208,7 +194,7 @@ impl FontComputerState {
         // NB: A style update resolves fonts, and publishes the feature values for the current font environment
         //     generation. One that a geometry read deferred runs before anything is forgotten, so that it does not
         //     publish feature values that are changing for the generation they have changed by.
-        if !has_flown_style_update(document) {
+        if !document.document_core().has_flown_style_update() {
             super::sheet_input::flush_deferred_style_change_event(document);
         }
         self.has_published_font_feature_values.set(false);
@@ -334,7 +320,7 @@ impl FontComputerState {
     // now: one whose font-family names one of the families, or whose cascade is one of the font lists. Beside a style
     // transaction that flew, the elements are found once its drain has installed the styles it computed.
     fn record_font_input_changes(&self, document: NodeRef, mut changes: FontInputChanges) {
-        if has_flown_style_update(document) {
+        if document.document_core().has_flown_style_update() {
             let mut beside = self.beside_flown_transaction.borrow_mut();
             let stashed = &mut beside.get_or_insert_default().changes;
             stashed.families.append(&mut changes.families);
@@ -354,7 +340,7 @@ impl FontComputerState {
     // metrics of a filled cascade's first available font; every other style keeps its record, and the boxes whose text a
     // filled cascade renders lay out again.
     fn fill_loaded_font_faces(&self, document: NodeRef, mut loaded_face_fills: Vec<LoadedFaceFill>) {
-        if has_flown_style_update(document) {
+        if document.document_core().has_flown_style_update() {
             self.beside_flown_transaction
                 .borrow_mut()
                 .get_or_insert_default()
@@ -387,7 +373,21 @@ impl FontComputerState {
         relayout_users_of_font_lists(host, filled_font_lists);
     }
 
-    pub fn take_in_resolutions_against_older_tables(
+    /// Takes in the fonts passes resolved against a table older than the document's.
+    // NB: A pass resolves against an older table than the memo's only while the one the engine holds is behind.
+    pub fn take_in_resolutions_if_engine_is_behind(
+        &self,
+        cx: impl OnMainThread,
+        document: &NodeCell,
+        add_faces: AddFontFaces<'_>,
+    ) {
+        let host = host_of(crate::dom::bindings::node(cx, document));
+        if host.engine_memo().published_font_environment_generation.get() != self.environment_generation.get() {
+            self.take_in_resolutions_against_older_tables(cx, document, add_faces);
+        }
+    }
+
+    fn take_in_resolutions_against_older_tables(
         &self,
         cx: impl OnMainThread,
         document: &NodeCell,
@@ -501,14 +501,4 @@ fn add_declared_font_feature_values(sheet: &NativeStyleSheet, declarations: &mut
             _ => return,
         });
     });
-}
-
-#[cfg(test)]
-mod test_stubs {
-    use super::NodeCell;
-
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_has_flown_style_update(_: &NodeCell) -> bool {
-        false
-    }
 }

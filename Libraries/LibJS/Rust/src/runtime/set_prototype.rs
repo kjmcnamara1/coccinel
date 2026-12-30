@@ -4,14 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
@@ -27,7 +26,6 @@ use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
 };
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
@@ -54,7 +52,7 @@ pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPr
 #[derive(Trace)]
 pub struct SetPrototype {
     base: Object,
-    values_function: Cell<Option<Gc<FunctionObject>>>,
+    values_function: RecordedCell<Option<Gc<FunctionObject>>>,
 }
 
 define_object_class!(SetPrototype, extends: [Object], methods: {
@@ -82,7 +80,7 @@ impl SetPrototype {
                 Some(realm.object_prototype()),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            values_function: Cell::new(None),
+            values_function: RecordedCell::new(None),
         })
     }
 
@@ -112,14 +110,7 @@ impl SetPrototype {
         define_native_function(&names.isDisjointFrom, raw_native!(SetPrototype::is_disjoint_from), 1);
         define_native_function(&names.isSubsetOf, raw_native!(SetPrototype::is_subset_of), 1);
         define_native_function(&names.isSupersetOf, raw_native!(SetPrototype::is_superset_of), 1);
-        object.define_native_accessor(
-            vm,
-            realm,
-            &names.size,
-            SIZE_GETTER,
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_native_getters(vm, realm, &[(&names.size, SIZE_GETTER)]);
         define_native_function(
             &names.symmetricDifference,
             raw_native!(SetPrototype::symmetric_difference),
@@ -146,12 +137,7 @@ impl SetPrototype {
         );
 
         // 24.2.3.19 Set.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-set.prototype-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, names.Set.as_string())),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Set");
     }
 
     // 24.2.3.1 Set.prototype.add ( value ), https://tc39.es/ecma262/#sec-set.prototype.add

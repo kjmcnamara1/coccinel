@@ -10,9 +10,12 @@ mod rust_demangle;
 #[path = "../../../RustPanic.rs"]
 mod rust_panic;
 
+#[cfg(test)]
+#[path = "../../../../Tests/LibRegex/unicode_test_stubs.rs"]
+mod unicode_test_stubs;
+
 pub(crate) mod cow_column;
 pub(crate) mod cow_map;
-#[cfg(not(test))]
 pub mod encoding_declaration_prescan;
 pub mod encoding_detection;
 #[cfg(not(test))]
@@ -36,20 +39,25 @@ use ladybird_test_links as _;
 pub(crate) use libcompositing_rust::fast_hash;
 
 pub(crate) mod animations;
+pub mod bindings_hooks;
+pub mod compositor;
 pub mod crypto;
 pub(crate) mod css;
 pub mod dom;
 pub mod domurl;
 pub mod editing;
 pub mod html;
+pub mod image_decoder;
 pub(crate) mod layout;
 pub(crate) mod mathml;
 pub(crate) mod namespace;
+pub mod page;
 pub(crate) mod paint_stage;
 pub(crate) mod painting;
 pub(crate) use libweb_css_parser::platform;
 pub(crate) mod render_state;
 pub mod selection;
+pub mod service_worker;
 pub(crate) mod stage;
 pub(crate) mod stage_thread;
 pub(crate) mod style_layout_pool;
@@ -61,7 +69,10 @@ pub mod webdriver;
 // What libweb_bindings_rust, whose interfaces are implemented in Rust, uses of this crate.
 pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
-pub use css::declaration_block::{CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock};
+pub use css::custom_property_registration;
+pub use css::declaration_block::{
+    CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock, SharedDeclarationBlock,
+};
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
 pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult, MediaQueries as NativeMediaQueries};
 pub use css::parser::syntax_parser::is_accepted_position_try_property;
@@ -94,6 +105,7 @@ pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 
 pub use layout::bidi::BidiLine;
 pub use layout::paint_timing;
+pub use layout::text_chunker::for_each_font_run;
 pub use libweb_css_parser::ua_stylesheets;
 
 pub mod typed_om {
@@ -112,6 +124,7 @@ pub use css::serialize::TextSink;
 pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;
 pub use svg::animation as svg_animation;
+pub use svg::parse_svg_order;
 pub use svg::svg_length_value;
 pub use svg::svg_svg_element::{
     current_translate_is_writable as svg_current_translate_is_writable,
@@ -174,16 +187,3 @@ pub fn concrete_object_size_without_specified_size(
 extern crate libweb_html_tokenizer;
 
 use crate::rust_panic::abort_on_panic;
-
-unsafe fn bytes_from_raw<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
-    unsafe {
-        if len == 0 {
-            return Some(&[]);
-        }
-        if bytes.is_null() {
-            ak::warnln!("bytes_from_raw: null pointer with non-zero length {len}");
-            return None;
-        }
-        Some(ak::slice_from_raw_parts(bytes, len))
-    }
-}

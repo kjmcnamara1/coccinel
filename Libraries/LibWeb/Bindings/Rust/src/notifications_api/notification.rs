@@ -25,7 +25,7 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, relevant_settings_object,
 };
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{CppWindow, is_service_worker_global_scope, window_from_global_object};
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context_and_callbacks,
@@ -233,12 +233,6 @@ impl Wrappable for Notification {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for Notification {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -741,7 +735,7 @@ impl Notification {
                 if let Some(window) = &this.window {
                     window.give_transient_activation();
                 }
-                let event = Event::create(this.realm, "click", false, true, false);
+                let event = Event::create("click", false, true, false);
                 let into_focus = this.event_target.dispatch_event(event);
 
                 // 2. If intoFocus is true, then the user agent should bring the notification's related browsing context's
@@ -803,7 +797,7 @@ impl Notification {
             TaskSource::Unspecified,
             (this, event_name),
             |_, (this, event_name)| {
-                let event = Event::create(this.realm, event_name, false, false, false);
+                let event = Event::create(event_name, false, false, false);
                 this.event_target.dispatch_event(event);
             },
         );

@@ -9,19 +9,21 @@
 //!
 //! The page keeps the query and which match is the active one, see page/find_in_page.rs of libweb_bindings_rust.
 
+use core::cmp::Ordering;
 use core::ptr::NonNull;
 
 use libgc_api::ForeignCellRoot;
 
 use super::bindings::{main_thread, main_thread_and_node};
 use super::cssom_view::host_of;
+use super::document::{UpdateLayoutReason, is_fully_active, update_layout};
 use super::document_highlights;
-use super::hooks::{self, GeometryRead};
+use super::flat_tree::Document;
+use super::hooks;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
-use super::range::{
-    RangeCell, RelativeBoundaryPointPosition, position_of_boundary_point_in_flat_tree, range_boundary_points,
-};
+use super::range::{RangeCell, range_boundary_points};
+use super::slots::assign_slottables_of_document_if_needed;
 use crate::html::text_control::{self, SelectionSource};
 use crate::layout::script_entries;
 use crate::selection::core::{get_selection, remove_all_ranges_of, selection_range_of};
@@ -33,7 +35,7 @@ type BoundaryPoint = (NodeRef, u32);
 pub struct FoundRange(ForeignCellRoot);
 
 impl FoundRange {
-    fn new(range: NonNull<RangeCell>) -> Self {
+    pub(crate) fn new(range: NonNull<RangeCell>) -> Self {
         // SAFETY: The callers hold live ranges, on the main thread.
         Self(unsafe { ForeignCellRoot::new(range.cast()) })
     }
@@ -81,7 +83,8 @@ fn find(
 ) -> Vec<script_entries::TextMatch> {
     // Ensure the layout tree exists before searching for text matches.
     // NB: The search compares positions in the flat tree, which reads the assigned nodes of slots.
-    hooks::prepare_geometry_read(main_thread, document, GeometryRead::FindMatchingText);
+    update_layout(main_thread, document, UpdateLayoutReason::DocumentFindMatchingText);
+    assign_slottables_of_document_if_needed(main_thread, document);
     let Some(host) = host_of(main_thread, document) else {
         return Vec::new();
     };
@@ -132,8 +135,9 @@ pub fn first_match_not_before(
     let (node, offset) = if from == SearchFrom::Start { start } else { end };
     matches.iter().position(|found| {
         let (match_start, _) = found.boundary_points(&main_thread);
-        position_of_boundary_point_in_flat_tree(match_start.0, match_start.1, node, offset)
-            .is_some_and(|position| position != RelativeBoundaryPointPosition::Before)
+        Document::Rendered
+            .compare(match_start, (node, offset))
+            .is_some_and(Ordering::is_ge)
     })
 }
 
@@ -223,7 +227,7 @@ pub fn select_former_active_match(cx: impl OnMainThread, active_match: &FoundRan
 ///         `query` after the selection, and answers whether there is one.
 pub fn window_find(cx: impl OnMainThread, document: &NodeCell, query: &[u16]) -> bool {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
-    if query.is_empty() || !hooks::is_fully_active(&mut main_thread, document) {
+    if query.is_empty() || !is_fully_active(document) {
         return false;
     }
     let Some(selection) = get_selection(document) else {

@@ -11,10 +11,11 @@ use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 
 use ak::Span;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::NAMES;
 use libjs_rust::api::{
-    Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Object, PrimitiveString, PropertyKey, Realm,
-    Root, ShouldThrowExceptions, Trace, Utf16View, Value, Vm, call,
+    Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Object, PropertyKey, Realm, Root,
+    ShouldThrowExceptions, Trace, Utf16View, Value, Visitor, Vm, call,
 };
 use libweb_rust::dom::node_class::NodeClassId;
 
@@ -23,7 +24,6 @@ use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::event_target::current_high_resolution_time;
 use crate::bindings::interface::{implementation_if_wrapper, with_temporary_execution_context};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::dom::collection::{is_html_collection, is_node_list};
@@ -204,9 +204,20 @@ pub(crate) fn json_node_steps<F: FnMut(&[JsonNode<'_>])>(steps: &mut F) -> (*mut
 pub(crate) type WebDriverResult<T> = Result<T, WebDriverError>;
 
 /// The arguments of a script, which JSON deserialize made, and which the script is executed with.
-#[derive(Trace)]
 pub(crate) struct ScriptArguments {
     pub(crate) values: Box<[Value]>,
+}
+
+// SAFETY: Visits every argument.
+unsafe impl Trace for ScriptArguments {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.values.trace(visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The arguments are made before the cell, and nothing changes them.
+        unsafe { EdgeStores::assume_immutable() }
+    }
 }
 
 static SCRIPT_ARGUMENTS_CLASS: EmbedderClass<ScriptArguments> = EmbedderClass::new("WebDriverScriptArguments");
@@ -735,7 +746,7 @@ fn json_value_to_js_value(
         NODE_NULL => Value::NULL,
         NODE_BOOLEAN => Value::from_bool(node.boolean),
         NODE_NUMBER | NODE_INTEGER => Value::from_f64(node.number),
-        NODE_STRING => Value::from_string(PrimitiveString::create(vm, utf16_string_of_utf8(node.string))),
+        NODE_STRING => Value::from_utf16_string(vm, utf16_string_of_utf8(node.string)),
         NODE_ARRAY => {
             let array = Array::create(vm, realm, 0, None).expect("ArrayCreate(0) does not throw");
             for index in 0..node.length {
@@ -770,9 +781,7 @@ fn json_to_js_value(vm: &Vm, realm: Gc<Realm>, json: &Json) -> Value {
         Json::Boolean(boolean) => Value::from_bool(*boolean),
         Json::Integer(integer) => Value::from_f64(*integer as f64),
         Json::Number(number) => Value::from_f64(*number),
-        Json::String(string) => {
-            Value::from_string(PrimitiveString::create(vm, utf16_string_of_utf8(Span::new(string))))
-        }
+        Json::String(string) => Value::from_utf16_string(vm, utf16_string_of_utf8(Span::new(string))),
         Json::Array(items) => {
             let array = Array::create(vm, realm, 0, None).expect("ArrayCreate(0) does not throw");
             for (index, item) in items.iter().enumerate() {
@@ -848,12 +857,7 @@ pub extern "C" fn web_webdriver_json_deserialize_into_custom_event(
                 return core::ptr::null_mut();
             }
         };
-        create_trusted_custom_event(
-            vm,
-            current_high_resolution_time(realm),
-            &r#type.to_utf16_fly_string().into(),
-            detail,
-        )
+        create_trusted_custom_event(vm, &r#type.to_utf16_fly_string().into(), detail)
     })
 }
 

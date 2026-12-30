@@ -10,6 +10,7 @@
 use super::document_highlights::{
     for_each_custom_highlight, for_each_find_in_page_highlighted_match, range_is_paintable,
 };
+use super::flat_tree::FlatRange;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::NodeType;
@@ -21,6 +22,7 @@ use crate::css::css_enums::user_select;
 use crate::css::style::host_atoms::intern;
 use crate::editing::spelling::for_each_spelling_marked_text;
 use crate::html::focus::{focused_area, is_inert};
+use crate::html::fragment_scrolling::{for_each_text_fragment_range, has_text_fragment_ranges};
 use crate::html::text_control::{is_text_control, text_control_core, text_node};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::row_reads::{RowIdentities, RowSnapshot};
@@ -36,6 +38,7 @@ use crate::painting::paintable_data::{
 };
 use crate::painting::record::inputs::{FocusedAreaOutline, FocusedTextControlSelection};
 use crate::render_state::{BegunRead, DocumentHost};
+use crate::selection::core::BoundaryPoint;
 use crate::stage::MainThread;
 use core::ptr::NonNull;
 use std::rc::Rc;
@@ -197,32 +200,29 @@ fn boundary_points(main_thread: &MainThread<'_>, range: &RangeCell) -> ((NodeRef
     ((start.into(), start_offset), (end.into(), end_offset))
 }
 
-/// Hands the render state of `document`, whose host is `host`, the boxes its selection `range` highlights, or clears the
-/// selection highlight where there is none. Runs no script.
+/// Hands the render state of `document`, whose host is `host`, the boxes its selection highlights, from `points`, its
+/// start to its end, or clears the selection highlight where there is none. Runs no script.
 pub(super) fn paint_selection(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
     document: NodeRef,
     read: &BegunRead,
-    range: Option<NonNull<RangeCell>>,
+    points: Option<(BoundaryPoint, BoundaryPoint)>,
 ) {
     let mut reads = HighlightReads::new(main_thread, host, document, read);
     let viewport = reads.viewport_row();
-    let Some(range) = range else {
+    // NOTE: A zero-length selection should not be visible.
+    let Some(range) = points.and_then(|(start, end)| FlatRange::between(reads.main_thread, start, end)) else {
         clear_selection(host, viewport);
         return;
     };
-    // SAFETY: The selection keeps its range alive.
-    let range = unsafe { range.as_ref() };
-    let (start, end) = boundary_points(reads.main_thread, range);
 
     // https://drafts.csswg.org/css-ui/#valdef-user-select-none
     // "The content of the element must be excluded from selection by [...] the selection methods of the Selection API
     // and the like." We honor this by leaving such nodes at SelectionState::None — even when they fall inside the
     // range. So, the selection highlight skips them.
-    // NB: A collapsed selection walks no nodes, so the rows are only fetched once a node asks for them.
     let mut rows: Option<Rc<RowSnapshot>> = None;
-    let is_excluded_from_selection = |reads: &mut HighlightReads<'_, '_>, node: NodeRef| {
+    let mut is_excluded_from_selection = |reads: &mut HighlightReads<'_, '_>, node: NodeRef| {
         if is_inert(node) {
             return true;
         }
@@ -233,14 +233,18 @@ pub(super) fn paint_selection(
     };
 
     let mut entries = Vec::new();
-    for_each_node_in_highlight_range(
-        &mut reads,
-        start,
-        end,
-        is_excluded_from_selection,
-        |reads, node, state| entries.extend(reads.highlight_entry(node, state)),
+    for (node, state) in range.nodes_with_selection_state() {
+        if !is_excluded_from_selection(&mut reads, node) {
+            entries.extend(reads.highlight_entry(node, state));
+        }
+    }
+    apply_selection(
+        host,
+        viewport,
+        entries.into(),
+        range.start.offset as usize,
+        range.end.offset as usize,
     );
-    apply_selection(host, viewport, entries.into(), start.1 as usize, end.1 as usize);
 }
 
 /// Hands the render state of `document`, whose host is `host`, the boxes its find-in-page matches highlight: each of its
@@ -400,24 +404,24 @@ pub(super) fn paint_custom_highlights(
     );
 }
 
-/// What a recording of `document` paints of its focused text control's selection, of its focused area element and of
-/// its text fragment directives, which it reads off the document rather than the boxes.
+/// The unique ID of `document`, and what a recording of it paints of its focused text control's selection, of its focused
+/// area element and of its text fragment directives, which it reads off the document rather than the boxes.
 pub(crate) struct DocumentRecordingFacts {
+    pub document_id: i64,
     pub focused_text_control: Option<FocusedTextControlSelection>,
     pub focused_area_outline: Option<FocusedAreaOutline>,
     pub text_fragment_indications: Box<[FfiTextFragmentIndicationRange]>,
 }
 
-/// The facts a recording of `document` reads off it, where `text_fragment_ranges` are the ranges of its text fragment
-/// directives. Runs no script.
+/// The facts a recording of `document` reads off it. Runs no script.
 pub(crate) fn document_recording_facts(
     main_thread: &mut MainThread<'_>,
     document: &NodeCell,
     host: &DocumentHost,
     read: &BegunRead,
-    text_fragment_ranges: &[super::range::RangeRef],
 ) -> DocumentRecordingFacts {
     let document = NodeRef::from_cell(document, main_thread);
+    let document_id = crate::dom::node_directory::unique_id(main_thread, document);
     let focused_area = focused_area(document);
     let reads = HighlightReads::new(main_thread, host, document, read);
     let focused_text_control = focused_area.filter(is_text_control).and_then(|text_control| {
@@ -461,7 +465,7 @@ pub(crate) fn document_recording_facts(
             })
         });
     let mut text_fragment_indications = Vec::new();
-    if !text_fragment_ranges.is_empty() {
+    if has_text_fragment_ranges(document) {
         for_each_shadow_including_inclusive_descendant(document, &mut |node| {
             if !is_text(node) {
                 return;
@@ -476,20 +480,21 @@ pub(crate) fn document_recording_facts(
             };
             let main_thread = &*reads.main_thread;
             let text = node.read(main_thread);
-            for range in text_fragment_ranges {
-                let (start, end) = range_boundary_points(main_thread, range.cell());
+            for_each_text_fragment_range(document, |range| {
+                let (start, end) = range_boundary_points(main_thread, range);
                 if !boundary_points_intersect_node(start, end, text) {
-                    continue;
+                    return;
                 }
                 let start = if start.0 == text { start.1 as usize } else { 0 };
                 let end = if end.0 == text { end.1 as usize } else { text.length() };
                 if start < end {
                     text_fragment_indications.push(FfiTextFragmentIndicationRange { text_node, start, end });
                 }
-            }
+            });
         });
     }
     DocumentRecordingFacts {
+        document_id,
         focused_text_control,
         focused_area_outline,
         text_fragment_indications: text_fragment_indications.into(),

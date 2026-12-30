@@ -7,7 +7,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
@@ -29,20 +28,6 @@ static void queue_element_paint_facts(DOM::Element const& element, Queue queue)
     auto* arena = element.document().layout_node_arena_if_created();
     if (identity && arena)
         queue(arena->host(), identity.style_node().value());
-}
-
-static void queue_form_control_paint_facts(HTML::HTMLInputElement const& input)
-{
-    queue_element_paint_facts(input, [&](auto* host, u32 element) {
-        DOM::RustFFI::rust_html_push_form_control_paint_facts(host, element, &input, input.is_being_activated());
-    });
-}
-
-void push_form_control_paint_facts(HTML::HTMLInputElement& input)
-{
-    using enum HTML::InputTypeState;
-    if (input.has_layout_box() && first_is_one_of(HTML::input_type_state(input), Checkbox, RadioButton))
-        queue_form_control_paint_facts(input);
 }
 
 static void queue_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
@@ -113,6 +98,7 @@ bool reconcile_navigable_container_paint_facts(Layout::BegunRead const& read, DO
         if (!layout_node || !is_navigable_container_viewport_paintable(*layout_node))
             continue;
         Layout::RustFFI::FfiNavigableContainerPaintFacts facts {};
+        DOM::RustFFI::rust_html_navigable_container_natural_size_of_shown_content_document(navigable_container.ptr(), &facts.natural_size);
         if (auto context_id = composited_context_id_for_navigable_container(*navigable_container); context_id.has_value()) {
             facts.has_composited_context = true;
             facts.composited_context_id = *context_id;
@@ -127,36 +113,36 @@ bool reconcile_navigable_container_paint_facts(Layout::BegunRead const& read, DO
 static void queue_video_paint_facts(HTML::HTMLVideoElement const& element)
 {
     // An element that shows another element's frames paints whatever that element would.
-    auto const& video_element = element.visual_source() ? *element.visual_source() : element;
+    auto visual_source = HTML::video_visual_source(element);
+    auto const& video_element = visual_source ? *visual_source : element;
 
     // https://w3c.github.io/picture-in-picture/#pip
     // It is RECOMMENDED that video frames are not rendered in the page and in the Picture-in-Picture window at the
     // same time but if they are, they MUST be kept in sync.
     auto representation = element.is_picture_in_picture_element()
-        ? HTML::HTMLVideoElement::Representation::TransparentBlack
-        : video_element.current_representation();
+        ? DOM::RustFFI::VideoRepresentation::TransparentBlack
+        : HTML::current_video_representation(video_element);
 
     Layout::RustFFI::FfiVideoPaintFacts facts {};
     switch (representation) {
-    case HTML::HTMLVideoElement::Representation::FirstVideoFrame:
-    case HTML::HTMLVideoElement::Representation::VideoFrame: {
+    case DOM::RustFFI::VideoRepresentation::FirstVideoFrame:
+    case DOM::RustFFI::VideoRepresentation::VideoFrame: {
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::VideoFrame;
-        auto sink_handle = video_element.video_sink_handle();
-        if (sink_handle.has_value() && video_element.natural_media_size().has_value()) {
+        auto sink_handle = HTML::video_sink_handle(video_element);
+        if (auto natural_size = HTML::natural_video_media_size(video_element); sink_handle.has_value() && natural_size.has_value()) {
             facts.has_video_frame = true;
-            auto src_size = video_element.natural_media_size()->to_type<int>();
+            auto src_size = natural_size->to_type<int>();
             facts.video_src_width = src_size.width();
             facts.video_src_height = src_size.height();
             facts.video_sink_handle = sink_handle->value();
         }
         break;
     }
-    case HTML::HTMLVideoElement::Representation::PosterFrame:
+    case DOM::RustFFI::VideoRepresentation::PosterFrame:
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::PosterFrame;
-        if (auto const& poster_frame = video_element.poster_frame(); poster_frame.has_value())
-            facts.poster_frame = &poster_frame.value();
+        facts.poster_video = &video_element;
         break;
-    case HTML::HTMLVideoElement::Representation::TransparentBlack:
+    case DOM::RustFFI::VideoRepresentation::TransparentBlack:
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::TransparentBlack;
         break;
     }
@@ -165,9 +151,9 @@ static void queue_video_paint_facts(HTML::HTMLVideoElement const& element)
     });
 }
 
-static void queue_box_image_paint_facts(Layout::Node const& layout_node)
+static void queue_box_image_paint_facts(Layout::Node const& layout_node, DOM::Node const* dom_node)
 {
-    Layout::RustFFI::render_state_set_row_shown_image_paint_facts(layout_node.document_host(), Layout::Node::slot_id(&layout_node), as_if<DOM::Element>(layout_node.dom_node()));
+    Layout::RustFFI::render_state_set_row_shown_image_paint_facts(layout_node.document_host(), Layout::Node::slot_id(&layout_node), as_if<DOM::Element>(dom_node));
 }
 
 void push_replaced_image_paint_facts(DOM::Element const& element)
@@ -182,7 +168,7 @@ void push_replaced_image_paint_facts(DOM::Element const& element)
 
 void push_video_paint_facts(HTML::HTMLVideoElement const& video_element)
 {
-    video_element.for_each_visual_clone([](HTML::HTMLVideoElement& clone) {
+    HTML::for_each_visual_clone(video_element, [](HTML::HTMLVideoElement& clone) {
         push_video_paint_facts(clone);
     });
     if (!video_element.has_layout_box())
@@ -191,11 +177,10 @@ void push_video_paint_facts(HTML::HTMLVideoElement const& video_element)
     request_document_repaint(video_element.document(), InvalidateDisplayList::PaintCommands);
 }
 
-void push_paint_facts_after_style_attach(Layout::NodeWithStyle& layout_node)
+void push_paint_facts_after_style_attach(Layout::NodeWithStyle& layout_node, DOM::Node* dom_node)
 {
     // NB: An image with no map has no image map areas to write: a row starts out with no areas, and when an image loses
     //     its map, the document's publication pass clears what its row had.
-    auto* dom_node = layout_node.dom_node();
     if (auto* image_element = as_if<HTML::HTMLImageElement>(dom_node); image_element && image_element->has_attribute(HTML::AttributeNames::usemap))
         DOM::RustFFI::rust_html_publish_associated_image_map_areas(layout_node.document_host(), Layout::Node::slot_id(&layout_node), image_element);
     // NB: A box a layout built beside the removal of its element has no DOM node left to take facts from. It paints from
@@ -206,7 +191,7 @@ void push_paint_facts_after_style_attach(Layout::NodeWithStyle& layout_node)
     case Layout::RustFFI::NodeKind::CheckBox:
     case Layout::RustFFI::NodeKind::RadioButton:
         if (dom_node)
-            queue_form_control_paint_facts(as<HTML::HTMLInputElement>(*dom_node));
+            DOM::RustFFI::rust_html_queue_form_control_paint_facts(dom_node);
         break;
     case Layout::RustFFI::NodeKind::CanvasBox:
         if (dom_node)
@@ -214,7 +199,7 @@ void push_paint_facts_after_style_attach(Layout::NodeWithStyle& layout_node)
         break;
     case Layout::RustFFI::NodeKind::ImageBox:
     case Layout::RustFFI::NodeKind::SVGImageBox:
-        queue_box_image_paint_facts(layout_node);
+        queue_box_image_paint_facts(layout_node, dom_node);
         request_document_repaint(layout_node.document(), InvalidateDisplayList::PaintCommands);
         break;
     case Layout::RustFFI::NodeKind::VideoBox:

@@ -11,6 +11,9 @@
 //!   every function below answers as if the JIT never got to them.
 //! - `jit.forcesExits`: whether compiled code exits at random checks (LIBJS_JIT=stress-exits), so that it may run in
 //!   the interpreter at any point. These exits are not counted.
+//! - `jit.forcesDiscards`: whether compiled code is discarded at random checks (LIBJS_JIT=stress-invalidate), so that
+//!   functions may stop being compiled at any point. These discards are counted.
+//! - `jit.inlines`: whether compiled code may inline the functions it calls (it may, unless LIBJS_JIT=inline-depth=0).
 //! - `jit.prepare(f)`: the interpreter collects feedback for `f` from now on, and `f` is only compiled by
 //!   `jit.compile(f)`, never on its own.
 //! - `jit.feedback(f)`: the feedback the interpreter collected for `f` (see `feedback_dump::describe_feedback()`), or
@@ -46,7 +49,6 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -86,6 +88,18 @@ pub fn define_jit_testing_object(vm: &Vm, realm: Gc<Realm>, global: &Object) {
         Value::from_bool(vm.jit.options.stress_exits != 0),
         attributes,
     );
+    jit.define_direct_property(
+        vm,
+        &key("forcesDiscards"),
+        Value::from_bool(vm.jit.options.stress_invalidate != 0),
+        attributes,
+    );
+    jit.define_direct_property(
+        vm,
+        &key("inlines"),
+        Value::from_bool(vm.jit.options.inline_depth != 0),
+        attributes,
+    );
     for (name, function, length) in FUNCTIONS {
         jit.define_native_function(vm, realm, &key(name), *function, *length, attributes, None);
     }
@@ -122,9 +136,7 @@ fn feedback(vm: &Vm) -> ThrowCompletionOr<Value> {
     let description = function
         .bytecode_executable()
         .and_then(|executable| describe_feedback(&executable));
-    Ok(description.map_or(Value::UNDEFINED, |description| {
-        Value::from_string(PrimitiveString::create_from_utf8(vm, &description))
-    }))
+    Ok(description.map_or(Value::UNDEFINED, |description| Value::from_utf8(vm, &description)))
 }
 
 fn compile(vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -189,10 +201,7 @@ fn exit_sites(vm: &Vm) -> ThrowCompletionOr<Value> {
         .map(|executable| executable.jit_exit_sites())
         .unwrap_or_default()
     {
-        sites.push(Value::from_string(PrimitiveString::create_from_utf8(
-            vm,
-            &format!("{kind:?}@{pc}"),
-        )));
+        sites.push(Value::from_utf8(vm, &format!("{kind:?}@{pc}")));
     }
     Ok(Value::from_object(Array::create_from_list(vm, realm, &sites)))
 }

@@ -49,7 +49,7 @@ bool web_rust_xhr_sync_send_is_over(void* sync_send);
 // Called by Bindings/Rust/src/xhr/xml_http_request.rs.
 bool web_xhr_document_is_html_document(DOM::Document const& document);
 Fetch::Infrastructure::Body* web_xhr_document_as_body(Streams::ReadableStream& stream, DOM::Document& document);
-Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject&, Bindings::HostDefined const&, Fetch::Infrastructure::Request*, void* xhr, void* sync_send, u64 request_body_length);
+Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::Request*, void* xhr, void* sync_send, u64 request_body_length);
 void web_xhr_pause_until_sync_send_is_over(void* sync_send);
 DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::ResponseView*, ReadonlyBytes received_bytes, FlatPtr final_mime, bool final_mime_is_html, ReadonlyBytes final_encoding, bool has_final_encoding);
 }
@@ -85,14 +85,11 @@ bool is_synchronous_request_in_progress(URL::URL const& url, StringView method)
 }
 
 // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject& settings_object, Bindings::HostDefined const& host_defined, Fetch::Infrastructure::Request* request, void* xhr, void* sync_send, u64 request_body_length)
+Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsObject& settings_object, Fetch::Infrastructure::Request* request, void* xhr, void* sync_send, u64 request_body_length)
 {
     GC::Ref<GC::Cell> xhr_cell = *static_cast<GC::Cell*>(xhr);
 
-    dbgln_if(SPAM_DEBUG, "{}XHR send from {} to {}", sync_send ? "\033[33;1mSynchronous\033[0m " : "", settings_object.creation_url, request->url());
-
-    // NB: The host defined data is that of this's relevant realm.
-    Fetch::Fetching::give_request_origin_of_wrapper_world(*request, host_defined);
+    dbgln_if(SPAM_DEBUG, "{}XHR send from {} to {}", sync_send ? "\033[33;1mSynchronous\033[0m " : "", settings_object.creation_url(), request->url());
 
     // 11. If this’s synchronous flag is unset, then:
     if (!sync_send) {
@@ -154,7 +151,16 @@ Fetch::Infrastructure::FetchController* web_xhr_fetch(HTML::EnvironmentSettingsO
     // 3. Set this’s fetch controller to the result of fetching req with processResponseConsumeBody set to processResponseConsumeBody and useParallelQueue set to true.
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::SyncAccumulate };
     fetch_algorithms_input.process_response_consume_body = process_response_consume_body;
-    return Fetch::Fetching::fetch(settings_object, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes).ptr();
+    auto fetch_controller = Fetch::Fetching::fetch(settings_object, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes);
+
+    // AD-HOC: Stopping the fetch, as aborting the document does, discards it without a response. Hand this a network
+    //         error instead, so that send() throws rather than waiting for good.
+    fetch_controller->set_stop_steps(GC::create_function(GC::Heap::the(), GC::captures(xhr_cell, sync_send_cell), [](auto& xhr, auto& sync_send) {
+        auto response = Fetch::Infrastructure::ResponseView::network_error("The request was stopped"_string);
+        web_rust_xhr_process_response_consume_body(xhr.ptr(), sync_send.ptr(), response.ptr(), 0, {});
+    }));
+
+    return fetch_controller.ptr();
 }
 
 // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
@@ -235,11 +241,10 @@ DOM::Document* web_xhr_create_document_response(HTML::EnvironmentSettingsObject&
     }
 
     // 7. If charset is null, then set charset to UTF-8.
-    if (!charset.has_value())
-        charset = "UTF-8"_utf16;
-
     // 8. Set document’s encoding to charset.
-    document->set_encoding(move(charset));
+    // INTEROP: Firefox and WebKit keep the encoding determined by the XML parser for XML responses.
+    if (charset.has_value())
+        document->set_encoding(move(charset));
 
     // 9. Set document’s content type to finalMIME.
     auto final_mime_string = Utf16String::from_raw(final_mime);

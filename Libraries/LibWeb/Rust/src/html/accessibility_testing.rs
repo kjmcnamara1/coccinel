@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 use ak::Utf16String;
 
+use crate::dom::document::{self, UpdateLayoutReason};
 use crate::dom::element::as_element;
-use crate::dom::hooks::{self, GeometryRead};
 use crate::dom::node_directory::{node_from_unique_id, unique_id};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::push_units;
@@ -23,6 +23,7 @@ use crate::html::accessibility_data::{
     EXPANDED_STATE_NOT_APPLICABLE, NodeData, PRESSED_STATE_MIXED, PRESSED_STATE_NOT_APPLICABLE, PRESSED_STATE_PRESSED,
 };
 use crate::html::accessibility_tree::{self, KeptDataUse, accessible_text, build_tree_change, node_data_of_tree};
+use crate::html::accessible_name::TextSources;
 use crate::stage::MainThread;
 
 /// The accessibility tree as change_tracking_mismatches() last left it, built up from changes alone.
@@ -34,7 +35,7 @@ pub(crate) struct TrackedTree {
 }
 
 fn update_layout(main_thread: &mut MainThread<'_>, document: NodeRef) {
-    hooks::prepare_geometry_read(main_thread, document, GeometryRead::AccessibilityTree);
+    document::update_layout(main_thread, document, UpdateLayoutReason::InspectAccessibilityTree);
 }
 
 fn text_of(string: &Utf16String) -> String {
@@ -319,7 +320,7 @@ pub(crate) fn kept_text_mismatches(main_thread: &mut MainThread<'_>, document: N
             mismatches.push(format!("node {id} is gone, but its text is still cached\n"));
             continue;
         };
-        let computed = accessible_text(main_thread, element);
+        let computed = accessible_text(main_thread, element, &mut TextSources::default());
         if computed == kept {
             continue;
         }

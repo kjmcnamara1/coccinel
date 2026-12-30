@@ -24,9 +24,10 @@ pub use libweb_css_syntax::serialize::*;
 use std::fmt::Write;
 
 mod declarations;
+pub(crate) use declarations::required_webkit_box_alias;
 mod shorthand;
 
-use crate::css::css_enums::keyword;
+use crate::css::css_enums::{keyword, keyword_from_ascii_case_insensitive};
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::display::FfiDisplay;
 pub use declarations::serialize_a_css_declaration_block;
@@ -169,7 +170,13 @@ fn format_double_with_precision(sink: &mut TextSink, mut value: f64, precision: 
     } else if sign_always {
         sink.push_ascii("+");
     }
-    write!(sink, "{integer_part:.0}").unwrap();
+    // OPTIMIZATION: Every integer up to 2^53 converts exactly, and an integer is much cheaper to write than a double.
+    //               Negative zero keeps its sign as a double only.
+    if integer_part.is_sign_positive() && integer_part <= 9_007_199_254_740_992.0 {
+        write!(sink, "{}", integer_part as u64).unwrap();
+    } else {
+        write!(sink, "{integer_part:.0}").unwrap();
+    }
     if fraction_length > 0 {
         sink.push_ascii(".");
         for &digit in &fraction_digits[..fraction_length] {
@@ -396,12 +403,9 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 left,
             } = &**rect_payload;
             sink.push_ascii("rect(");
-            for (index, side) in [top, right, bottom, left].into_iter().enumerate() {
-                if index > 0 {
-                    sink.push_ascii(", ");
-                }
+            sink.push_separated([top, right, bottom, left], ", ", |sink, side| {
                 serialize_style_value(sink, side.data(), mode);
-            }
+            });
             sink.push_ascii(")");
         }
         StyleValueData::BorderRadius(border_radius_payload) => {
@@ -469,12 +473,9 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 sink.push_ascii("normal");
                 return;
             }
-            for (index, scheme) in schemes.as_slice().iter().enumerate() {
-                if index > 0 {
-                    sink.push_ascii(" ");
-                }
+            sink.push_separated(schemes.as_slice(), " ", |sink, scheme| {
                 with_fly_string_units(scheme, |units| serialize_an_identifier(sink, &units));
-            }
+            });
             if *only {
                 sink.push_ascii(" only");
             }
@@ -570,11 +571,11 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             each_line,
         } => {
             serialize_style_value(sink, length_percentage.data(), mode);
-            if *each_line {
-                sink.push_ascii(" each-line");
-            }
             if *hanging {
                 sink.push_ascii(" hanging");
+            }
+            if *each_line {
+                sink.push_ascii(" each-line");
             }
         }
         StyleValueData::OverflowClipMargin {
@@ -625,17 +626,8 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             }
         }
         StyleValueData::Tuple { values } => {
-            let mut first = true;
-            for value in values.as_slice() {
-                let Some(value) = value.optional_data() else {
-                    continue;
-                };
-                if !first {
-                    sink.push_ascii(" ");
-                }
-                first = false;
-                serialize_style_value(sink, value, mode);
-            }
+            let values = values.as_slice().iter().filter_map(|value| value.optional_data());
+            sink.push_separated(values, " ", |sink, value| serialize_style_value(sink, value, mode));
         }
         StyleValueData::ValueList {
             values,
@@ -656,18 +648,13 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             {
                 return serialize_style_value(sink, first_value, mode);
             }
-            let mut first = true;
-            for value in entries {
-                let value = value.data();
-                if matches!(value, StyleValueData::EmptyOptional) {
-                    continue;
-                }
-                if !first {
-                    sink.push_ascii(separator);
-                }
-                first = false;
+            let entries = entries
+                .iter()
+                .map(|value| value.data())
+                .filter(|value| !matches!(value, StyleValueData::EmptyOptional));
+            sink.push_separated(entries, separator, |sink, value| {
                 serialize_style_value(sink, value, mode);
-            }
+            });
         }
         StyleValueData::Function(function) if crate::css::calc_size::is_calc_size_function_name(&function.name) => {
             let value = &function.value;
@@ -675,17 +662,12 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             // Both arguments are calculations given without a calc() around them.
             sink.push_ascii("calc-size(");
             if let StyleValueData::ValueList { values, .. } = value.data() {
-                for (index, argument) in values.as_slice().iter().enumerate() {
-                    if index > 0 {
-                        sink.push_ascii(", ");
+                sink.push_separated(values.as_slice(), ", ", |sink, argument| match argument.data() {
+                    argument @ StyleValueData::Calculated { .. } => {
+                        serialize_calculated_pieces(sink, argument, mode, true);
                     }
-                    match argument.data() {
-                        argument @ StyleValueData::Calculated { .. } => {
-                            serialize_calculated_pieces(sink, argument, mode, true);
-                        }
-                        argument => serialize_style_value(sink, argument, mode),
-                    }
-                }
+                    argument => serialize_style_value(sink, argument, mode),
+                });
             }
             sink.push_ascii(")");
         }
@@ -881,7 +863,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             } = &**counter_style_payload;
             use crate::css::css_enums::symbols_type as symbols_type_enum;
             if !*is_symbols {
-                with_fly_string_units(name, |units| push_units_raw(sink, &units));
+                with_fly_string_units(name, |units| serialize_an_identifier(sink, &units));
                 return;
             }
             sink.push_ascii("symbols(");
@@ -889,12 +871,9 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 sink.push_ascii(symbols_type_enum::NAMES[*symbols_type as usize]);
                 sink.push_ascii(" ");
             }
-            for (index, symbol) in symbols.as_slice().iter().enumerate() {
-                if index > 0 {
-                    sink.push_ascii(" ");
-                }
+            sink.push_separated(symbols.as_slice(), " ", |sink, symbol| {
                 with_fly_string_units(symbol, |units| serialize_a_string(sink, &units));
-            }
+            });
             sink.push_ascii(")");
         }
         StyleValueData::CounterStyleSystem(counter_style_system_payload) => {
@@ -922,10 +901,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
         }
         StyleValueData::CounterDefinitions(counter_definitions_payload) => {
             let CounterDefinitionsPayload { counter_definitions } = &**counter_definitions_payload;
-            for (index, definition) in counter_definitions.as_slice().iter().enumerate() {
-                if index > 0 {
-                    sink.push_ascii(" ");
-                }
+            sink.push_separated(counter_definitions.as_slice(), " ", |sink, definition| {
                 if definition.is_reversed() {
                     sink.push_ascii("reversed(");
                     with_fly_string_units(definition.name(), |units| serialize_an_identifier(sink, &units));
@@ -937,7 +913,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                     sink.push_ascii(" ");
                     serialize_style_value(sink, value, mode);
                 }
-            }
+            });
         }
         StyleValueData::GridTrackPlacement(grid_track_placement_payload) => {
             let GridTrackPlacementPayload {
@@ -1072,6 +1048,11 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             serialize_style_value(sink, color.data(), mode);
             sink.push_ascii(")");
         }
+        StyleValueData::ColorImage { color } => {
+            sink.push_ascii("image(");
+            serialize_style_value(sink, color.data(), mode);
+            sink.push_ascii(")");
+        }
         StyleValueData::Easing(easing_payload) => {
             let EasingPayload {
                 kind,
@@ -1089,26 +1070,20 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 // Easing kinds: linear is 0, cubic-bezier is 1, steps is 2.
                 0 => {
                     sink.push_ascii("linear(");
-                    for (index, stop) in linear_stops.as_slice().iter().enumerate() {
-                        if index > 0 {
-                            sink.push_ascii(", ");
-                        }
+                    sink.push_separated(linear_stops.as_slice(), ", ", |sink, stop| {
                         serialize_style_value(sink, stop.output().data(), mode);
                         if let Some(input) = stop.input().optional_data() {
                             sink.push_ascii(" ");
                             serialize_style_value(sink, input, mode);
                         }
-                    }
+                    });
                     sink.push_ascii(")");
                 }
                 1 => {
                     sink.push_ascii("cubic-bezier(");
-                    for (index, coordinate) in [x1, y1, x2, y2].into_iter().enumerate() {
-                        if index > 0 {
-                            sink.push_ascii(", ");
-                        }
+                    sink.push_separated([x1, y1, x2, y2], ", ", |sink, coordinate| {
                         serialize_style_value(sink, coordinate.data(), mode);
-                    }
+                    });
                     sink.push_ascii(")");
                 }
                 _ => {
@@ -1409,10 +1384,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
         StyleValueData::ImageSet(image_set_payload) => {
             let ImageSetPayload { options } = &**image_set_payload;
             sink.push_ascii("image-set(");
-            for (index, option) in options.as_slice().iter().enumerate() {
-                if index > 0 {
-                    sink.push_ascii(", ");
-                }
+            sink.push_separated(options.as_slice(), ", ", |sink, option| {
                 let [image, resolution] = option.values();
                 serialize_style_value(sink, image.data(), mode);
                 sink.push_ascii(" ");
@@ -1422,7 +1394,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                     with_fly_string_units(type_string, |units| push_escaped_for_json(sink, &units));
                     sink.push_ascii("\")");
                 }
-            }
+            });
             sink.push_ascii(")");
         }
         StyleValueData::GridTemplateArea(grid_template_area_payload) => {
@@ -1483,7 +1455,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 points,
                 path,
                 commands,
-            } = shape.as_ref();
+            } = &**shape;
             // BasicShape kinds: inset 0, xywh 1, rect 2, circle 3, ellipse 4, polygon 5, path 6, shape 7;
             // fill rules follow Gfx::WindingRule (Nonzero 0, EvenOdd 1).
             let round_clause = |sink: &mut TextSink, radius: &crate::css::style_value::RetainedStyleValueData| {
@@ -1503,12 +1475,9 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 }
                 1 | 2 => {
                     sink.push_ascii(if *kind == 1 { "xywh(" } else { "rect(" });
-                    for (index, side) in [v0, v1, v2, v3].into_iter().enumerate() {
-                        if index > 0 {
-                            sink.push_ascii(" ");
-                        }
+                    sink.push_separated([v0, v1, v2, v3], " ", |sink, side| {
                         serialize_style_value(sink, side.data(), mode);
-                    }
+                    });
                     round_clause(sink, v4);
                     sink.push_ascii(")");
                 }
@@ -1602,19 +1571,22 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                         return serialize_style_value(sink, angle, mode);
                     }
                     _ => {
-                        // Resolve the axis without document-dependent length metrics.
-                        let axis = |index: usize| match entry_data(index) {
-                            Some(StyleValueData::Number { value }) => Some(*value),
-                            Some(value @ StyleValueData::Calculated { .. }) => {
-                                Some(crate::css::calc::resolve_calculated_number_without_context(value).unwrap_or(0.0))
+                        // INTEROP: All three engines preserve calculated axes in specified values, even when
+                        //          the result would be parallel to a coordinate axis.
+                        let axis = |index: usize| match entry_data(index)? {
+                            StyleValueData::Number { value } => Some(*value),
+                            value if mode.is_resolved() => {
+                                crate::css::calc::resolve_calculated_number_without_context(value)
                             }
-                            None => Some(0.0),
                             _ => None,
                         };
-                        let (Some(x), Some(y), Some(z), Some(angle)) = (axis(0), axis(1), axis(2), entry_data(3))
-                        else {
-                            unreachable!("Transformation style values must have valid value graphs");
+                        let (Some(x), Some(y), Some(z)) = (axis(0), axis(1), axis(2)) else {
+                            sink.push_separated(entries.iter(), " ", |sink, entry| {
+                                serialize_style_value(sink, entry.data(), mode);
+                            });
+                            return;
                         };
+                        let angle = entry_data(3).expect("A 3D rotation has an angle");
                         // https://drafts.csswg.org/css-transforms-2/#individual-transforms
                         // If the axis is parallel with the x or y axes, it must serialize as the appropriate keyword.
                         // If a rotation about the z axis (that is, in 2D) is specified, the property must serialize as
@@ -1653,54 +1625,48 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 }
             }
             if *property == property_id::SCALE {
-                // Numbers, percentages, and resolvable calculations serialize as plain numbers.
-                let resolve = |index: usize| -> Option<TextSink> {
-                    match entry_data(index) {
-                        None => None,
-                        Some(StyleValueData::Number { value }) => {
-                            let mut resolved = TextSink::new();
-                            serialize_a_number(&mut resolved, *value, mode);
-                            Some(resolved)
-                        }
-                        Some(StyleValueData::Percentage { value }) => {
-                            let mut resolved = TextSink::new();
-                            serialize_a_number(&mut resolved, value * 0.01, mode);
-                            Some(resolved)
-                        }
-                        Some(value) => {
-                            let mut resolved = TextSink::new();
-                            if let Some(number) = crate::css::calc::resolve_calculated_number_without_context(value)
-                                .or_else(|| {
-                                    crate::css::calc::resolve_calculated_percentage_without_context(value)
-                                        .map(|percentage| percentage * 0.01)
-                                })
-                            {
-                                serialize_a_number(&mut resolved, number, mode);
-                            } else {
-                                serialize_style_value(&mut resolved, value, mode);
-                            }
-                            Some(resolved)
-                        }
-                    }
+                let resolve = |value: &StyleValueData| match value {
+                    StyleValueData::Number { value } => Some(*value),
+                    StyleValueData::Percentage { value } => Some(value * 0.01),
+                    _ => crate::css::calc::resolve_calculated_number_without_context(value).or_else(|| {
+                        crate::css::calc::resolve_calculated_percentage_without_context(value)
+                            .map(|percentage| percentage * 0.01)
+                    }),
                 };
-                let (Some(x), Some(y)) = (resolve(0), resolve(1)) else {
+                let component = |value: &StyleValueData| {
+                    let mut serialized = TextSink::new();
+                    if (mode.is_resolved() || matches!(value, StyleValueData::Percentage { .. }))
+                        && let Some(number) = resolve(value)
+                    {
+                        serialize_a_number(&mut serialized, number, mode);
+                    } else {
+                        serialize_style_value(&mut serialized, value, mode);
+                    }
+                    serialized
+                };
+                let (Some(x), Some(y)) = (entry_data(0), entry_data(1)) else {
                     unreachable!("Transformation style values must have valid value graphs");
                 };
-                let z = match entries.len() {
-                    3 if !matches!(entry_data(2), Some(StyleValueData::Number { value: v }) if *v == 1.0) => resolve(2),
-                    _ => None,
-                };
+                // NB: Two random() calls can serialize identically but have different automatic
+                //     cache names. Omitting Y in that case would make both axes share one sample.
+                let distinct_calculations = !mode.is_resolved()
+                    && matches!((x, y), (StyleValueData::Calculated(_), StyleValueData::Calculated(_)))
+                    && x != y;
+                let x = component(x);
+                let y = component(y);
                 sink.push_sink(&x);
-                let z_is_one = z.as_ref().is_none_or(|z| sink_is_ascii_str(z, "1"));
-                if !x.content_equals(&y) || !z_is_one {
+                // https://drafts.csswg.org/css-transforms-2/#individual-transform-serialization
+                // As usual, if the third value is 1, the default, then it is omitted when serializing.
+                let z = entry_data(2).filter(|value| resolve(value) != Some(1.0));
+                // If the third value is omitted and the second value is the same as the first (the default),
+                // then the second value is also omitted when serializing.
+                if distinct_calculations || !x.content_equals(&y) || z.is_some() {
                     sink.push_ascii(" ");
                     sink.push_sink(&y);
                 }
-                if let Some(z) = &z
-                    && !sink_is_ascii_str(z, "1")
-                {
+                if let Some(z) = z {
                     sink.push_ascii(" ");
-                    sink.push_sink(z);
+                    sink.push_sink(&component(z));
                 }
                 return;
             }
@@ -1806,30 +1772,13 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             }
             if !tech.as_slice().is_empty() {
                 sink.push_ascii(" tech(");
-                for (index, &tech_value) in tech.as_slice().iter().enumerate() {
-                    if index > 0 {
-                        sink.push_ascii(", ");
-                    }
+                sink.push_separated(tech.as_slice(), ", ", |sink, &tech_value| {
                     sink.push_ascii(font_tech::NAMES[tech_value as usize]);
-                }
+                });
                 sink.push_ascii(")");
             }
         }
-        StyleValueData::Shorthand(shorthand_payload) => {
-            let ShorthandPayload {
-                shorthand_property,
-                sub_properties,
-                values,
-            } = &**shorthand_payload;
-            serialize_shorthand(
-                sink,
-                value,
-                *shorthand_property,
-                sub_properties.as_slice(),
-                values,
-                mode,
-            );
-        }
+        StyleValueData::Shorthand(shorthand) => serialize_shorthand(sink, value, shorthand, mode, None),
         StyleValueData::ColorFunction(color_function_payload) => {
             let ColorFunctionPayload {
                 color_base,
@@ -1875,12 +1824,9 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                     serialize_style_value(sink, origin, mode);
                     sink.push_ascii(" ");
                 }
-                for (index, channel) in channels.into_iter().enumerate() {
-                    if index > 0 {
-                        sink.push_ascii(" ");
-                    }
+                sink.push_separated(channels, " ", |sink, channel| {
                     serialize_style_value(sink, channel.data(), mode);
-                }
+                });
                 if let Some(alpha) = alpha.optional_data() {
                     sink.push_ascii(" / ");
                     serialize_style_value(sink, alpha, mode);
@@ -2059,8 +2005,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
 
 /// Serializes one numeric calc leaf using the `CalcNumericValue::leaf_parts` encoding:
 /// 0 = number (with the Number::Type in `unit`), 1 = angle, 2 = flex, 3 = frequency,
-/// 4 = length, 5 = percentage, 6 = resolution, 7 = time. Mirrors the piece consumer in
-/// CalculatedStyleValue.cpp.
+/// 4 = length, 5 = percentage, 6 = resolution, 7 = time.
 fn serialize_numeric_leaf(sink: &mut TextSink, numeric_kind: u8, value: f64, unit: u8, mode: SerializationMode) {
     use crate::css::calc::{
         ANGLE_UNIT_CANONICAL_RATIOS, ANGLE_UNIT_NAMES, FLEX_UNIT_CANONICAL_RATIOS, FLEX_UNIT_NAMES,
@@ -2138,8 +2083,7 @@ fn serialize_number_with_type(sink: &mut TextSink, value: f64, number_type: u8, 
 }
 
 /// https://drafts.csswg.org/css-values-4/#serialize-a-math-function, by walking the piece
-/// batch the calc serializer in calc.rs produces; mirrors the consumer loop in
-/// CalculatedStyleValue.cpp.
+/// batch the calc serializer in calc.rs produces.
 fn serialize_calculated(sink: &mut TextSink, value: &StyleValueData, mode: SerializationMode) {
     serialize_calculated_pieces(sink, value, mode, false);
 }
@@ -2148,11 +2092,7 @@ fn serialize_calculated(sink: &mut TextSink, value: &StyleValueData, mode: Seria
 fn serialize_calculated_pieces(sink: &mut TextSink, value: &StyleValueData, mode: SerializationMode, bare: bool) {
     use crate::css::css_enums::channel_keyword;
 
-    let pieces = if bare {
-        crate::css::calc::serialize_bare_calculation_pieces(value, mode.is_resolved())
-    } else {
-        crate::css::calc::serialize_math_function_pieces(value, mode.is_resolved())
-    };
+    let pieces = crate::css::calc::serialize_calculation_pieces(value, mode.is_resolved(), bare);
     let mut previous_piece_appended = false;
     for piece in &pieces {
         let start_length = sink.len();
@@ -2193,12 +2133,9 @@ fn serialize_a_positional_value_list(sink: &mut TextSink, values: &[&StyleValueD
         serialized.push(sub_sink);
     }
     let emit = |sink: &mut TextSink, parts: &[&TextSink]| {
-        for (index, part) in parts.iter().enumerate() {
-            if index > 0 {
-                sink.push_ascii(" ");
-            }
+        sink.push_separated(parts.iter(), " ", |sink, part| {
             sink.push_sink(part);
-        }
+        });
     };
     match serialized.as_slice() {
         [first, second] => {
@@ -2305,10 +2242,7 @@ fn serialize_gradient_interpolation_method(
 
 /// Port of Web::CSS::serialize_color_stop_list.
 fn serialize_color_stop_list(sink: &mut TextSink, stops: &RetainedColorStopList, mode: SerializationMode) {
-    for (index, stop) in stops.as_slice().iter().enumerate() {
-        if index > 0 {
-            sink.push_ascii(", ");
-        }
+    sink.push_separated(stops.as_slice(), ", ", |sink, stop| {
         let [transition_hint, color, position, second_position] = stop.values();
         if let Some(transition_hint) = transition_hint.optional_data() {
             serialize_style_value(sink, transition_hint, mode);
@@ -2323,7 +2257,7 @@ fn serialize_color_stop_list(sink: &mut TextSink, stops: &RetainedColorStopList,
             sink.push_ascii(" ");
             serialize_style_value(sink, second_position, mode);
         }
-    }
+    });
 }
 
 /// Port of EdgeStyleValue::is_center.
@@ -2455,15 +2389,12 @@ fn serialize_srgb_value_with_missing_components(
         // followed (only if the alpha is non-unity or missing) by " / " and the alpha component (serialized
         // per the alpha rules, or as none if missing), followed by ")".
         sink.push_ascii("color(srgb ");
-        for (index, channel) in channels.iter().enumerate() {
-            if index > 0 {
-                sink.push_ascii(" ");
-            }
+        sink.push_separated(channels.iter(), " ", |sink, channel| {
             // https://drafts.csswg.org/css-color-4/#rgb-functions
             // Values outside these ranges are not invalid, but are clamped to the ranges defined here at
             // parsed-value time.
             serialize_component(sink, channel.data(), 255.0, (0.0, 255.0), 255.0, "");
-        }
+        });
         serialize_alpha(sink);
         sink.push_ascii(")");
         return;
@@ -2645,12 +2576,9 @@ fn serialize_color_function_form(
     sink.push_ascii("color(");
     sink.push_ascii(function_name);
     sink.push_ascii(" ");
-    for (index, channel) in channels.iter().enumerate() {
-        if index > 0 {
-            sink.push_ascii(" ");
-        }
+    sink.push_separated(channels.iter(), " ", |sink, channel| {
         serialize_converted(sink, &convert_percentage(channel.data(), mode));
-    }
+    });
     if is_alpha_required && let Some(converted_alpha) = &converted_alpha {
         sink.push_ascii(" / ");
         serialize_converted(sink, converted_alpha);
@@ -2704,19 +2632,13 @@ fn serialize_grid_track_size_list(
         sink.push_ascii("none");
         return;
     }
-    for (index, entry) in entries.iter().enumerate() {
-        if index > 0 {
-            sink.push_ascii(" ");
-        }
+    sink.push_separated(entries.iter(), " ", |sink, entry| {
         match entry.kind {
             GridTrackEntryKind::LineNames => {
                 sink.push_ascii("[");
-                for (name_index, name) in entry.names.as_slice().iter().enumerate() {
-                    if name_index > 0 {
-                        sink.push_ascii(" ");
-                    }
+                sink.push_separated(entry.names.as_slice(), " ", |sink, name| {
                     with_fly_string_units(name, |units| serialize_an_identifier(sink, &units));
-                }
+                });
                 sink.push_ascii("]");
             }
             GridTrackEntryKind::Size => {
@@ -2744,7 +2666,7 @@ fn serialize_grid_track_size_list(
                 sink.push_ascii(")");
             }
         }
-    }
+    });
 }
 
 /// Port of StringBuilder::append_escaped_for_json over UTF-16 code units.
@@ -2771,7 +2693,6 @@ pub fn display_to_string(display: FfiDisplay) -> ak::Utf16String {
     sink.into_utf16_string()
 }
 
-/// Port of Web::CSS::Display::to_string, including to_keyword's short-form precedence.
 fn serialize_display(sink: &mut TextSink, display: FfiDisplay) {
     use crate::css::css_enums::{display_box, display_inside, display_internal, display_outside};
     use crate::css::display::{DISPLAY_TAG_BOX, DISPLAY_TAG_INTERNAL};
@@ -2849,18 +2770,40 @@ fn gap_decoration_values_equal(first: &[&StyleValueData], second: &[&StyleValueD
             .all(|(first, second)| crate::css::style_value::optional_style_values_equal(Some(first), Some(second)))
 }
 
+pub(crate) fn shorthand_uses_prefixed_box(shorthand: &ShorthandPayload) -> bool {
+    use crate::css::property_metadata::property_id;
+    matches!(
+        shorthand.shorthand_property,
+        property_id::BACKGROUND | property_id::MASK
+    ) && shorthand
+        .sub_properties
+        .as_slice()
+        .iter()
+        .zip(shorthand.values.as_slice())
+        .any(|(&id, value)| required_webkit_box_alias(id, value.data()).is_some())
+}
+
 /// Serialize shorthand values directly from their native longhands.
-fn serialize_shorthand(
+pub(crate) fn serialize_shorthand(
     sink: &mut TextSink,
     whole_value: &StyleValueData,
-    shorthand_property: u16,
-    sub_properties: &[u16],
-    values: &crate::css::style_value::RetainedStyleValueDataList,
+    shorthand: &ShorthandPayload,
     mode: SerializationMode,
+    property_name: Option<&ak::Utf16String>,
 ) {
     use crate::css::property_metadata::{POSITIONAL_VALUE_LIST_SHORTHANDS, property_id, property_initial_value};
     use crate::css::style_compute::{expand_shorthands_with, value_is_css_wide_keyword};
 
+    let shorthand_property = shorthand.shorthand_property;
+    let sub_properties = shorthand.sub_properties.as_slice();
+    let values = &shorthand.values;
+    // NB: A standard shorthand cannot preserve the specified spelling of a prefixed box keyword.
+    if !mode.is_resolved()
+        && shorthand_uses_prefixed_box(shorthand)
+        && !property_name.is_some_and(|name| name.as_units().eq_ignore_ascii_case("-webkit-mask"))
+    {
+        return;
+    }
     // If all the longhands are the same CSS-wide keyword, just return that once.
     let mut built_in_keyword: Option<u16> = None;
     let mut all_same_keyword = true;
@@ -2926,8 +2869,20 @@ fn serialize_shorthand(
             } else {
                 serialize_style_value(&mut initial_sink, &shorthand::initial(sub_properties[index]), mode);
             }
-            if value_sink.content_equals(&initial_sink)
-                || value_sink.content_equals_ascii_case_insensitive(&initial_sink)
+            // INTEROP: Like Chromium, keep the position if the counter style name would otherwise
+            //          parse as a position keyword. Keyword matching ignores ASCII case, but the
+            //          counter style name itself is case-sensitive.
+            let keep_position = sub_properties[index] == property_id::LIST_STYLE_POSITION
+                && match longhand(property_id::LIST_STYLE_TYPE) {
+                    Some(StyleValueData::CounterStyle(style)) => matches!(
+                        keyword_from_ascii_case_insensitive(style.name.units()),
+                        Some(keyword::INSIDE | keyword::OUTSIDE)
+                    ),
+                    _ => false,
+                };
+            if !keep_position
+                && (value_sink.content_equals(&initial_sink)
+                    || value_sink.content_equals_ascii_case_insensitive(&initial_sink))
             {
                 continue;
             }
@@ -3060,12 +3015,9 @@ fn serialize_shorthand(
         if !rotate_is_default {
             parts.push(rotate);
         }
-        for (index, part) in parts.into_iter().enumerate() {
-            if index > 0 {
-                sink.push_ascii(" ");
-            }
+        sink.push_separated(parts, " ", |sink, part| {
             serialize_style_value(sink, part, mode);
-        }
+        });
         if !is_keyword(anchor, keyword::AUTO) {
             sink.push_ascii(" / ");
             serialize_style_value(sink, anchor, mode);
@@ -3155,12 +3107,10 @@ fn serialize_shorthand(
             } else {
                 &[top_left, top_right, bottom_right, bottom_left]
             };
-            for (index, part) in parts.iter().enumerate() {
-                if index > 0 {
-                    sink.push_ascii(" ");
-                }
+            sink.push_separated(parts.iter(), " ", |sink, part| {
                 sink.push_sink(part);
-            }
+            });
+            parts.len()
         };
         let mut horizontal = Vec::with_capacity(4);
         let mut vertical = Vec::with_capacity(4);
@@ -3172,13 +3122,21 @@ fn serialize_shorthand(
         let horizontal: [TextSink; 4] = horizontal.try_into().ok().unwrap();
         let vertical: [TextSink; 4] = vertical.try_into().ok().unwrap();
         let mut horizontal_sink = TextSink::new();
-        serialize_radius(&mut horizontal_sink, &horizontal);
+        let horizontal_count = serialize_radius(&mut horizontal_sink, &horizontal);
         let mut vertical_sink = TextSink::new();
         serialize_radius(&mut vertical_sink, &vertical);
         sink.push_sink(&horizontal_sink);
         if !horizontal_sink.content_equals(&vertical_sink) {
             sink.push_ascii(" / ");
             sink.push_sink(&vertical_sink);
+        } else if horizontal_count == 2
+            && property_name.is_some_and(|name| name.as_units().eq_ignore_ascii_case("-webkit-border-radius"))
+        {
+            // INTEROP: Two values in -webkit-border-radius would parse as the horizontal and
+            //          vertical radii of every corner. Like WebKit, repeat the first value so
+            //          alternating corners survive a round trip through the alias.
+            sink.push_ascii(" ");
+            sink.push_sink(&horizontal[0]);
         }
         return;
     }
@@ -3293,11 +3251,7 @@ fn serialize_shorthand(
         let (Some(start), Some(end)) = (longhand(start_id), longhand(end_id)) else {
             unreachable!("Shorthand style values must have valid value graphs");
         };
-        let end_is_auto_placement = matches!(end, StyleValueData::GridTrackPlacement(placement) if placement.kind == 0);
-        // NB: When the start line is a lone <custom-ident>, omitting the end line would make it copy
-        //     that ident on re-parse, so "/ auto" must be kept.
-        let start_is_lone_custom_ident = crate::css::parser::grid_parser::is_custom_ident_placement(start);
-        if start == end || (end_is_auto_placement && !start_is_lone_custom_ident) {
+        if shorthand::can_omit_grid_line(start, end) {
             return serialize_style_value(sink, start, mode);
         }
         serialize_style_value(sink, start, mode);
@@ -3528,50 +3482,6 @@ fn serialize_shorthand(
         return serialize_a_positional_value_list(sink, &entries, mode);
     }
     default_serialize(sink);
-}
-
-fn with_view_units<R>(view: crate::css::ffi_support::FfiUtf16View<'_>, f: impl FnOnce(StringUnits) -> R) -> R {
-    with_fly_string_units(view.units().unwrap_or(TokenizerInput::Latin1(&[])), f)
-}
-
-fn raw_string_of(sink: TextSink) -> usize {
-    sink.into_utf16_string().into_raw()
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-an-identifier
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_an_identifier(ident: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    let mut sink = TextSink::new();
-    with_view_units(ident, |units| serialize_an_identifier(&mut sink, &units));
-    raw_string_of(sink)
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-a-string
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_string(string: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    let mut sink = TextSink::new();
-    with_view_units(string, |units| serialize_a_string(&mut sink, &units));
-    raw_string_of(sink)
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-a-url
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_url(url: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    // To serialize a URL means to create a string represented by "url(", followed by the serialization of the URL as a
-    // string, followed by ")".
-    let mut sink = TextSink::new();
-    sink.push_ascii("url(");
-    with_view_units(url, |units| serialize_a_string(&mut sink, &units));
-    sink.push_ascii(")");
-    raw_string_of(sink)
-}
-
-// https://drafts.csswg.org/cssom/#serialize-a-css-value
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_number(value: f64) -> usize {
-    let mut sink = TextSink::new();
-    serialize_a_number(&mut sink, value, SerializationMode::Normal);
-    raw_string_of(sink)
 }
 
 #[unsafe(no_mangle)]

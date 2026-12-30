@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashTable.h>
 #include <AK/QuickSort.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
@@ -309,7 +310,19 @@ Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of_r
 }
 
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
-Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+{
+    return handle_fetch(partition_of_reserved_client_of_navigation(reserved_client), reserved_client.id, request, move(frame), move(on_complete));
+}
+
+// https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch_of_worker_script(CanonicalWorkerEnvironmentSettingsObject const& reserved_client, Web::Fetch::Infrastructure::Request const& request, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+{
+    return handle_fetch(partition_of(reserved_client), reserved_client.id(), request, {}, move(on_complete));
+}
+
+// https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch(Optional<Partition> const& partition, Web::HTML::EnvironmentId const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
 {
     // 9.5. Let storage key be the result of running obtain a storage key given reservedClient.
     // 9.6. Set registration to the result of running Match Service Worker Registration given storage key and request's
@@ -318,7 +331,7 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 9.8. If request's destination is not "report", set reservedClient's active service worker to registration's
     //      active worker.
     // AD-HOC: This is the request's current URL, so that a registration can match the URL a redirect leads to.
-    auto match = match_reserved_client(partition_of_reserved_client_of_navigation(reserved_client), reserved_client.id, request.current_url());
+    auto match = match_reserved_client(partition, reserved_client, request.current_url());
     if (!match.has_value()) {
         on_complete(Web::ServiceWorker::FetchEventFallback {});
         return {};
@@ -329,7 +342,7 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 12. Let shouldSoftUpdate be true if any of the following are true, and false otherwise:
     //     - request is a non-subresource request.
     //     - request is a subresource request and registration is stale.
-    // NB: A navigation request is a non-subresource request, for which the match scheduled Soft Update.
+    // NB: A request with a reserved client is a non-subresource request, for which the match scheduled Soft Update.
     // FIXME: 13. If activeWorker's list of router rules is not empty:
     // 14. Let responseForAutoPreload be null.
     // 15. If request is a navigation request, request's method is `GET`, registration's active worker's set of event
@@ -375,13 +388,16 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 17.4.8. If client is not null, initialize e's clientId attribute to client's id.
     // AD-HOC: A navigation request's fetch event has an empty clientId, even when the navigation has an initiating
     //         client.
+    auto descriptor = Web::ServiceWorker::describe_request(request);
+    if (!request.is_navigation_request() && request.client_snapshot())
+        descriptor.client_id = request.client_snapshot()->id.to_string();
+
     // 17.4.9. If request is a non-subresource request, request's destination is not "report", and reservedClient is not
     //         null, initialize e's resultingClientId attribute to reservedClient's id.
     // FIXME: A navigation that reuses the window of an initial about:blank document discards reservedClient, whose id
     //        then names no client.
     //        https://github.com/w3c/ServiceWorker/issues/1245
-    auto descriptor = Web::ServiceWorker::describe_request(request);
-    descriptor.resulting_client_id = reserved_client.id.to_string();
+    descriptor.resulting_client_id = reserved_client.to_string();
 
     // AD-HOC: A navigation from the browser's UI has no client, and its request's origin is a new opaque origin. A
     //         request that the service worker makes from it would be cross-site if it kept that origin, so its origin
@@ -394,33 +410,29 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     //     types to handle contains fetch, and registration's active worker's all fetch listeners are empty flag is not
     //     set then:
     //     1. If registration's navigation preload enabled flag is set then:
-    // NB: A request that reaches these steps is a navigation request whose registration's active worker handles
-    //     fetch.
+    // NB: A request that reaches these steps has a registration whose active worker handles fetch.
     auto const* registration = registration_by_id(active_worker.registration_id);
-    auto navigation_is_preloaded = registration && registration->navigation_preload_enabled && request.method() == "GET"sv;
+    auto navigation_is_preloaded = request.is_navigation_request() && registration && registration->navigation_preload_enabled && request.method() == "GET"sv;
     descriptor.navigation_is_preloaded = navigation_is_preloaded;
 
     // 17.4. Queue a task task to run the following substeps:
     // NB: The worker's process queues the task, and runs the steps that follow it.
-    auto navigation_fetch_event_id = ++m_next_navigation_fetch_event_id;
-    m_navigation_fetch_events.set(navigation_fetch_event_id, NavigationFetchEvent { .service_worker = active_worker.id, .fetch_id = 0, .reserved_client = reserved_client.id, .on_complete = move(on_complete) });
-    auto fetch_id = channel->dispatch_fetch_event(
-        move(descriptor),
-        [weak_this = make_weak_ptr(), navigation_fetch_event_id](Web::ServiceWorker::FetchEventResult result) {
-            auto* registry = weak_this.ptr();
-            if (!registry)
-                return;
-            if (auto fetch_event = registry->m_navigation_fetch_events.take(navigation_fetch_event_id); fetch_event.has_value())
-                fetch_event->on_complete(move(result));
-        },
-        [weak_this = make_weak_ptr(), navigation_fetch_event_id](Web::ServiceWorker::FetchEventRequest) {
-            // NB: The channel closes as the worker is terminated, so the steps run once that is done.
-            Core::deferred_invoke([weak_this, navigation_fetch_event_id] {
-                if (auto* registry = weak_this.ptr())
-                    registry->service_worker_stopped_before_navigation_fetch_event_settled(navigation_fetch_event_id);
-            });
+    auto hub_fetch_event_id = ++m_next_hub_fetch_event_id;
+    auto on_settled = [weak_this = make_weak_ptr(), hub_fetch_event_id](FetchEventResult result) {
+        if (auto* registry = weak_this.ptr()) {
+            if (auto event = registry->m_hub_fetch_events.take(hub_fetch_event_id); event.has_value())
+                event->on_complete(move(result));
+        }
+    };
+    auto on_closed = [weak_this = make_weak_ptr(), hub_fetch_event_id, on_settled](FetchEventRequest request) {
+        // NB: The channel closes as the worker is terminated, so the steps run once that is done.
+        Core::deferred_invoke([weak_this, hub_fetch_event_id, on_settled, request = move(request)]() mutable {
+            if (auto* registry = weak_this.ptr())
+                registry->service_worker_stopped_before_hub_fetch_event_settled(hub_fetch_event_id, move(request), move(on_settled));
         });
-    m_navigation_fetch_events.get(navigation_fetch_event_id)->fetch_id = fetch_id;
+    };
+    auto fetch_id = channel->dispatch_fetch_event(move(descriptor), move(on_settled), move(on_closed));
+    m_hub_fetch_events.set(hub_fetch_event_id, HubFetchEvent { .service_worker = active_worker.id, .channel = channel->make_weak_ptr(), .fetch_id = fetch_id, .reserved_client = reserved_client, .on_complete = move(on_complete) });
 
     // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
     // 15.1.1. Let preloadRequest be the result of cloning the request request.
@@ -435,51 +447,63 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
                 if (auto channel = weak_channel.strong_ref())
                     channel->settle_navigation_preload(fetch_id, move(response), move(body));
             },
-            [weak_this = make_weak_ptr(), navigation_fetch_event_id] {
+            [weak_this = make_weak_ptr(), hub_fetch_event_id] {
                 if (auto* registry = weak_this.ptr())
-                    registry->m_navigation_preloads.remove(navigation_fetch_event_id);
+                    registry->m_navigation_preloads.remove(hub_fetch_event_id);
             });
-        m_navigation_preloads.set(navigation_fetch_event_id, NavigationPreload { .preload = move(preload), .service_worker = active_worker.id, .fetch_id = fetch_id });
+        m_navigation_preloads.set(hub_fetch_event_id, NavigationPreload { .preload = move(preload), .service_worker = active_worker.id, .fetch_id = fetch_id });
     }
-    return navigation_fetch_event_id;
+    return hub_fetch_event_id;
 }
 
 // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
-void ServiceWorkerRegistry::service_worker_stopped_before_navigation_fetch_event_settled(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::service_worker_stopped_before_hub_fetch_event_settled(HubFetchEventId hub_fetch_event_id, FetchEventRequest request, Function<void(FetchEventResult)> on_settled)
 {
-    auto fetch_event = m_navigation_fetch_events.take(navigation_fetch_event_id);
+    auto fetch_event = m_hub_fetch_events.take(hub_fetch_event_id);
     if (!fetch_event.has_value())
         return;
 
     // 22.2. Return networkError.
-    // AD-HOC: A navigation whose service worker stopped with the fetch event unsettled is fetched as if there were no
-    //         service worker, as in other engines. Its reserved client stops using the registration.
-    cancel_navigation_preload(navigation_fetch_event_id);
+    // AD-HOC: As for subresources, retry a worker script's fetch event once if the service worker stopped.
+    if (request.mode != Web::Fetch::Infrastructure::Request::Mode::Navigate) {
+        auto worker = m_service_workers.get(fetch_event->service_worker);
+        auto channel = worker.has_value() && run_service_worker(**worker) ? fetch_channel_of_hub(**worker) : nullptr;
+        if (!channel) {
+            fetch_event->on_complete(FetchEventNetworkError {});
+            return;
+        }
+        fetch_event->channel = channel->make_weak_ptr();
+        fetch_event->fetch_id = channel->dispatch_fetch_event(move(request), move(on_settled));
+        m_hub_fetch_events.set(hub_fetch_event_id, fetch_event.release_value());
+        return;
+    }
+
+    // AD-HOC: A navigation falls back to the network without its controller.
+    cancel_navigation_preload(hub_fetch_event_id);
     handle_service_worker_client_unload(fetch_event->reserved_client);
     fetch_event->on_complete(Web::ServiceWorker::FetchEventFallback {});
 }
 
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
-void ServiceWorkerRegistry::cancel_navigation_preload(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::cancel_navigation_preload(HubFetchEventId hub_fetch_event_id)
 {
     // 15.1.8. If aborted, then:
     //         2. Abort preloadFetchController with deserializedError.
-    if (auto preload = m_navigation_preloads.take(navigation_fetch_event_id); preload.has_value())
+    if (auto preload = m_navigation_preloads.take(hub_fetch_event_id); preload.has_value())
         preload->preload->cancel();
 }
 
 // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
-void ServiceWorkerRegistry::cancel_fetch_event_of_navigation(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::cancel_hub_fetch_event(HubFetchEventId hub_fetch_event_id)
 {
-    auto fetch_event = m_navigation_fetch_events.take(navigation_fetch_event_id);
+    auto fetch_event = m_hub_fetch_events.take(hub_fetch_event_id);
     if (!fetch_event.has_value())
         return;
 
     // 17.4.20. If fetchController state is "terminated" or "aborted", then:
     // NB: The worker's process signals abort on abortController once it is told.
-    auto worker = m_service_workers.get(fetch_event->service_worker);
-    if (worker.has_value() && (*worker)->fetch_channel_of_hub)
-        (*worker)->fetch_channel_of_hub->cancel_fetch(fetch_event->fetch_id, {});
+    if (auto channel = fetch_event->channel.strong_ref())
+        channel->cancel_fetch(fetch_event->fetch_id, {});
 }
 
 RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_channel_of_hub(ServiceWorkerRecord& worker)
@@ -506,10 +530,10 @@ RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_chann
         auto* registry = weak_this.ptr();
         if (!registry)
             return;
-        Optional<NavigationFetchEventId> unused_preload;
-        for (auto const& [navigation_fetch_event_id, preload] : registry->m_navigation_preloads) {
+        Optional<HubFetchEventId> unused_preload;
+        for (auto const& [hub_fetch_event_id, preload] : registry->m_navigation_preloads) {
             if (preload.service_worker == worker_id && preload.fetch_id == fetch_id)
-                unused_preload = navigation_fetch_event_id;
+                unused_preload = hub_fetch_event_id;
         }
         if (unused_preload.has_value())
             registry->cancel_navigation_preload(*unused_preload);
@@ -635,6 +659,17 @@ void ServiceWorkerRegistry::client_has_no_active_service_worker(Web::HTML::Envir
         registry->handle_service_worker_client_unload(client_id);
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
+Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::active_service_worker_of_client(Web::HTML::EnvironmentId const& client_id)
+{
+    for (auto* registry : live_registries()) {
+        auto client = registry->m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == client_id; });
+        if (client != registry->m_controlled_clients.end())
+            return registry->descriptor_of(client->active_service_worker);
+    }
+    return {};
+}
+
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#set-up-a-window-environment-settings-object
 Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::reserved_client_became_window(Web::HTML::EnvironmentId const& reserved_client_id, Web::HTML::EnvironmentId const& window_id)
 {
@@ -743,6 +778,12 @@ void ServiceWorkerRegistry::schedule_job(ServiceWorkerClientEnvironment const& c
     bool is_register_job = request.job_type == ServiceWorkerJobType::Register;
     if ((job_has_a_script && !request.script_url.has_value())
         || (is_register_job && (!start_register_accepts(*request.script_url) || !start_register_accepts(request.scope_url)))) {
+        reply(ServiceWorkerJobError::TypeError);
+        return;
+    }
+
+    // Do not assign new IDs until we know which registrations and workers are on disk.
+    if (!ensure_stored_registrations_loaded()) {
         reply(ServiceWorkerJobError::TypeError);
         return;
     }
@@ -1036,6 +1077,15 @@ void ServiceWorkerRegistry::register_(RegistrationKey const& job_queue_key, Job&
     }
     // 6. Else:
     else {
+        // A failed clear or unregister can leave the old registration on disk.
+        // Do not let a new one hide it until restart, when the old one would return.
+        if (auto result = delete_pending_registrations_for(job_queue_key); result.is_error()) {
+            warnln("Unable to remove the previous service worker registration for {}: {}", job.scope_url, result.error());
+            reject_job_promise(job, ServiceWorkerJobError::TypeError);
+            finish_job(job_queue_key, job);
+            return;
+        }
+
         // 1. Invoke Set Registration algorithm with job's storage key, job's scope url, and job's update via cache
         //    mode.
         set_registration(job);
@@ -2003,12 +2053,7 @@ void ServiceWorkerRegistry::activate(Registration& registration)
     //    3. If readyPromise is pending, resolve readyPromise with the result of getting the service worker registration
     //       object that represents registration in readyPromise's relevant settings object.
     // NB: The clients whose ready promises are pending have asked for the registration to resolve them with.
-    m_ready_requests.remove_all_matching([&](ReadyRequest const& ready_request) {
-        if (match_service_worker_registration(ready_request.partition, ready_request.creation_url) != &registration)
-            return false;
-        ready_request.reply(snapshot_of(registration));
-        return true;
-    });
+    resolve_ready_requests();
 
     // 8. For each service worker client client who is using registration:
     auto active_worker_descriptor = *descriptor_of(active_worker.id);
@@ -3013,18 +3058,18 @@ void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
 
     // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
     // 17.4. If task is discarded, set handleFetchFailed to true.
-    // NB: service_worker_stopped_before_navigation_fetch_event_settled() runs for each fetch event that the Hub
+    // NB: service_worker_stopped_before_hub_fetch_event_settled() runs for each fetch event that the Hub
     //     sent the worker.
     if (auto channel = move(worker.fetch_channel_of_hub))
         channel->close();
 
-    Vector<NavigationFetchEventId> preloads_of_worker;
-    for (auto const& [navigation_fetch_event_id, preload] : m_navigation_preloads) {
+    Vector<HubFetchEventId> preloads_of_worker;
+    for (auto const& [hub_fetch_event_id, preload] : m_navigation_preloads) {
         if (preload.service_worker == worker.id)
-            preloads_of_worker.append(navigation_fetch_event_id);
+            preloads_of_worker.append(hub_fetch_event_id);
     }
-    for (auto navigation_fetch_event_id : preloads_of_worker)
-        cancel_navigation_preload(navigation_fetch_event_id);
+    for (auto hub_fetch_event_id : preloads_of_worker)
+        cancel_navigation_preload(hub_fetch_event_id);
 
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker
     // 1.3. Remove all the items from serviceWorker's set of extended events.
@@ -3505,6 +3550,17 @@ void ServiceWorkerRegistry::get_registrations(ServiceWorkerClientEnvironment con
     reply(snapshots);
 }
 
+void ServiceWorkerRegistry::resolve_ready_requests()
+{
+    m_ready_requests.remove_all_matching([&](ReadyRequest const& request) {
+        auto const* registration = match_service_worker_registration(request.partition, request.creation_url);
+        if (!registration || !registration->active_worker.has_value())
+            return false;
+        request.reply(snapshot_of(*registration));
+        return true;
+    });
+}
+
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready
 void ServiceWorkerRegistry::get_ready_registration(ServiceWorkerClientEnvironment const& client, URL::URL creation_url, IPC::Reply<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> reply)
 {
@@ -3569,49 +3625,141 @@ void ServiceWorkerRegistry::clear_registrations_for_testing(URL::Origin const& t
             job_queue.shrink(1);
     }
 
-    clear_registrations_matching([&](Registration const& registration) { return is_of_test(registration.key.partition); });
+    if (auto result = clear_registrations_matching([&](Partition const& partition, UnixDateTime) { return is_of_test(partition); }); result.is_error())
+        warnln("Unable to clear service worker registrations: {}", result.error());
+    if (auto& store = m_session.service_worker_store) {
+        if (auto result = store->remove_pending_files(UnixDateTime::earliest()); result.is_error())
+            warnln("Unable to remove the scripts of cleared service workers: {}", result.error());
+    }
     m_cache_storage.remove_caches_of_partitions_matching([&](Partition const& partition) { return is_of_test(partition); });
 }
 
-void ServiceWorkerRegistry::clear_registrations_matching(Function<bool(Registration const&)> const& matches)
+ErrorOr<void> ServiceWorkerRegistry::delete_pending_registrations(Function<bool(RegistrationKey const&)> const& matches)
 {
-    Vector<RegistrationKey> registration_keys;
-    for (auto& [key, registration] : m_registration_map) {
-        if (matches(*registration))
-            registration_keys.append(key);
+    Vector<ServiceWorkerRegistrationId> stored_ids;
+    for (auto const& [id, deletion] : m_pending_registration_deletions) {
+        if (matches(deletion.key))
+            stored_ids.append(id);
     }
-    for (auto const& key : registration_keys) {
-        auto registration = m_registration_map.take(key);
-        if (!registration.has_value())
-            continue;
-        forget_stored_registration(**registration, KeepWorkersRunnable::No);
-        clear_registration(**registration);
+    if (stored_ids.is_empty())
+        return {};
+    auto remove = [&](ReadonlySpan<ServiceWorkerRegistrationId> ids) -> ErrorOr<void> {
+        Vector<ServiceWorkerStore::RegistrationToRemove> registrations;
+        for (auto id : ids) {
+            auto const& deletion = m_pending_registration_deletions.find(id)->value;
+            registrations.append({ id, deletion.key.partition.storage_key.origin.serialize(), deletion.last_write });
+        }
+        TRY(m_session.service_worker_store->delete_registrations(registrations));
+        for (auto id : ids)
+            m_pending_registration_deletions.remove(id);
+        return {};
+    };
+
+    auto result = remove(stored_ids);
+    if (!result.is_error() || stored_ids.size() == 1)
+        return result;
+
+    // One row can roll back the entire transaction. Try the scopes independently so the
+    // others stay cleared after restart. A scope and its superseded rows must stay together.
+    HashMap<RegistrationKey, Vector<ServiceWorkerRegistrationId, 1>, RegistrationKeyTraits> ids_by_key;
+    for (auto id : stored_ids)
+        ids_by_key.ensure(m_pending_registration_deletions.get(id)->key).append(id);
+    if (ids_by_key.size() == 1)
+        return result;
+    ErrorOr<void> retry;
+    for (auto const& [_, ids] : ids_by_key) {
+        if (auto removed = remove(ids); removed.is_error() && !retry.is_error())
+            retry = removed.release_error();
+    }
+    return retry;
+}
+
+ErrorOr<void> ServiceWorkerRegistry::delete_pending_registrations_for(RegistrationKey const& key)
+{
+    if (m_pending_registration_deletions.is_empty())
+        return {};
+    TRY(delete_pending_registrations([&](RegistrationKey const& pending_key) { return pending_key == key; }));
+
+    // Once the rows are gone, an orphaned script cannot bring the old registration back.
+    // Keep retrying the file separately without holding up a new registration.
+    auto result = m_session.service_worker_store->remove_pending_files(UnixDateTime::earliest(), [&](auto const& origin) { return origin == key.partition.storage_key.origin; });
+    if (result.is_error())
+        warnln("Unable to remove the scripts of an unregistered service worker: {}", result.error());
+    return {};
+}
+
+ErrorOr<void> ServiceWorkerRegistry::clear_registrations_matching(Function<bool(Partition const&, UnixDateTime)> const& matches)
+{
+    if (!ensure_stored_registrations_loaded())
+        return Error::from_string_literal("Could not load stored service worker registrations");
+
+    Vector<NonnullOwnPtr<Registration>> registrations_to_clear;
+    auto take_matching = [&](NonnullOwnPtr<Registration>& registration) {
+        if (!matches(registration->key.partition, registration->last_write))
+            return false;
+        if (registration->is_stored)
+            m_pending_registration_deletions.set(registration->id, { registration->key, registration->last_write });
+        registrations_to_clear.append(move(registration));
+        return true;
+    };
+    m_registration_map.remove_all_matching([&](auto const&, auto& registration) { return take_matching(registration); });
+    m_unregistered_registrations.remove_all_matching(take_matching);
+
+    // Keep older rows of the same scope together with the one that superseded them,
+    // even on a retry after the live registration has gone away.
+    HashTable<RegistrationKey, RegistrationKeyTraits> scopes_to_clear;
+    for (auto const& [_, deletion] : m_pending_registration_deletions) {
+        if (matches(deletion.key.partition, deletion.last_write))
+            scopes_to_clear.set(deletion.key);
     }
 
-    Vector<NonnullOwnPtr<Registration>> unregistered_registrations;
-    for (size_t i = 0; i < m_unregistered_registrations.size();) {
-        if (matches(*m_unregistered_registrations[i]))
-            unregistered_registrations.append(m_unregistered_registrations.take(i));
-        else
-            ++i;
-    }
-    for (auto& registration : unregistered_registrations)
+    // A failed transaction must not keep workers running.
+    auto result = delete_pending_registrations([&](auto const& key) { return scopes_to_clear.contains(key); });
+    for (auto& registration : registrations_to_clear) {
+        registration->is_stored = false;
         clear_registration(*registration);
+    }
+    return result;
 }
 
 // FIXME: Clear the registrations of an origin whose response has the `Clear-Site-Data` header with "storage".
-void ServiceWorkerRegistry::clear_site_data_since(UnixDateTime since)
+bool ServiceWorkerRegistry::clear_site_data_since(UnixDateTime since)
+{
+    auto registrations = clear_registrations_since(since);
+    auto caches = clear_caches_since(since);
+    if (registrations.is_error())
+        warnln("Unable to clear service worker registrations: {}", registrations.error());
+    if (caches.is_error())
+        warnln("Unable to clear Cache Storage: {}", caches.error());
+    return !registrations.is_error() && !caches.is_error();
+}
+
+ErrorOr<void> ServiceWorkerRegistry::clear_registrations_since(UnixDateTime since, Function<bool(URL::Origin const&)> const& matches)
 {
     // A registration that changed is written, with the time of the change, once what changed it is done.
     store_changed_registrations();
-    clear_registrations_matching([&](Registration const& registration) { return registration.last_write >= since; });
-    m_cache_storage.remove_caches_written_since(since);
+    auto result = clear_registrations_matching([&](Partition const& partition, UnixDateTime last_write) {
+        return last_write >= since && (!matches || matches(partition.storage_key.origin));
+    });
+    if (auto& store = m_session.service_worker_store)
+        TRY(store->remove_pending_files(since, matches));
+    return result;
+}
+
+ErrorOr<void> ServiceWorkerRegistry::clear_caches_since(UnixDateTime since, Function<bool(URL::Origin const&)> const& matches)
+{
+    return m_cache_storage.remove_caches_written_since(since, matches);
 }
 
 void ServiceWorkerRegistry::clear_site_data_of(Web::StorageAPI::StorageKey const& storage_key)
 {
-    clear_registrations_matching([&](Registration const& registration) { return registration.key.partition.storage_key == storage_key; });
-    m_cache_storage.remove_caches_of_partitions_matching([&](ServiceWorkerPartition const& partition) { return partition.storage_key == storage_key; });
+    if (auto result = clear_registrations_matching([&](Partition const& partition, UnixDateTime) { return partition.storage_key == storage_key; }); result.is_error())
+        warnln("Unable to clear service worker registrations: {}", result.error());
+    if (auto& store = m_session.service_worker_store) {
+        if (auto result = store->remove_pending_files(UnixDateTime::earliest(), [&](auto const& origin) { return origin == storage_key.origin; }); result.is_error())
+            warnln("Unable to remove the scripts of cleared service workers: {}", result.error());
+    }
+    m_cache_storage.remove_caches_of_storage_key(storage_key);
 }
 
 void ServiceWorkerRegistry::schedule_storing(Registration& registration)
@@ -3641,7 +3789,13 @@ void ServiceWorkerRegistry::store_changed_registrations()
 // https://w3c.github.io/ServiceWorker/#user-agent-shutdown
 void ServiceWorkerRegistry::store_registration(Registration& registration)
 {
-    registration.last_write = UnixDateTime::now();
+    // A stored registration's time is the last successful write. Advancing
+    // it on a failed save would give a time filter different answers before
+    // and after restart. A clock rollback must not move a registration
+    // out of a pending timed clear either.
+    auto last_write = max(registration.last_write, UnixDateTime::now());
+    if (!registration.is_stored)
+        registration.last_write = last_write;
     auto* store = m_session.service_worker_store.ptr();
     if (!store)
         return;
@@ -3686,21 +3840,29 @@ void ServiceWorkerRegistry::store_registration(Registration& registration)
         .navigation_preload_enabled = registration.navigation_preload_enabled,
         .navigation_preload_header_value = registration.navigation_preload_header_value,
         .last_update_check_time = registration.last_update_check_time,
-        .last_write = registration.last_write,
+        .last_write = last_write,
         .waiting_worker = stored_worker(registration.waiting_worker, false),
         .active_worker = stored_worker(registration.active_worker, true),
     };
     if (!stored_registration.waiting_worker.has_value() && !stored_registration.active_worker.has_value())
         return;
 
+    // A clear may have stopped a worker without removing its row. Don't save two registrations
+    // for the same scope, or clearing one after a restart could bring the other back.
+    if (auto result = delete_pending_registrations_for(registration.key); result.is_error()) {
+        warnln("Unable to replace the stored service worker registration for the scope {}: {}", registration.scope_url, result.error());
+        return;
+    }
+
     Vector<ServiceWorkerStore::NewScriptResources> new_script_resources;
     for (auto const* worker : workers_whose_script_resources_are_new)
         new_script_resources.append({ .worker_id = worker->id, .script_resources = worker->script_resources.span() });
     if (auto result = store->put_registration(stored_registration, new_script_resources); result.is_error()) {
-        warnln("Unable to store the service worker registration for the scope {}, which goes when the browser exits: {}", registration.scope_url, result.error());
+        warnln("Unable to save changes to the service worker registration for the scope {}: {}", registration.scope_url, result.error());
         return;
     }
     registration.is_stored = true;
+    registration.last_write = last_write;
 
     // NB: The store holds the script resource maps from here on.
     for (auto* worker : workers_whose_script_resources_are_new) {
@@ -3713,8 +3875,6 @@ void ServiceWorkerRegistry::forget_stored_registration(Registration& registratio
 {
     if (!registration.is_stored)
         return;
-    auto* store = m_session.service_worker_store.ptr();
-    VERIFY(store);
 
     // A worker of a registration that is unregistered runs for as long as the registration is not cleared, with a
     // script resource map that the store is about to delete.
@@ -3731,7 +3891,8 @@ void ServiceWorkerRegistry::forget_stored_registration(Registration& registratio
         }
     }
 
-    if (auto result = store->delete_registration(registration.id); result.is_error())
+    m_pending_registration_deletions.set(registration.id, { registration.key, registration.last_write });
+    if (auto result = delete_pending_registrations_for(registration.key); result.is_error())
         warnln("Unable to delete the stored service worker registration for the scope {}: {}", registration.scope_url, result.error());
     registration.is_stored = false;
 }
@@ -3756,6 +3917,13 @@ void ServiceWorkerRegistry::load_stored_caches()
         m_cache_storage.load_stored_caches(*store);
 }
 
+bool ServiceWorkerRegistry::ensure_stored_registrations_loaded()
+{
+    if (m_registration_load_failed)
+        load_stored_registrations();
+    return !m_registration_load_failed;
+}
+
 void ServiceWorkerRegistry::load_stored_registrations()
 {
     load_stored_registrations([](Partition const&) { return true; });
@@ -3767,6 +3935,7 @@ void ServiceWorkerRegistry::load_stored_registrations(Function<bool(Partition co
     if (!store)
         return;
     auto stored = store->load_registrations();
+    m_registration_load_failed = stored.is_error();
     if (stored.is_error()) {
         warnln("Unable to load the stored service worker registrations: {}", stored.error());
         return;
@@ -3775,16 +3944,22 @@ void ServiceWorkerRegistry::load_stored_registrations(Function<bool(Partition co
     m_next_registration_id = max(m_next_registration_id, stored.value().greatest_registration_id);
     m_next_service_worker_id = max(m_next_service_worker_id, stored.value().greatest_service_worker_id);
 
+    // IDs increase with each new registration. A previously failed deletion can have left
+    // multiple rows for one scope. Load the newest and remove the older ones along with it.
     Vector<ServiceWorkerRegistrationId> loaded_registrations;
-    for (auto& stored_registration : stored.value().registrations) {
+    for (auto& stored_registration : stored.value().registrations.in_reverse()) {
         Partition partition {
             .storage_key = { .origin = stored_registration.storage_key_origin },
             .top_level_site = stored_registration.top_level_site,
             .has_cross_site_ancestor = stored_registration.has_cross_site_ancestor,
         };
         auto key = registration_key(partition, stored_registration.scope_url);
-        if (!is_wanted(partition) || m_registration_map.contains(key) || registration_by_id(stored_registration.id))
+        if (!is_wanted(partition) || m_pending_registration_deletions.contains(stored_registration.id) || registration_by_id(stored_registration.id))
             continue;
+        if (auto newer = m_registration_map.get(key); newer.has_value()) {
+            m_pending_registration_deletions.set(stored_registration.id, { key, (*newer)->last_write });
+            continue;
+        }
 
         auto load_worker = [&](Optional<ServiceWorkerStore::Worker>& stored_worker) -> Optional<ServiceWorkerId> {
             if (!stored_worker.has_value())
@@ -3873,6 +4048,10 @@ void ServiceWorkerRegistry::continue_activation_of_loaded_registrations(Vector<S
         if (registration->waiting_worker.has_value())
             activate(*registration);
     }
+
+    // A client may have asked for ready while the store was unavailable. A worker that was
+    // already active on disk won't go through activate() again when the load succeeds.
+    resolve_ready_requests();
 }
 
 void ServiceWorkerRegistry::discard_service_worker(ServiceWorkerId worker_id)
@@ -3891,6 +4070,8 @@ void ServiceWorkerRegistry::discard_service_worker(ServiceWorkerId worker_id)
 
 void ServiceWorkerRegistry::reload_stored_registrations_for_testing(URL::Origin const& top_level_origin)
 {
+    if (!ensure_stored_registrations_loaded())
+        return;
     auto is_of_test = is_partition_of_test(top_level_origin);
     store_changed_registrations();
 

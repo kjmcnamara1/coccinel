@@ -89,35 +89,14 @@ StyleEngineFFI::StyleScopeFields& StyleScope::fields() const
     return const_cast<StyleEngineFFI::StyleScopeFields&>(*fields);
 }
 
-StyleEngineFFI::StyleRuleCache const* StyleScope::rule_cache() const
-{
-    return StyleEngineFFI::rust_style_scope_rule_cache(m_node.ptr());
-}
-
 void StyleScope::invalidate_style_cache() const
 {
     StyleEngineFFI::rust_style_scope_invalidate_style_cache(m_node.ptr());
 }
 
-void StyleScope::build_rule_cache_if_needed() const
-{
-    StyleEngineFFI::rust_style_scope_build_rule_cache_if_needed(m_node.ptr());
-}
-
 void StyleScope::invalidate_counter_style_cache() const
 {
     StyleEngineFFI::rust_style_scope_invalidate_counter_style_cache(m_node.ptr());
-}
-
-u64 StyleScope::counter_style_environment_identity(Layout::BegunRead const& read) const
-{
-    return StyleEngineFFI::rust_style_scope_counter_style_environment_identity(m_node.ptr(), &read);
-}
-
-bool StyleScope::list_style_type_depends_on_counter_value(StyleValueFFI::StyleValueData const* list_style_type) const
-{
-    Layout::ForcedReadScope read { document() };
-    return StyleEngineFFI::rust_style_scope_list_style_type_depends_on_counter_value(m_node.ptr(), read, list_style_type);
 }
 
 void StyleScope::invalidate_user_style_sheet() const
@@ -127,8 +106,28 @@ void StyleScope::invalidate_user_style_sheet() const
         fields().user_style_sheet = nullptr;
         sheet->unref();
     }
+    if (auto* sheet = content_blocker_sheet()) {
+        fields().content_blocker_sheet = nullptr;
+        sheet->unref();
+    }
+    if (auto* sheet = site_compatibility_sheet()) {
+        fields().site_compatibility_sheet = nullptr;
+        sheet->unref();
+    }
     invalidate_style_cache();
     invalidate_counter_style_cache();
+}
+
+StyleSheetState* StyleScope::content_blocker_sheet() const
+{
+    auto const* fields = fields_if_any();
+    return fields ? static_cast<StyleSheetState*>(const_cast<void*>(fields->content_blocker_sheet)) : nullptr;
+}
+
+StyleSheetState* StyleScope::site_compatibility_sheet() const
+{
+    auto const* fields = fields_if_any();
+    return fields ? static_cast<StyleSheetState*>(const_cast<void*>(fields->site_compatibility_sheet)) : nullptr;
 }
 
 StyleSheetState* StyleScope::user_style_sheet() const
@@ -201,19 +200,18 @@ void StyleScope::build_user_style_sheet_if_needed() const
     auto user_style_source = document().page().user_style();
     auto const& content_blocker_style_source = document().content_blocker_style_sheet();
 
-    Utf16StringBuilder source;
-    if (user_style_source.has_value())
-        source.append(user_style_source->utf16_view());
+    Parser::ParsingParams params(document());
+    if (user_style_source.has_value() && !user_style_source->is_empty())
+        fields().user_style_sheet = &parse_css_stylesheet(params, user_style_source->utf16_view()).leak_ref();
     if (!content_blocker_style_source.is_empty()) {
-        if (!source.is_empty())
-            source.append_ascii('\n');
-        source.append(content_blocker_style_source.utf16_view());
+        Parser::ParsingParams blocker_params(document(), Parser::ParsingMode::ContentBlocker);
+        fields().content_blocker_sheet = &parse_css_stylesheet(blocker_params, content_blocker_style_source.utf16_view()).leak_ref();
     }
 
-    Parser::ParsingParams params(document());
+    Utf16StringBuilder source;
     if (!document().is_decoded_svg()) {
         auto const& origin = document().origin();
-        auto top_level_origin = document().relevant_settings_object().top_level_origin.value_or(origin);
+        auto top_level_origin = document().relevant_settings_object().top_level_origin().value_or(origin);
         auto selectors = current_loader_config()->config.site_compatibility->data.selectors_to_hide(top_level_origin, origin);
         for (auto const& selector : selectors) {
             auto text = Utf16String::from_utf8(selector);
@@ -226,12 +224,8 @@ void StyleScope::build_user_style_sheet_if_needed() const
             source.append_ascii(" { display: none !important; }"sv);
         }
     }
-    if (!source.is_empty()) {
-        auto* previous = user_style_sheet();
-        fields().user_style_sheet = &parse_css_stylesheet(params, source.view()).leak_ref();
-        if (previous)
-            previous->unref();
-    }
+    if (!source.is_empty())
+        fields().site_compatibility_sheet = &parse_css_stylesheet(params, source.view()).leak_ref();
 }
 
 extern "C" void rust_register_preparsed_user_agent_stylesheets();
@@ -339,16 +333,15 @@ void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void
         build_user_style_sheet_if_needed();
         if (auto* sheet = user_style_sheet())
             callback(*sheet);
+        if (auto* sheet = content_blocker_sheet())
+            callback(*sheet);
+        if (auto* sheet = site_compatibility_sheet())
+            callback(*sheet);
         for_each_sheet(m_node, StyleEngineFFI::FfiScopeSheets::InjectedUser, callback);
     }
     if (cascade_origin == CascadeOrigin::Author) {
         for_each_active_css_style_sheet(move(callback));
     }
-}
-
-TreeScopeID StyleScope::style_engine_tree_scope() const
-{
-    return style_engine_tree_scope_for(*m_node);
 }
 
 DOM::Document& StyleScope::document() const

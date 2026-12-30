@@ -12,6 +12,7 @@
 //!
 //! Both elements keep a TextControlCore right after the prefix of their HTMLElement.
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ptr::NonNull;
@@ -46,6 +47,7 @@ use crate::html::input_state::INPUT_FACT_HAS_SELECTABLE_TEXT;
 use crate::html::input_state::INPUT_FACT_SELECT_APPLIES;
 use crate::html::input_state::INPUT_FACT_SELECTION_APPLIES;
 use crate::html::input_state::INPUT_FACT_SELECTION_DIRECTION_APPLIES;
+use crate::page;
 use crate::stage::MainThread;
 
 #[derive(Trace)]
@@ -272,7 +274,7 @@ pub(crate) fn set_value_was_last_changed_by_user_edit(
         return;
     }
     core.set(TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT, value);
-    hooks::invalidate_style_after_validity_change(main_thread, text_control);
+    invalidate_after_validity_change(main_thread, text_control);
 }
 
 /// The relevant value of `text_control`.
@@ -346,7 +348,7 @@ pub(crate) fn set_user_validity(main_thread: &mut MainThread<'_>, text_control: 
         return;
     }
     core.set(TEXT_CONTROL_USER_VALIDITY, value);
-    hooks::invalidate_style_after_validity_change(main_thread, text_control);
+    invalidate_after_validity_change(main_thread, text_control);
 }
 
 /// What changing the relevant value of `text_control` does to its selection and its directionality.
@@ -476,7 +478,7 @@ pub(crate) fn selection_was_changed(main_thread: &mut MainThread<'_>, text_contr
         .has_style_flag(DOCUMENT_STYLE_EDITING_FOLLOWS_CARET)
     {
         let tasks = document_editing::did_change_selection(document);
-        hooks::queue_user_edit_tasks(main_thread, document, tasks);
+        page::queue_editing_tasks(document, tasks);
     }
 
     // NB: Layout may be stale here. The render state finds the text's box as it applies the repaint, so the change

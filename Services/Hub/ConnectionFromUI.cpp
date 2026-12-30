@@ -9,6 +9,8 @@
 #include <Hub/HubCalls.h>
 #include <Hub/HubRustFFI.h>
 #include <Hub/Proxies.h>
+#include <LibWebView/ExtensionIdle.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/GamepadManager.h>
@@ -32,21 +34,34 @@ ConnectionFromUI::ConnectionFromUI(FFI::Service const& service)
             on_done(reply.value().take_error(), reply.value().window_key());
         }));
     });
+    WebView::ExtensionTabs::set_ui_tab_successor_handler([this](u64 tab_id, Optional<u64> successor_id) {
+        send<Messages::HubClient::ViewSetTabSuccessor>(tab_id, successor_id);
+    });
+    WebView::ExtensionIdle::set_ui([this](auto on_done) { FFI::async_extension_idle_time(m_service, m_extension_requests.track(move(on_done))); });
+    WebView::ExtensionOmnibox::set_ui({
+        .set_default_suggestion = [this](u64 serial, String const& description) { send<Messages::HubClient::ExtensionDefaultSuggestionChanged>(serial, description); },
+        .show_suggestions = [this](u64 view_id, u64 serial, u64 query_id, auto suggestions) { send<Messages::HubClient::ExtensionSuggestionsChanged>(view_id, serial, query_id, move(suggestions)); },
+    });
     WebView::ExtensionPlaces::set_ui({
         .search_history = [this](auto const& search, auto on_done) { FFI::async_extension_history_search(m_service, search, m_extension_requests.track(move(on_done))); },
+        .add_history_visit = [this](auto const& visit, auto on_done) { FFI::async_extension_add_history_visit(m_service, visit, m_extension_requests.track(move(on_done))); },
+        .remove_history_entry = [this](auto const& url, auto on_done) { FFI::async_extension_remove_history_entry(m_service, url, m_extension_requests.track(move(on_done))); },
+        .clear_history = [this](auto on_done) { FFI::async_extension_clear_history(m_service, m_extension_requests.track(move(on_done))); },
         .read_bookmarks = [this](auto on_done) { FFI::async_extension_bookmarks_read(m_service, m_extension_requests.track(move(on_done))); },
-        .read_closed_tabs = [this](auto on_done) { FFI::async_extension_read_closed_tabs(m_service, m_extension_requests.track(move(on_done))); },
-        .restore_closed_tab = [this](auto closed_tab_id, auto on_done) { FFI::async_extension_restore_closed_tab(m_service, closed_tab_id, m_extension_requests.track([on_done = move(on_done)](IPC::ReplyOr<Messages::HubClient::ExtensionRestoreClosedTabResponse> reply) {
-                                                                             if (reply.is_error())
-                                                                                 return on_done("The closed tabs are not available"_string, 0);
-                                                                             on_done(reply.value().take_error(), reply.value().tab_id());
-                                                                         })); },
+        .edit_bookmarks = [this](auto const& edit, auto on_done) { FFI::async_extension_bookmarks_edit(m_service, edit, m_extension_requests.track(move(on_done))); },
+        .read_closed_sessions = [this](auto max_results, auto on_done) { FFI::async_extension_read_closed_sessions(m_service, max_results, m_extension_requests.track(move(on_done))); },
+        .forget_closed_session = [this](auto source_window_key, auto closed_session_id, auto is_window, auto on_done) { FFI::async_extension_forget_closed_session(m_service, source_window_key, closed_session_id, is_window, m_extension_requests.track(move(on_done))); },
+        .restore_closed_session = [this](auto closed_session_id, auto on_done) { FFI::async_extension_restore_closed_session(m_service, closed_session_id, m_extension_requests.track([on_done = move(on_done)](IPC::ReplyOr<Messages::HubClient::ExtensionRestoreClosedSessionResponse> reply) {
+                                                                                     if (reply.is_error())
+                                                                                         return on_done("The closed sessions are not available"_string, 0, {});
+                                                                                     on_done(reply.value().take_error(), reply.value().tab_id(), reply.value().window_key());
+                                                                                 })); },
     });
 
     // NB: The UI reads the gamepads.
     WebView::GamepadManager::the().set_source(make<GamepadSourceInUI>());
-    Application::settings().on_persist = [this](JsonValue const& settings) {
-        auto json = settings.serialized();
+    Application::settings().on_persist = [this] {
+        auto json = Application::settings().serialized();
         FFI::hub_settings_changed(&m_service, json.bytes());
     };
     Application::settings().on_private_host_settings_forgotten = [this] {
@@ -72,7 +87,10 @@ ConnectionFromUI::~ConnectionFromUI()
     auto& browser_process = Application::the().browser_process();
     browser_process.on_new_tab = nullptr;
     browser_process.on_new_window = nullptr;
+    WebView::ExtensionTabs::set_ui_tab_successor_handler({});
     WebView::ExtensionTabs::set_ui_window_request_handler({});
+    WebView::ExtensionIdle::set_ui({});
+    WebView::ExtensionOmnibox::set_ui({});
     WebView::ExtensionPlaces::set_ui({});
     m_extension_requests.cancel_all();
     s_the = nullptr;
@@ -83,8 +101,19 @@ ConnectionFromUI* ConnectionFromUI::the()
     return s_the;
 }
 
+// NB: The Hub can't go on without the UI, so it doesn't close the connection over a message that's too big to send.
+bool ConnectionFromUI::can_send(IPC::MessageBuffer const& message)
+{
+    if (!message.is_too_big_to_send())
+        return true;
+    warnln("Not sending message {} to the UI, as it's too big", message.header()->message_id);
+    return false;
+}
+
 void ConnectionFromUI::post(IPC::MessageBuffer message)
 {
+    if (!can_send(message))
+        return;
     auto attachments = IPC::release_raw_attachments(message.take_attachments());
     FFI::hub_post_event(&m_service, message.data().span(), attachments);
 }

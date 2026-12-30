@@ -185,10 +185,18 @@ NonnullRefPtr<Core::Promise<CacheSizes>> RequestControlClient::estimate_cache_si
     return promise;
 }
 
-NonnullRefPtr<Core::Promise<Empty>> RequestControlClient::clear_cache(UnixDateTime since)
+NonnullRefPtr<Core::Promise<Empty>> RequestControlClient::clear_cache(UnixDateTime since, AK::Duration timeout)
 {
     auto promise = Core::Promise<Empty>::construct();
-    async_remove_cache_entries_accessed_since(since, IPC::settling(promise));
+    auto did_clear = [promise](IPC::ReplyOr<bool> reply) {
+        if (reply.is_error())
+            promise->reject(IPC::error_from_reply_error(reply.error()));
+        else if (!reply.value())
+            promise->reject(Error::from_string_literal("Could not clear the HTTP disk cache"));
+        else
+            promise->resolve({});
+    };
+    async_remove_cache_entries_accessed_since(since, { move(did_clear), { .time_limit = timeout } });
     return promise;
 }
 
@@ -205,10 +213,10 @@ void RequestControlClient::disk_cache_size_changed(u64 size)
         on_disk_cache_size_changed(size);
 }
 
-NonnullRefPtr<Core::Promise<Empty>> RequestControlClient::designate_request_adopter(RequestTransferLeaseKey transfer_lease, int adopter_client_id)
+NonnullRefPtr<Core::Promise<Empty>> RequestControlClient::designate_request_adopter(RequestTransferLeaseKey transfer_lease, int adopter_client_id, BodyOnly body_only)
 {
     auto promise = Core::Promise<Empty>::construct();
-    async_designate_request_adopter(transfer_lease.source_client_id, transfer_lease.source_request_id, adopter_client_id, IPC::settling(promise));
+    async_designate_request_adopter(transfer_lease.source_client_id, transfer_lease.source_request_id, adopter_client_id, body_only == BodyOnly::Yes, IPC::settling(promise));
     return promise;
 }
 

@@ -11,11 +11,10 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::service_worker_global_scope_from_global_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::realm_data::realm_data;
@@ -63,14 +62,14 @@ pub(crate) struct ServiceWorkerRegistration {
     update_via_cache: Cell<ServiceWorkerUpdateViaCache>,
 
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-installing
-    installing: Cell<Option<Ref<ServiceWorker>>>,
+    installing: RecordedCell<Option<Ref<ServiceWorker>>>,
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-waiting
-    waiting: Cell<Option<Ref<ServiceWorker>>>,
+    waiting: RecordedCell<Option<Ref<ServiceWorker>>>,
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-active
-    active: Cell<Option<Ref<ServiceWorker>>>,
+    active: RecordedCell<Option<Ref<ServiceWorker>>>,
 
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-navigationpreload
-    navigation_preload: Cell<Option<Ref<NavigationPreloadManager>>>,
+    navigation_preload: RecordedCell<Option<Ref<NavigationPreloadManager>>>,
 }
 
 impl Wrappable for ServiceWorkerRegistration {
@@ -80,12 +79,6 @@ impl Wrappable for ServiceWorkerRegistration {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for ServiceWorkerRegistration {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -178,10 +171,7 @@ impl ServiceWorkerRegistration {
             return Ok(StoredPromise::create_rejected_with_exception(
                 vm,
                 self.realm,
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_utf8("The registration has no service worker to update"),
-                ),
+                Exception::dom("InvalidStateError", "The registration has no service worker to update"),
             )
             .load(cx));
         };
@@ -195,9 +185,9 @@ impl ServiceWorkerRegistration {
             return Ok(StoredPromise::create_rejected_with_exception(
                 vm,
                 self.realm,
-                Exception::Dom(
+                Exception::dom(
                     "InvalidStateError",
-                    Utf16String::from_utf8("An installing service worker cannot update its registration"),
+                    "An installing service worker cannot update its registration",
                 ),
             )
             .load(cx));
@@ -310,7 +300,7 @@ pub(crate) fn service_worker_update_found(vm: &Vm, registration_id: u64) {
 
     // 2. For each registrationObject of registrationObjects, fire an event on registrationObject named updatefound.
     for registration_object in objects.values().iter() {
-        let event = Event::create(registration_object.realm, "updatefound", false, false, false);
+        let event = Event::create("updatefound", false, false, false);
         event.core().set_is_trusted(true);
         registration_object.event_target.dispatch_event(event);
     }
@@ -349,10 +339,10 @@ pub(crate) fn get_the_service_worker_registration_object(
         id: registration.id,
         scope_url: UsvString::from_utf8(&registration.scope_url),
         update_via_cache: Cell::new(registration.update_via_cache),
-        installing: Cell::new(None),
-        waiting: Cell::new(None),
-        active: Cell::new(None),
-        navigation_preload: Cell::new(None),
+        installing: RecordedCell::new(None),
+        waiting: RecordedCell::new(None),
+        active: RecordedCell::new(None),
+        navigation_preload: RecordedCell::new(None),
     });
     registration_object.event_target.set_owner(registration_object);
     REGISTRATION_OBJECTS.with_borrow_mut(|objects| objects.add(vm, registration_object));

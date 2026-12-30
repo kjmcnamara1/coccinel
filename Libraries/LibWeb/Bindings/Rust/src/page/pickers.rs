@@ -14,14 +14,15 @@ use core::ptr::NonNull;
 use ak::{Span, Utf16FlyString, Utf16String};
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::dom::bindings as dom_bindings;
-use libweb_rust::dom::hooks::{InputPicker, SelectPickerItem, SelectPickerItemKind};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::pickers;
+use libweb_rust::page::{InputPicker, SelectPickerItem, SelectPickerItemKind};
 
-use super::state::{PageState, PageStateRef, document_of};
+use super::state::{PageState, PageStateRef};
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::world::on_main_thread;
+use crate::dom::document::{CppDocument, WeakCppDocument, document_of};
 
 unsafe extern "C" {
     /// Has the client show the items below the element, and answers where, in CSS pixels. The client answers with the
@@ -33,14 +34,17 @@ unsafe extern "C" {
         anchor: &mut [f64; 4],
     );
     fn web_page_client_close_select_dropdown(document: *mut c_void);
-    /// Has the client show the color picker with the color, as Color::from_bgra() takes it.
-    fn web_page_client_request_color_picker(input: *mut c_void, color: u32);
+    /// Has the client show the color picker with the color, as Color::from_bgra() takes it. The client answers with the
+    /// ID of the request.
+    fn web_page_client_request_color_picker(input: *mut c_void, request_id: u64, color: u32);
     fn web_page_client_request_date_picker(input: *mut c_void, input_type: usize, value: usize);
     fn web_page_client_request_file_picker(input: *mut c_void);
+    /// Has the client close the color, date, or file picker that shows.
+    fn web_page_client_withdraw_picker(document: *mut c_void);
 }
 
 enum Picker {
-    Color { value_before: Utf16String },
+    Color { request_id: u64, value_before: Utf16String },
     Date { input_type: Utf16FlyString },
     File,
     Select,
@@ -49,6 +53,8 @@ enum Picker {
 struct ShownPicker {
     picker: Picker,
     target: WeakCppCell,
+    /// The document that the target was in when it opened the picker.
+    document: WeakCppDocument,
 }
 
 impl ShownPicker {
@@ -57,28 +63,26 @@ impl ShownPicker {
         // SAFETY: The target is an element.
         unsafe { DomNode::from_ptr(target.as_ptr()) }
     }
-}
 
-/// An item of the drop-down box that shows, which tests ask for.
-struct SelectItem {
-    kind: SelectPickerItemKind,
-    /// Whether the option is selected, or the suggestion highlighted.
-    selected: bool,
-    disabled: bool,
-    id: u32,
-    label: Utf16String,
-    value: Utf16String,
+    /// The document that the target is in, or where the target is gone, the one that it opened the picker in.
+    fn document(&self, vm: &Vm) -> Option<CppDocument> {
+        self.target()
+            .map(|target| document_of(vm, target.cell()))
+            .or_else(|| self.document.get())
+    }
 }
 
 #[derive(Default, Trace)]
 pub(super) struct Pickers {
     #[gc(untraced = "the reference to the target is weak")]
     shown: RefCell<Option<ShownPicker>>,
+    /// The items of the drop-down box that shows, which tests ask for.
     #[gc(untraced = "it holds no GC cells")]
-    select_items: RefCell<Vec<SelectItem>>,
+    select_items: RefCell<Vec<SelectPickerItem>>,
     /// Where the last drop-down box was asked for, in CSS pixels.
     select_anchor: Cell<[f64; 4]>,
     select_request_id: Cell<u64>,
+    color_picker_request_id: Cell<u64>,
 }
 
 impl Pickers {
@@ -92,9 +96,14 @@ impl Pickers {
     }
 
     fn set_shown(&self, vm: &Vm, picker: Picker, target: DomNode) {
+        let document = document_of(vm, target.cell()).downgrade(vm);
         // SAFETY: The element is live.
         let target = WeakCppCell::new(vm, &unsafe { CppCell::from_raw(target.as_ptr()) });
-        self.shown.replace(Some(ShownPicker { picker, target }));
+        self.shown.replace(Some(ShownPicker {
+            picker,
+            target,
+            document,
+        }));
     }
 
     /// Notes that the drop-down box closed, and answers its element, if that is still there.
@@ -105,7 +114,46 @@ impl Pickers {
 }
 
 impl PageState {
+    /// Closes the color, date, or file picker that shows, without an answer.
+    fn withdraw_picker(&self, vm: &Vm, document: &CppDocument) {
+        // The client's answer then finds no picker, and runs no script.
+        if let Some(input) = self.pickers.shown.take().and_then(|shown| shown.target()) {
+            pickers::picker_withdrawn(on_main_thread(vm), input.cell());
+        }
+        // SAFETY: The document is live.
+        unsafe { web_page_client_withdraw_picker(document.as_ptr()) };
+    }
+
+    /// Closes the picker that shows, whichever it is, without an answer.
+    fn close_shown_picker(&self, vm: &Vm, document: &CppDocument) {
+        if self.pickers.shows_select() {
+            self.select_dropdown_closed(vm, self.select_dropdown_request_id(), None);
+            // SAFETY: The document is live.
+            unsafe { web_page_client_close_select_dropdown(document.as_ptr()) };
+        } else {
+            self.withdraw_picker(vm, document);
+        }
+    }
+
+    /// Closes the picker that shows, if its document is no longer fully active. That document may be destroyed only some
+    /// time after its frame was removed, and until then, its picker must not block another one.
+    fn close_picker_of_inactive_document(&self, vm: &Vm, document: &CppDocument) {
+        let is_inactive = self.pickers.shown.borrow().as_ref().is_some_and(|shown| {
+            // The options in a drop-down box are of no use without its element.
+            if matches!(shown.picker, Picker::Select) && shown.target().is_none() {
+                return true;
+            }
+            shown
+                .document(vm)
+                .is_none_or(|document_of_picker| !document_of_picker.is_fully_active())
+        });
+        if is_inactive {
+            self.close_shown_picker(vm, document);
+        }
+    }
+
     fn show_picker(&self, vm: &Vm, input: DomNode, picker: InputPicker) -> bool {
+        self.close_picker_of_inactive_document(vm, &document_of(vm, input.cell()));
         // NB: Where another picker is showing, no picker opens for this input.
         if self.pickers.shown.borrow().is_some() {
             return self.pickers.shows_for(input);
@@ -119,8 +167,19 @@ impl PageState {
             }
             InputPicker::Color => {
                 let value_before = dom_bindings::input_value(cx, input.cell());
-                self.pickers.set_shown(vm, Picker::Color { value_before }, input);
-                unsafe { web_page_client_request_color_picker(input.as_ptr(), pickers::color(cx, input.cell())) };
+                // A color picked in a picker that has since closed must not reach the next input.
+                let request_id = self.pickers.color_picker_request_id.get() + 1;
+                self.pickers.color_picker_request_id.set(request_id);
+                self.pickers.set_shown(
+                    vm,
+                    Picker::Color {
+                        request_id,
+                        value_before,
+                    },
+                    input,
+                );
+                let color = pickers::color(cx, input.cell());
+                unsafe { web_page_client_request_color_picker(input.as_ptr(), request_id, color) };
             }
             InputPicker::Date => {
                 let input_type = pickers::type_keyword(cx, input.cell());
@@ -133,23 +192,9 @@ impl PageState {
         true
     }
 
-    fn request_select_dropdown(
-        &self,
-        vm: &Vm,
-        element: DomNode,
-        picker_items: Span<'_, SelectPickerItem>,
-        items: Vec<SelectItem>,
-    ) -> bool {
+    fn request_select_dropdown(&self, vm: &Vm, element: DomNode, items: Vec<SelectPickerItem>) -> bool {
+        self.close_picker_of_inactive_document(vm, &document_of(vm, element.cell()));
         let pickers = &self.pickers;
-        // A picker left pending by a select that's gone, or by one in a document that's no longer fully active, blocks
-        // nothing: That select can't take the choice.
-        if pickers.shows_select() {
-            let target = pickers.shown.borrow().as_ref().and_then(ShownPicker::target);
-            if target.is_none_or(|target| !document_of(vm, target.cell()).is_fully_active()) {
-                pickers.take_select();
-            }
-        }
-
         // The select whose picker shows sends its options again when they change.
         let updates_the_picker = pickers.shows_select() && pickers.shows_for(element);
         if !updates_the_picker && pickers.shown.borrow().is_some() {
@@ -163,10 +208,12 @@ impl PageState {
             pickers.select_request_id.get()
         };
         pickers.set_shown(vm, Picker::Select, element);
-        pickers.select_items.replace(items);
         let mut anchor = [0.0; 4];
-        // SAFETY: The element is live, and C++ takes its own references to the strings before it calls the client.
-        unsafe { web_page_client_request_select_dropdown(element.as_ptr(), picker_items, request_id, &mut anchor) };
+        // SAFETY: The element is live, and the items live for the call.
+        unsafe {
+            web_page_client_request_select_dropdown(element.as_ptr(), Span::new(&items), request_id, &mut anchor);
+        };
+        pickers.select_items.replace(items);
         pickers.select_anchor.set(anchor);
         true
     }
@@ -208,7 +255,7 @@ impl PageState {
         &self,
         kind: SelectPickerItemKind,
         separator: &str,
-        describe: impl Fn(&SelectItem, &mut Vec<u16>),
+        describe: impl Fn(&SelectPickerItem, &mut Vec<u16>),
     ) -> Utf16String {
         let mut text = Vec::new();
         let items = self.pickers.select_items.borrow();
@@ -245,39 +292,38 @@ impl PageState {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_show_picker(input: &NodeCell, picker: InputPicker) -> bool {
+pub(super) fn show_picker(input: &NodeCell, picker: InputPicker) -> bool {
     let vm = Vm::of_this_thread();
     PageState::of_document(&document_of(vm, input)).show_picker(vm, input.into(), picker)
 }
 
-/// # Safety
-///
-/// The items must hold strings, which pass to Rust.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_page_request_select_dropdown(
-    element: &NodeCell,
-    picker_items: Span<'_, SelectPickerItem>,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let owned = |string| unsafe { Utf16String::from_raw_owned(string) };
-    let items = picker_items.as_slice().iter().map(|item| SelectItem {
-        kind: item.kind,
-        selected: item.selected,
-        disabled: item.disabled,
-        id: item.id,
-        label: owned(item.label),
-        value: owned(item.value),
-    });
-    let items = items.collect();
+pub(super) fn close_input_picker(input: &NodeCell, even_a_file_picker: bool) {
+    let vm = Vm::of_this_thread();
+    let document = document_of(vm, input);
+    let page = PageState::of_document(&document);
+    let closes = page
+        .pickers
+        .shown
+        .borrow()
+        .as_ref()
+        .is_some_and(|shown| match shown.picker {
+            Picker::Color { .. } | Picker::Date { .. } => true,
+            Picker::File => even_a_file_picker,
+            Picker::Select => false,
+        });
+    if closes && page.pickers.shows_for(input.into()) {
+        page.withdraw_picker(vm, &document);
+    }
+}
+
+pub(super) fn request_select_dropdown(element: &NodeCell, items: Vec<SelectPickerItem>) -> bool {
     let vm = Vm::of_this_thread();
     let document = document_of(vm, element);
     document.navigable().is_some()
-        && PageState::of_document(&document).request_select_dropdown(vm, element.into(), picker_items, items)
+        && PageState::of_document(&document).request_select_dropdown(vm, element.into(), items)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_close_select_dropdown(element: &NodeCell) {
+pub(super) fn close_select_dropdown(element: &NodeCell) {
     let document = document_of(Vm::of_this_thread(), element);
     let pickers = &PageState::of_document(&document).pickers;
     if pickers.shows_select() && pickers.shows_for(element.into()) {
@@ -287,21 +333,20 @@ pub extern "C" fn web_page_close_select_dropdown(element: &NodeCell) {
     }
 }
 
-/// The document is destroyed, and with it the element that a drop-down box may show for.
+/// The document is destroyed, and with it the element that a picker may show for.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_page_close_select_dropdown_of_destroyed_document(document: &NodeCell) {
+pub extern "C" fn web_page_close_picker_of_destroyed_document(document: &NodeCell) {
     let vm = Vm::of_this_thread();
     let document = document_of(vm, document);
     let page = PageState::of_document(&document);
-    if !page.pickers.shows_select() {
+    let document_of_picker = match &*page.pickers.shown.borrow() {
+        Some(shown) => shown.document(vm),
+        None => return,
+    };
+    if document_of_picker.is_some_and(|document| !document.has_been_destroyed()) {
         return;
     }
-    let target = page.pickers.shown.borrow().as_ref().and_then(ShownPicker::target);
-    if target.is_none_or(|target| document_of(vm, target.cell()).has_been_destroyed()) {
-        page.select_dropdown_closed(vm, page.select_dropdown_request_id(), None);
-        // SAFETY: The document is live.
-        unsafe { web_page_client_close_select_dropdown(document.as_ptr()) };
-    }
+    page.close_shown_picker(vm, &document);
 }
 
 #[unsafe(no_mangle)]
@@ -315,13 +360,21 @@ pub extern "C" fn web_page_select_dropdown_closed(page: PageStateRef, request_id
 ///
 /// `color` must refer to the raw word of a string, which passes to Rust.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_page_color_picker_update(page: PageStateRef, color: Option<&usize>, closed: bool) {
+pub unsafe extern "C" fn web_page_color_picker_update(
+    page: PageStateRef,
+    request_id: u64,
+    color: Option<&usize>,
+    closed: bool,
+) {
     // SAFETY: Guaranteed by the caller.
     let color = color.map(|color| unsafe { Utf16String::from_raw_owned(*color) });
     let shown = &page.pickers.shown;
     let (target, value_before) = match &*shown.borrow() {
         Some(picker) => match &picker.picker {
-            Picker::Color { value_before } => (picker.target(), value_before.clone()),
+            Picker::Color {
+                request_id: id,
+                value_before,
+            } if *id == request_id => (picker.target(), value_before.clone()),
             _ => return,
         },
         None => return,

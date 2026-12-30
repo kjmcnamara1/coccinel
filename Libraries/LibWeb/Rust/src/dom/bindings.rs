@@ -10,9 +10,16 @@
 //! starts of their cells.
 
 use core::ffi::c_void;
+use core::ops::Range;
 use core::ptr::NonNull;
+use std::rc::Rc;
 
 use ak::Utf16FlyString;
+use libgc_api::ForeignCellRoot;
+use liburl_rust::Url;
+use liburl_rust::origin::Origin;
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
+use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::adopt::adopt;
 use super::attr::GetOrRemove;
@@ -54,24 +61,28 @@ pub use super::collection::CollectionFilter;
 pub use super::collection::CollectionNames;
 pub use super::collection::CollectionScope;
 use super::collection::cached_collection;
-pub use super::collection::{ChildCollection, CollectionRecipe};
+pub use super::collection::{ChildCollection, CollectionCell, CollectionRecipe};
 pub use super::collection::{elements_by_name_recipe, elements_by_tag_name_ns_recipe};
 pub use super::dispatch::EVENT_INIT_BUBBLES;
 pub use super::dispatch::EVENT_TYPES_CONSIDERED_FOR_EVENT_TIMING;
-pub use super::dispatch::EventHooks;
 pub use super::dispatch::EventTimingEntry;
 pub use super::dispatch::PlatformInputEvent;
 pub use super::dispatch::PlatformKeyboardEvent;
 pub use super::dispatch::UserInputEventType;
 use super::dispatch::event_composed_path as dispatch_event_composed_path;
-pub use super::dispatch::register_event_hooks;
 use super::dispatch::retarget;
 use super::dispatch::retarget_node;
+pub use super::dispatch::{EventHooks, MouseEventFacts};
 use super::document as document_steps;
 pub use super::document::CreateElementError;
 pub use super::document::ImportNodeError;
 use super::element;
 pub use super::element::CustomElementState;
+pub use super::element::{
+    note_intersection_observer_root, registered_intersection_observers, registered_resize_observers,
+    set_registered_intersection_observers, set_registered_resize_observers,
+};
+use super::element_factory;
 use super::element_factory::create_element_in_html_namespace;
 use super::element_factory::with_qualified_name;
 pub use super::element_interface::valid_local_names_for_given_html_element_interface;
@@ -80,10 +91,15 @@ pub use super::event::EventCell;
 use super::event::EventCore;
 pub use super::event::EventRef;
 use super::event_handlers::erase_all_event_listeners_and_handlers;
+pub use super::event_listeners::EventListenerRef;
 pub use super::event_listeners::ListenerCallback;
+use super::event_listeners::append_event_listener as append_event_listener_to_list;
 use super::event_listeners::callback_object_identity;
 use super::event_listeners::contains_matching_event_listener;
 use super::event_listeners::default_passive_value_of_type;
+use super::event_listeners::event_listener_at as event_listener_in_list;
+use super::event_listeners::has_event_listener_of_type_in;
+use super::event_listeners::remove_an_event_listener as remove_an_event_listener_from_list;
 use super::event_listeners::remove_matching_event_listener;
 use super::event_target::EVENT_TARGET_IS_WINDOW;
 pub use super::event_target::EventTargetCell;
@@ -91,8 +107,8 @@ use super::event_target::EventTargetRef;
 use super::fullscreen;
 use super::hooks;
 pub use super::hooks::HookException;
-pub use super::hooks::TokenListAttribute;
 use super::id_map::get_an_element_by_id;
+use super::insert;
 use super::insert::parser_insert;
 use super::insert::with_nodes_to_insert;
 pub use super::move_node::MoveValidity;
@@ -105,8 +121,11 @@ use super::node_core::DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P;
 use super::node_core::DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_core::DOCUMENT_OPEN_WRITE_LIMIT_REACHED;
+use super::node_core::DocumentCell;
+use super::node_core::DocumentLoadTimingInfo;
 use super::node_core::DocumentLoadingFlag;
 use super::node_core::DocumentReadyState;
+use super::node_core::DocumentUnloadTimingInfo;
 use super::node_core::NodeType;
 use super::node_interface::node_name as node_interface_node_name;
 use super::node_interface::node_value as node_interface_node_value;
@@ -137,6 +156,7 @@ use super::prefix::ElementPrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::WrappablePrefix;
 use super::prefix::prefix_of;
+use super::promise::PromiseRef;
 use super::qualified_name::ValidationContext;
 use super::qualified_name::XML_NAMESPACE;
 use super::qualified_name::ensure as ensure_qualified_name;
@@ -203,15 +223,18 @@ use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree::shadow_including_inclusive_descendants;
 pub use super::xml_serialization::XmlSerializationException;
 use super::xml_serialization::serialize_to_string as xml_serialization_serialize_to_string;
+use crate::css::state_invalidation::invalidate_after_validity_change;
+pub use crate::dom::hooks::MediaStep;
 pub use crate::dom::trace::InterfaceObjectRef;
 use crate::html::accessibility_testing;
-use crate::html::accessible_name::{self, ShouldComputeRole};
+use crate::html::accessible_name;
 use crate::html::all_collection;
 use crate::html::aria_attributes;
 use crate::html::aria_role;
 use crate::html::attr_associated;
 pub use crate::html::attr_associated::{ReflectedElementAttribute, ReflectedElementsAttribute, ReflectedTarget};
 use crate::html::autocomplete as html_autocomplete;
+use crate::html::browsing_context::{self, BrowsingContextRef};
 use crate::html::button;
 pub use crate::html::close_watcher::CloseWatcherException;
 pub use crate::html::close_watcher::CloseWatcherId;
@@ -220,7 +243,6 @@ pub use crate::html::close_watcher::CloseWatcherScriptOps;
 pub use crate::html::close_watcher::close_for_script as close_watcher_close;
 pub use crate::html::close_watcher::destroy_for_script as close_watcher_destroy;
 pub use crate::html::close_watcher::establish_for_script as close_watcher_establish;
-pub use crate::html::close_watcher::register_close_watcher_script_ops;
 pub use crate::html::close_watcher::request_to_close_for_script as close_watcher_request_close;
 use crate::html::constraint_validation;
 pub use crate::html::constraint_validation::{
@@ -233,14 +255,15 @@ use crate::html::custom_element_algorithms;
 pub use crate::html::custom_element_algorithms::AutonomousCustomElementError;
 use crate::html::custom_element_reactions;
 use crate::html::custom_element_registry;
+use crate::html::custom_element_registry::CustomElementDefinition;
+use crate::html::custom_element_registry::CustomElementRegistry;
 pub use crate::html::custom_element_registry::InitializeError;
-use crate::html::custom_element_registry::RawCustomElementDefinition;
-use crate::html::custom_element_registry::RawCustomElementRegistry;
+use crate::html::declarative_refresh;
 use crate::html::dialog;
 pub use crate::html::dialog::DialogException;
+use crate::html::document_activation;
 use crate::html::file_input;
 pub use crate::html::file_input::FileListOps;
-pub use crate::html::file_input::register_file_list_ops;
 use crate::html::focus as html_focus;
 use crate::html::form;
 pub use crate::html::form::RequestSubmitError;
@@ -251,8 +274,8 @@ pub use crate::html::form_submission::EntryList;
 pub use crate::html::form_submission::EntryListOps;
 pub use crate::html::form_submission::EntryListSerialization;
 pub use crate::html::form_submission::FormDataError;
-pub use crate::html::form_submission::register_entry_list_ops;
 use crate::html::fragment_fast_path;
+use crate::html::fragment_scrolling;
 use crate::html::gauges;
 pub use crate::html::html_canvas_element::{CanvasContextMode, CanvasPresentation};
 use crate::html::html_element;
@@ -265,7 +288,9 @@ use crate::html::html_or_svg_element;
 use crate::html::html_text_area_element;
 use crate::html::html_track_element;
 pub use crate::html::html_track_element::TrackElementAttribute;
+pub use crate::html::html_video_element::VideoFrameCallbackMetadata;
 use crate::html::hyperlink;
+use crate::html::iframe;
 use crate::html::image_button;
 use crate::html::inner_text;
 pub use crate::html::inner_text::OuterTextException;
@@ -278,11 +303,19 @@ pub use crate::html::key_input::InputType;
 pub use crate::html::key_input::TargetRange;
 pub use crate::html::key_input::produces_keypress;
 use crate::html::label;
+use crate::html::lazy_loading_element;
 use crate::html::legend;
 use crate::html::marquee;
-pub use crate::html::media::{HAVE_ENOUGH_DATA, MediaException};
+pub use crate::html::media::{HAVE_ENOUGH_DATA, HAVE_NOTHING, MediaException, MediaProviderKind, MediaStreamPlayback};
+pub use crate::html::media_data::{
+    MEDIA_ERR_SRC_NOT_SUPPORTED, MediaElementOps, MediaSourceFailureSteps, RemoteFetchData, TimeMarchesOnReason,
+};
 use crate::html::named_properties;
-use crate::html::navigable::{self as html_navigable, NavigableRef, NavigateParams, SecurityError};
+use crate::html::navigable::{
+    self as html_navigable, ActivateTab, LocalNavigableRef, NavigableRef, NavigateParams, OngoingNavigation,
+    SecurityError, WindowType,
+};
+use crate::html::navigable_container::node_navigable;
 use crate::html::option;
 pub use crate::html::option::OptionMember;
 use crate::html::options_collection;
@@ -297,11 +330,13 @@ pub use crate::html::popover::PopoverException;
 use crate::html::radio_button_group;
 use crate::html::radio_node_list;
 use crate::html::reflected_token_lists;
+pub use crate::html::reflected_token_lists::TokenListAttribute;
 use crate::html::sanitizer_configuration::SanitizerConfiguration;
 use crate::html::script;
 use crate::html::select;
 use crate::html::select_rendering;
 pub use crate::html::select_rendering::ShowPickerException;
+use crate::html::session_history_entry::SessionHistoryEntry;
 use crate::html::table;
 pub use crate::html::table::TableException;
 use crate::html::template;
@@ -309,6 +344,7 @@ use crate::html::text_control;
 pub use crate::html::text_control::SelectionMode;
 use crate::html::the_end;
 use crate::html::title;
+use crate::html::web_view_hints::WebViewHints;
 use crate::stage::MainThread;
 pub use crate::stage::OnMainThread;
 use crate::svg::reflected_objects;
@@ -361,7 +397,7 @@ pub fn event_target_of_node(node: &NodeCell) -> &EventTargetCell {
     unsafe { &*core::ptr::from_ref(node).cast() }
 }
 
-/// Dispatches `event`, which triggers no activation, to `target`, and answers false if its canceled flag is set.
+/// Dispatches `event` to `target`, and answers false if its canceled flag is set.
 /// https://dom.spec.whatwg.org/#concept-event-dispatch
 ///
 /// Runs script.
@@ -369,6 +405,29 @@ pub fn dispatch_event(cx: impl OnMainThread, event: &EventCell, target: &EventTa
     let mut main_thread = main_thread(cx);
     let event = EventRef::from_cell(event, &main_thread);
     super::dispatch::dispatch_event_at(&mut main_thread, event, event_target(cx, target)).not_canceled
+}
+
+/// Dispatches `event` to `target`, and returns the legacyOutputDidListenersThrowFlag.
+/// https://dom.spec.whatwg.org/#concept-event-dispatch
+///
+/// Runs script.
+pub fn dispatch_event_with_legacy_output_did_listeners_throw_flag(
+    cx: impl OnMainThread,
+    event: &EventCell,
+    target: &EventTargetCell,
+) -> bool {
+    let mut main_thread = main_thread(cx);
+    let event = EventRef::from_cell(event, &main_thread);
+    let target = event_target(cx, target);
+    let mut legacy_output_did_listeners_throw = false;
+    super::dispatch::dispatch_event(
+        &mut main_thread,
+        event,
+        target,
+        target,
+        &mut legacy_output_did_listeners_throw,
+    );
+    legacy_output_did_listeners_throw
 }
 
 /// Whether a target on the path `event`, which is not being dispatched, would take from the node `target` has a listener
@@ -456,7 +515,7 @@ pub unsafe fn node_class_id_of_wrappable(wrappable: NonNull<c_void>) -> NodeClas
 pub unsafe fn element_of_wrappable_is_custom(wrappable: NonNull<c_void>) -> bool {
     // SAFETY: Guaranteed by the caller.
     let element = unsafe { prefix_of::<ElementPrefix, _>(wrappable.as_ptr()) };
-    element.custom_element_state.get() == CUSTOM_ELEMENT_STATE_CUSTOM
+    element.core.custom_element_state() == CUSTOM_ELEMENT_STATE_CUSTOM
 }
 
 /// Whether the C++ object that a wrapper wraps is an event target.
@@ -473,6 +532,11 @@ pub unsafe fn wrappable_is_event_target(wrappable: NonNull<c_void>) -> bool {
     prefix.class_id().is_a(NodeClassId::Node) || unsafe { prefix.is_event_target_that_is_no_node() }
 }
 
+#[inline(always)]
+pub fn event_target_as_node(cx: impl OnMainThread, this: &EventTargetCell) -> Option<NodeRef> {
+    event_target(cx, this).as_node()
+}
+
 /// Whether the event target is a node.
 #[inline(always)]
 pub fn event_target_is_node(cx: impl OnMainThread, this: &EventTargetCell) -> bool {
@@ -480,24 +544,24 @@ pub fn event_target_is_node(cx: impl OnMainThread, this: &EventTargetCell) -> bo
     target.as_node().is_some()
 }
 
-/// The Window object that the C++ object a wrapper wraps is, as an event target, if it is one.
+/// The event target that the C++ object a wrapper wraps is, if it is one that has any of the EVENT_TARGET_* flags.
 ///
 /// # Safety
 ///
 /// `wrappable` must be the start of a live Bindings::Wrappable, such as the cell in the wrappable slot of a platform
 /// object.
 #[inline(always)]
-pub unsafe fn wrappable_as_window(
+pub unsafe fn wrappable_as_event_target_with_flag(
     cx: impl OnMainThread,
     wrappable: NonNull<c_void>,
+    flags: u8,
 ) -> Option<NonNull<EventTargetCell>> {
-    // NB: A Window is an event target whose cell starts where the Window's does, as EventTarget is its primary base
-    //     class, and which has the EVENT_TARGET_IS_WINDOW flag from its construction on.
     // SAFETY: Guaranteed by the caller.
-    let is_window = unsafe {
-        wrappable_is_event_target(wrappable) && event_target_is_window(cx, wrappable.cast::<EventTargetCell>().as_ref())
+    let has_flag = unsafe {
+        wrappable_is_event_target(wrappable)
+            && event_target_has_flag(cx, wrappable.cast::<EventTargetCell>().as_ref(), flags)
     };
-    is_window.then_some(wrappable.cast())
+    has_flag.then_some(wrappable.cast())
 }
 
 /// Whether the event target is a Window object.
@@ -513,11 +577,11 @@ pub fn relevant_window(cx: impl OnMainThread, this: &EventTargetCell) -> Option<
     Some(NonNull::from(window.cell()))
 }
 
-/// Whether the event target's core has the flag, one of the EVENT_TARGET_* flags.
+/// Whether the event target's core has any of the flags, which are EVENT_TARGET_* flags.
 #[inline(always)]
-pub fn event_target_has_flag(cx: impl OnMainThread, this: &EventTargetCell, flag: u8) -> bool {
+pub fn event_target_has_flag(cx: impl OnMainThread, this: &EventTargetCell, flags: u8) -> bool {
     let target = event_target(cx, this);
-    target.core().flags() & flag != 0
+    target.core().flags() & flags != 0
 }
 
 /// Steps 4 and 5 of adding an event listener whose type is `event_type`, whose callback is the JS object `callback`,
@@ -549,20 +613,48 @@ pub unsafe fn event_listener_to_append(
     Some(passive.unwrap_or_else(|| default_passive_value_of_type(type_raw, target)))
 }
 
+/// Appends the listener, which the event target's event listener list has no match for.
+/// https://dom.spec.whatwg.org/#add-an-event-listener
+#[inline(always)]
+pub fn append_event_listener(cx: impl OnMainThread, this: &EventTargetCell, listener: EventListenerRef) {
+    append_event_listener_to_list(&mut main_thread(cx), event_target(cx, this), listener);
+}
+
+/// Whether the event target's event listener list has a listener of the type.
+pub fn has_event_listener(cx: impl OnMainThread, this: &EventTargetCell, event_type: &ak::Utf16FlyString) -> bool {
+    has_event_listener_of_type_in(event_target(cx, this), &[event_type.raw_identity()])
+}
+
+/// Whether the event target's event listener list is not empty.
+pub fn has_event_listeners(cx: impl OnMainThread, this: &EventTargetCell) -> bool {
+    let target = event_target(cx, this);
+    target.core().capture_listener_types() | target.core().bubble_listener_types() != 0
+}
+
+/// https://dom.spec.whatwg.org/#remove-an-event-listener
+pub fn remove_an_event_listener(cx: impl OnMainThread, this: &EventTargetCell, listener: EventListenerRef) {
+    remove_an_event_listener_from_list(&mut main_thread(cx), event_target(cx, this), listener);
+}
+
+/// The listener at `index` in the event listener list of the event target, which has more than `index` listeners.
+pub fn event_listener_at(cx: impl OnMainThread, this: &EventTargetCell, index: usize) -> EventListenerRef {
+    event_listener_in_list(event_target(cx, this), index)
+}
+
 /// Step 2 of the removeEventListener() steps: if the event target's event listener list contains an event listener
-/// whose type is `event_type`, whose callback is the JS object `callback`, or null, and whose capture is `capture`,
-/// then removes an event listener with the target and that event listener.
+/// whose type is `event_type`, whose callback is the JS object `callback`, and whose capture is `capture`, then removes
+/// an event listener with the target and that event listener.
 /// https://dom.spec.whatwg.org/#dom-eventtarget-removeeventlistener
 ///
 /// # Safety
 ///
-/// `callback`, where it is not none, must be a live callback object.
+/// `callback` must be a live callback object.
 #[inline(always)]
 pub unsafe fn remove_event_listener(
     cx: impl OnMainThread,
     this: &EventTargetCell,
     event_type: &ak::Utf16FlyString,
-    callback: Option<NonNull<c_void>>,
+    callback: NonNull<c_void>,
     capture: bool,
 ) {
     let mut main_thread = main_thread(cx);
@@ -571,7 +663,7 @@ pub unsafe fn remove_event_listener(
         &mut main_thread,
         target,
         event_type.raw_identity(),
-        callback.map(callback_object_identity),
+        callback_object_identity(callback),
         capture,
     );
 }
@@ -943,6 +1035,56 @@ pub fn encoding_parse_and_serialize_url(
     node(cx, this).document_object().encoding_parse_and_serialize_url(url)
 }
 
+/// https://wicg.github.io/scroll-to-text-fragment/#document-policy-integration
+pub fn force_load_at_top(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    the_end::force_load_at_top(node(cx, document))
+}
+
+/// Sets the pending text directives of `document` to the result of parsing `fragment_directive`.
+pub fn set_pending_text_directives(cx: impl OnMainThread, document: &NodeCell, fragment_directive: &[u8]) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::set_pending_text_directives(&mut main_thread, document, fragment_directive);
+}
+
+/// https://wicg.github.io/scroll-to-text-fragment/#check-if-a-text-directive-can-be-scrolled
+pub fn check_if_a_text_directive_can_be_scrolled(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    initiator_origin: Option<&liburl_rust::origin::Origin>,
+    user_involvement: Option<html_navigable::UserNavigationInvolvement>,
+) -> bool {
+    let (_, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::check_if_a_text_directive_can_be_scrolled(document, initiator_origin, user_involvement)
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#try-to-scroll-to-the-fragment
+pub fn try_to_scroll_to_the_fragment(cx: impl OnMainThread, document: &NodeCell, allow_text_directive_scroll: bool) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::try_to_scroll_to_the_fragment(&mut main_thread, document, allow_text_directive_scroll);
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
+pub fn scroll_to_the_fragment(cx: impl OnMainThread, document: &NodeCell, allow_text_directive_scroll: bool) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::scroll_to_the_fragment(&mut main_thread, document, allow_text_directive_scroll);
+}
+
+pub fn has_text_fragment_ranges(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    fragment_scrolling::has_text_fragment_ranges(node(cx, document))
+}
+
+/// https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
+pub fn clear_pending_text_directives(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::clear_pending_text_directives(&mut main_thread, document);
+}
+
+/// https://wicg.github.io/scroll-to-text-fragment/#indicating-the-text-match
+pub fn dismiss_text_fragment_indication(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::dismiss_text_fragment_indication(&mut main_thread, document);
+}
+
 /// https://html.spec.whatwg.org/multipage/semantics.html#dom-base-href
 pub fn base_element_href(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
@@ -1096,7 +1238,7 @@ pub fn set_custom_validity_error_message(cx: impl OnMainThread, this: &NodeCell,
 
 pub fn invalidate_style_after_validity_change(cx: impl OnMainThread, this: &NodeCell) {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
-    hooks::invalidate_style_after_validity_change(&mut main_thread, element);
+    invalidate_after_validity_change(&mut main_thread, element);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-setcustomvalidity
@@ -1378,6 +1520,12 @@ pub fn text_area_text_length(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     html_text_area_element::text_length(text_area)
 }
 
+/// https://html.spec.whatwg.org/multipage/webappapis.html#concept-n-noscript
+pub fn is_scripting_disabled(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    let (mut main_thread, node) = main_thread_and_node(cx, this);
+    hooks::scripting_is_disabled(&mut main_thread, node)
+}
+
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fae-form
 #[inline(always)]
 pub fn form_associated_element_form(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef> {
@@ -1546,7 +1694,7 @@ pub fn computed_role(cx: impl OnMainThread, this: &NodeCell) -> Option<&'static 
 /// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
 pub fn accessible_name(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     let (mut main_thread, node) = main_thread_and_node(cx, this);
-    accessible_name::accessible_name(&mut main_thread, node, ShouldComputeRole::Yes).0
+    accessible_name::accessible_name(&mut main_thread, node).0
 }
 
 /// The aria-level of the element `this` or its default semantics for it, as it serializes: its integer value, or the
@@ -1927,6 +2075,18 @@ pub fn collection_length(cx: impl OnMainThread, collection: &Collection) -> u32 
     collection::length(&mut main_thread, collection)
 }
 
+/// The first of the indices at which the collection has the node, if there is one.
+pub fn collection_index_of(
+    cx: impl OnMainThread,
+    collection: &Collection,
+    node: &NodeCell,
+    indices: Range<u32>,
+) -> Option<u32> {
+    let mut main_thread = main_thread(cx);
+    let node = NodeRef::from_cell(node, &main_thread);
+    collection::index_of(&mut main_thread, collection, node, indices)
+}
+
 /// https://dom.spec.whatwg.org/#dom-htmlcollection-item
 /// https://dom.spec.whatwg.org/#dom-nodelist-item
 #[inline(always)]
@@ -2036,6 +2196,32 @@ pub fn document_cancel_parser_completion_for_open(_cx: impl OnMainThread, this: 
     the_end::discard_speculative_preloads(this);
 }
 
+pub fn document_abort_pending_navigation_parser_for_open(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    crate::dom::document::abort_pending_navigation_parser_for_open(&mut main_thread, document);
+}
+
+/// Lets `this`, a document that says nothing about color schemes, be light or dark.
+pub fn document_support_light_and_dark_color_schemes(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    let schemes = vec![ak::fly_string!("light"), ak::fly_string!("dark")];
+    crate::css::style::document_style::set_supported_color_schemes(&mut main_thread, document, Some(schemes), false);
+}
+
+/// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
+pub fn document_set_ready_for_post_load_tasks(cx: impl OnMainThread, this: &NodeCell, ready: bool) {
+    crate::dom::document::set_ready_for_post_load_tasks(node(cx, this), ready);
+}
+
+pub fn document_reset_load_completion_for_open(cx: impl OnMainThread, this: &NodeCell) {
+    crate::dom::document::reset_load_completion_for_open(node(cx, this));
+}
+
+pub fn document_set_ready_to_run_scripts_unless_parser_start_is_held(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    crate::dom::document::set_ready_to_run_scripts_unless_parser_start_is_held(&mut main_thread, document);
+}
+
 /// The HTML parser of a document, as the steps that run it hold it.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct DocumentParser(NonNull<HtmlParser>);
@@ -2059,6 +2245,11 @@ impl DocumentParser {
     /// https://html.spec.whatwg.org/multipage/parsing.html#parser-pause-flag
     pub fn is_paused(self) -> bool {
         self.parser().is_paused()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#stop-parsing
+    pub fn is_stopped(self) -> bool {
+        self.parser().is_stopped()
     }
 
     pub fn is_input_stream_closed(self) -> bool {
@@ -2159,12 +2350,6 @@ pub unsafe fn document_parser(cx: impl OnMainThread, this: &NodeCell) -> Option<
 #[inline(always)]
 pub unsafe fn document_active_parser(cx: impl OnMainThread, this: &NodeCell) -> Option<DocumentParser> {
     parser::active_parser(node(cx, this)).map(DocumentParser)
-}
-
-/// A number that changes each time the document is associated with a parser.
-#[inline(always)]
-pub fn document_parser_generation(cx: impl OnMainThread, this: &NodeCell) -> u64 {
-    node(cx, this).document_core().parser_generation()
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
@@ -2323,6 +2508,11 @@ pub fn set_document_write_depth(cx: impl OnMainThread, this: &NodeCell, depth: u
     core.set_open_flag(DOCUMENT_OPEN_WRITE_LIMIT_REACHED, limit_reached);
 }
 
+/// Sets only the value of the current document readiness, unlike document_update_the_current_document_readiness().
+pub fn set_document_readiness(cx: impl OnMainThread, this: &NodeCell, readiness: DocumentReadyState) {
+    node(cx, this).document_core().set_readiness(readiness);
+}
+
 /// Whether the DOCUMENT_OPEN_* flag `flag` of `this`, a document, is set.
 #[inline(always)]
 pub fn document_has_open_flag(cx: impl OnMainThread, this: &NodeCell, flag: u8) -> bool {
@@ -2366,6 +2556,170 @@ pub fn document_reset_editing_state_for_open(cx: impl OnMainThread, this: &NodeC
 #[inline(always)]
 pub fn document_ready_state(cx: impl OnMainThread, this: &NodeCell) -> DocumentReadyState {
     node(cx, this).document_core().readiness()
+}
+
+pub fn serialized_document_url(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
+    document_steps::serialized_document_url(node(cx, this))
+}
+
+/// https://dom.spec.whatwg.org/#concept-document-url
+pub fn document_url(cx: impl OnMainThread, this: &NodeCell) -> Rc<Url> {
+    node(cx, this).document_core().url.get()
+}
+
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#set-the-url
+pub fn set_the_url(cx: impl OnMainThread, this: &NodeCell, url: Url) {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    document_steps::set_the_url(&mut main_thread, document, url);
+}
+
+/// https://dom.spec.whatwg.org/#concept-document-origin
+pub fn document_origin(cx: impl OnMainThread, this: &NodeCell) -> Rc<Origin> {
+    node(cx, this).document_core().origin.get()
+}
+
+/// https://dom.spec.whatwg.org/#concept-document-origin
+pub fn set_document_origin(cx: impl OnMainThread, this: &NodeCell, origin: Rc<Origin>) {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    document_steps::set_document_origin(&mut main_thread, document, origin);
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
+pub fn document_internal_ancestor_origin_objects_list(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+) -> Option<Rc<Vec<Origin>>> {
+    node(cx, this)
+        .document_core()
+        .internal_ancestor_origin_objects_list
+        .get()
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
+pub fn set_document_internal_ancestor_origin_objects_list(cx: impl OnMainThread, this: &NodeCell, list: Vec<Origin>) {
+    node(cx, this)
+        .document_core()
+        .set_internal_ancestor_origin_objects_list(list);
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#concept-document-about-base-url
+pub fn set_document_about_base_url(cx: impl OnMainThread, this: &NodeCell, url: Option<Url>) {
+    node(cx, this).document_core().about_base_url.set(url.map(Rc::new));
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
+pub fn document_latest_entry(cx: impl OnMainThread, this: &NodeCell) -> Option<Rc<SessionHistoryEntry>> {
+    node(cx, this).document_core().latest_entry.get()
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
+pub fn set_document_latest_entry(cx: impl OnMainThread, this: &NodeCell, entry: Rc<SessionHistoryEntry>) {
+    node(cx, this).document_core().latest_entry.set(Some(entry));
+}
+
+/// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
+pub fn set_document_active_sandboxing_flag_set(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    sandboxing_flag_set: SandboxingFlagSet,
+) {
+    node(cx, this)
+        .document_core()
+        .set_active_sandboxing_flag_set(sandboxing_flag_set);
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#was-created-via-cross-origin-redirects
+pub fn set_document_was_created_via_cross_origin_redirects(cx: impl OnMainThread, this: &NodeCell, value: bool) {
+    node(cx, this)
+        .document_core()
+        .set_was_created_via_cross_origin_redirects(value);
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#the-document's-referrer
+pub fn document_referrer(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
+    node(cx, this).document_core().referrer().to_utf16_string()
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#the-document's-referrer
+pub fn set_document_referrer(cx: impl OnMainThread, this: &NodeCell, referrer: ak::Utf16String) {
+    node(cx, this).document_core().set_referrer(referrer);
+}
+
+/// https://dom.spec.whatwg.org/#concept-document-content-type
+pub fn document_content_type(cx: impl OnMainThread, this: &NodeCell) -> Utf16FlyString {
+    node(cx, this).document_core().content_type().to_fly_string()
+}
+
+/// https://dom.spec.whatwg.org/#concept-document-content-type
+pub fn set_document_content_type(cx: impl OnMainThread, this: &NodeCell, content_type: Utf16FlyString) {
+    node(cx, this).document_core().set_content_type(content_type);
+}
+
+pub fn document_encoding_or_default(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
+    node(cx, this).document_core().encoding_or_default()
+}
+
+/// https://dom.spec.whatwg.org/#concept-document-encoding
+pub fn document_character_encoding(cx: impl OnMainThread, this: &NodeCell) -> &'static str {
+    node(cx, this).document_object().encoding_or_default()
+}
+
+pub fn document_last_modified(cx: impl OnMainThread, this: &NodeCell) -> Option<i64> {
+    node(cx, this).document_core().last_modified()
+}
+
+pub fn set_document_last_modified(cx: impl OnMainThread, this: &NodeCell, milliseconds_since_epoch: i64) {
+    node(cx, this)
+        .document_core()
+        .set_last_modified(milliseconds_since_epoch);
+}
+
+pub fn set_document_http_content_language(cx: impl OnMainThread, this: &NodeCell, language: ak::Utf16String) {
+    node(cx, this).document_core().set_http_content_language(language);
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#design-mode-enabled
+pub fn document_design_mode_enabled(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    let (main_thread, document) = main_thread_and_node(cx, this);
+    document.read(&main_thread).core().is_in_editable_subtree()
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
+pub fn document_load_timing_info(cx: impl OnMainThread, this: &NodeCell) -> DocumentLoadTimingInfo {
+    node(cx, this).document_core().load_timing_info()
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
+pub fn set_document_load_timing_info(cx: impl OnMainThread, this: &NodeCell, load_timing_info: DocumentLoadTimingInfo) {
+    node(cx, this).document_core().set_load_timing_info(load_timing_info);
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#previous-document-unload-timing
+pub fn document_previous_document_unload_timing(cx: impl OnMainThread, this: &NodeCell) -> DocumentUnloadTimingInfo {
+    node(cx, this).document_core().previous_document_unload_timing()
+}
+
+/// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
+pub fn document_is_ready_for_post_load_tasks(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().is_ready_for_post_load_tasks()
+}
+
+pub fn document_is_decoded_svg(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().is_decoded_svg()
+}
+
+#[inline(always)]
+pub fn document_cell(cx: impl OnMainThread, this: &NodeCell, which: DocumentCell) -> Option<NonNull<c_void>> {
+    node(cx, this).document_core().cell(which)
+}
+
+/// # Safety
+///
+/// `cell` must be the start of a live cell of the kind that `which` names.
+#[inline(always)]
+pub unsafe fn set_document_cell(cx: impl OnMainThread, this: &NodeCell, which: DocumentCell, cell: NonNull<c_void>) {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { node(cx, this).document_core().set_cell(which, cell) };
 }
 
 /// https://dom.spec.whatwg.org/#concept-child-text-content
@@ -2475,13 +2829,9 @@ pub fn select_options_remove(cx: impl OnMainThread, this: &NodeCell, index: i32)
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-lfe-labels
-pub fn labels(
-    cx: impl OnMainThread,
-    this: &NodeCell,
-    make: impl FnOnce(CollectionRecipe) -> NonNull<c_void>,
-) -> Option<NonNull<c_void>> {
+pub fn labels(cx: impl OnMainThread, this: &NodeCell) -> Option<NonNull<c_void>> {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
-    label::labels(&mut main_thread, element, |recipe| make(recipe).cast()).map(NonNull::cast)
+    label::labels(&mut main_thread, element).map(NonNull::cast)
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-label-control
@@ -2519,32 +2869,21 @@ pub fn all_collection(
 ) -> NonNull<c_void> {
     let (mut main_thread, root) = main_thread_and_node(cx, this);
     // NB: A document keeps no other collection with this filter.
-    collection::cached_collection_made_by(&mut main_thread, root, CollectionFilter::All, |_| make().cast()).cast()
+    collection::cached_collection_made_by(&mut main_thread, root, CollectionFilter::All, || make().cast()).cast()
 }
 
-/// The start of the cell of the collection `which` of `this`, which `this` keeps and returns each time, and which `make`
-/// makes the first time.
+/// The start of the cell of the collection `which` of `this`, which `this` keeps and returns each time.
 #[inline(always)]
-pub fn child_collection(
-    cx: impl OnMainThread,
-    this: &NodeCell,
-    which: ChildCollection,
-    make: impl FnOnce(CollectionRecipe) -> NonNull<c_void>,
-) -> NonNull<c_void> {
+pub fn child_collection(cx: impl OnMainThread, this: &NodeCell, which: ChildCollection) -> NonNull<c_void> {
     let (mut main_thread, node) = main_thread_and_node(cx, this);
-    collection::child_collection(&mut main_thread, node, which, |recipe| make(recipe).cast()).cast()
+    collection::child_collection(&mut main_thread, node, which).cast()
 }
 
-/// The start of the cell of the collection getElementsByTagName() returns with `this` as root, which `make` makes unless
-/// `this` keeps one it may return again.
-pub fn elements_by_tag_name(
-    cx: impl OnMainThread,
-    this: &NodeCell,
-    qualified_name: Utf16FlyString,
-    make: impl FnOnce(CollectionRecipe) -> NonNull<c_void>,
-) -> NonNull<c_void> {
+/// The start of the cell of the collection getElementsByTagName() returns with `this` as root, which is one that `this`
+/// keeps, if it may return that again.
+pub fn elements_by_tag_name(cx: impl OnMainThread, this: &NodeCell, qualified_name: Utf16FlyString) -> NonNull<c_void> {
     let (mut main_thread, root) = main_thread_and_node(cx, this);
-    collection::elements_by_tag_name(&mut main_thread, root, qualified_name, |recipe| make(recipe).cast()).cast()
+    collection::elements_by_tag_name(&mut main_thread, root, qualified_name).cast()
 }
 
 /// What the collection getElementsByClassName() returns with `this` as root is made with.
@@ -2775,12 +3114,10 @@ pub fn set_title_element_text(cx: impl OnMainThread, this: &NodeCell, value: &ak
     title::set_text(&mut main_thread, element, value);
 }
 
-/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-htmlfor, as the start of the cell of the
-/// DOMTokenList, which the element keeps alive.
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-htmlfor
 #[inline(always)]
-pub fn output_element_html_for(cx: impl OnMainThread, this: &NodeCell) -> NonNull<c_void> {
-    let (mut main_thread, element) = main_thread_and_node(cx, this);
-    output::html_for(&mut main_thread, element)
+pub fn output_element_html_for(cx: impl OnMainThread, this: &NodeCell) -> InterfaceObjectRef {
+    output::html_for(node(cx, this))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-output-defaultvalue
@@ -2915,6 +3252,15 @@ pub fn hyperlink_member(cx: impl OnMainThread, this: &NodeCell, member: Hyperlin
     getter(&mut main_thread, element)
 }
 
+/// https://html.spec.whatwg.org/multipage/browsers.html#extract-an-origin
+pub fn element_extract_an_origin(cx: impl OnMainThread, this: &NodeCell) -> Option<liburl_rust::origin::Origin> {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    if !hyperlink::is_a_hyperlink_element(element) {
+        return None;
+    }
+    hyperlink::extract_an_origin(&mut main_thread, element)
+}
+
 /// Sets the member `member` of `this`, an element that creates hyperlinks, to `value`.
 #[inline(always)]
 pub fn set_hyperlink_member(cx: impl OnMainThread, this: &NodeCell, member: HyperlinkMember, value: ak::Utf16String) {
@@ -2937,15 +3283,43 @@ pub fn set_hyperlink_member(cx: impl OnMainThread, this: &NodeCell, member: Hype
 
 /// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-rellist
 #[inline(always)]
-pub fn hyperlink_element_rel_list(cx: impl OnMainThread, this: &NodeCell) -> NonNull<c_void> {
-    let (mut main_thread, element) = main_thread_and_node(cx, this);
-    hyperlink::rel_list(&mut main_thread, element)
+pub fn hyperlink_element_rel_list(cx: impl OnMainThread, this: &NodeCell) -> InterfaceObjectRef {
+    hyperlink::rel_list(node(cx, this))
 }
 
-/// The DOMTokenList of the reflected IDL attribute of `this` that reflects `attribute`, as the start of its cell.
+/// https://dom.spec.whatwg.org/#dom-element-classlist
+#[inline(always)]
+pub fn class_list(cx: impl OnMainThread, this: &NodeCell) -> InterfaceObjectRef {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    element::class_list(&mut main_thread, element)
+}
+
+/// https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
+#[inline(always)]
+pub fn style(cx: impl OnMainThread, this: &NodeCell) -> InterfaceObjectRef {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    // NB: Script cannot reach the elements of a user agent shadow tree, which are exempt from the check.
+    element::check_awaiting_style_attribute(&mut main_thread, element);
+    element::style(element)
+}
+
+/// https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap
+#[inline(always)]
+pub fn attribute_style_map(cx: impl OnMainThread, this: &NodeCell) -> InterfaceObjectRef {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    // NB: See style().
+    element::check_awaiting_style_attribute(&mut main_thread, element);
+    element::attribute_style_map(&mut main_thread, element)
+}
+
+/// The DOMTokenList of the reflected IDL attribute of `this` that reflects `attribute`.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
 #[inline(always)]
-pub fn reflected_token_list(cx: impl OnMainThread, this: &NodeCell, attribute: TokenListAttribute) -> NonNull<c_void> {
+pub fn reflected_token_list(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    attribute: TokenListAttribute,
+) -> InterfaceObjectRef {
     let (mut main_thread, element) = main_thread_and_node(cx, this);
     reflected_token_lists::reflected_token_list(&mut main_thread, element, attribute)
 }
@@ -3014,6 +3388,13 @@ pub fn svg_element_view_box_size(cx: impl OnMainThread, svg: &NodeCell) -> Optio
     let (main_thread, svg) = main_thread_and_node(cx, svg);
     crate::svg::view_box::view_box_attribute(crate::dom::element::as_element(&main_thread, svg))
         .map(|view_box| (view_box.width, view_box.height))
+}
+
+/// Has the document of `root`, the root element of an SVG image, forget its renderings: what it shows changed.
+pub fn svg_image_forget_renderings(cx: impl OnMainThread, root: &NodeCell) {
+    if let Some(host) = node(cx, root).document_core().style_engine_host() {
+        host.forget_shown_vector_image();
+    }
 }
 
 /// Whether the svg element `svg` has a view box that its active SVG view, or else its ‘viewBox’, gives.
@@ -3499,6 +3880,22 @@ pub fn set_attr_value(
     set_an_existing_attribute_value(&mut main_thread, exception, attr, value)
 }
 
+/// Whether the node document of `this` is an HTML document.
+/// https://dom.spec.whatwg.org/#html-document
+pub fn is_in_html_document(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this).document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0
+}
+
+/// https://dom.spec.whatwg.org/#concept-node-insert
+pub fn insert(cx: impl OnMainThread, node: &NodeCell, parent: &NodeCell, child: Option<&NodeCell>) {
+    let mut main_thread = main_thread(cx);
+    let reference = |cell| self::node(cx, cell);
+    let (node, parent, child) = (reference(node), reference(parent), child.map(reference));
+    with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {
+        insert::insert(main_thread, node, nodes, parent, child, false);
+    });
+}
+
 /// https://dom.spec.whatwg.org/#concept-node-pre-insert
 ///
 /// Answers which DOMException to throw, if it throws one.
@@ -3590,7 +3987,7 @@ pub unsafe fn clone_node(
     //     fallbackRegistry. Deeper walks use the list to root suspended parents and their copies.
     let mut cloning = Cloning {
         exception,
-        fallback_registry: RawCustomElementRegistry::null(),
+        fallback_registry: None,
         document: node.document(),
     };
     // SAFETY: Guaranteed by the caller.
@@ -3664,6 +4061,30 @@ pub fn insert_adjacent_text(
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#dom-noncedelement-nonce
 pub fn nonce(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
     html_or_svg_element::nonce(node(cx, this))
+}
+
+/// The [[CryptographicNonce]] of the script element, where the element is nonceable.
+/// https://w3c.github.io/webappsec-csp/#is-element-nonceable
+pub fn cryptographic_nonce_if_nonceable(cx: impl OnMainThread, this: &NodeCell) -> Option<ak::Utf16String> {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    script::cryptographic_nonce_if_nonceable(&mut main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
+pub fn script_element_is_parser_inserted(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    script::is_parser_inserted(&mut main_thread, element)
+}
+
+/// Whether the element is in a shadow tree whose content is that of the user agent, which the shadow tree of a use
+/// element is not, as it holds clones of content of the document.
+pub fn is_in_shadow_tree_with_user_agent_content(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    super::queries::containing_shadow_root(node(cx, this)).is_some_and(|shadow_root| {
+        shadow_root.is_user_agent_internal_shadow_root()
+            && shadow_root
+                .host()
+                .is_none_or(|host| !host.class_id().is_a(NodeClassId::SVGUseElement))
+    })
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#dom-noncedelement-nonce
@@ -4464,6 +4885,11 @@ pub fn fullscreen_element(cx: impl OnMainThread, this: &NodeCell) -> Option<Node
     (candidate.root() == this_node.root()).then_some(candidate)
 }
 
+/// The Picture-in-Picture element of the node document of `this`, which is not retargeted against anything.
+pub fn picture_in_picture_element_of_document(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef> {
+    node(cx, this).document().document_core().picture_in_picture_element()
+}
+
 /// https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement
 pub fn picture_in_picture_element(cx: impl OnMainThread, this: &NodeCell) -> Option<NodeRef> {
     let this_node = node(cx, this);
@@ -4493,6 +4919,119 @@ pub fn picture_in_picture_element(cx: impl OnMainThread, this: &NodeCell) -> Opt
 
     // 4. Return null.
     None
+}
+
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
+pub fn document_base_url(cx: impl OnMainThread, document: &NodeCell) -> liburl_rust::Url {
+    node(cx, document).document_object().base_url()
+}
+
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
+pub fn document_fallback_base_url(cx: impl OnMainThread, document: &NodeCell) -> liburl_rust::Url {
+    node(cx, document).document_object().fallback_base_url()
+}
+
+/// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
+pub fn determine_the_creation_sandboxing_flags(
+    cx: impl OnMainThread,
+    browsing_context: BrowsingContextRef,
+    embedder: Option<&NodeCell>,
+) -> SandboxingFlagSet {
+    browsing_context::determine_the_creation_sandboxing_flags(
+        browsing_context,
+        embedder.map(|embedder| node(cx, embedder)),
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
+pub fn make_active(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    document_activation::make_active(&mut main_thread, document);
+}
+
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
+pub fn completely_finish_loading(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    document_activation::completely_finish_loading(&mut main_thread, document);
+}
+
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
+#[inline]
+pub fn document_is_fully_active(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    super::document::is_fully_active(node(cx, document))
+}
+
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
+pub fn document_is_completely_loaded(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    crate::html::fragment_scrolling::is_completely_loaded(node(cx, document))
+}
+
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#node-navigable
+#[inline]
+pub fn document_node_navigable(cx: impl OnMainThread, document: &NodeCell) -> Option<NavigableRef> {
+    node_navigable(node(cx, document)).map(|navigable| *navigable)
+}
+
+pub fn set_document_navigable_awaiting_activation(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    navigable: LocalNavigableRef,
+) {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    document
+        .document_core()
+        .navigable_awaiting_activation()
+        .set(&main_thread, Some(navigable));
+}
+
+/// The navigable that the document will be the active document of, while a navigation is creating it.
+pub fn document_navigable_awaiting_activation(cx: impl OnMainThread, document: &NodeCell) -> Option<NavigableRef> {
+    node(cx, document)
+        .document_core()
+        .navigable_awaiting_activation()
+        .get()
+        .map(|navigable| *navigable)
+}
+
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#ancestor-navigables
+pub fn document_ancestor_navigables(cx: impl OnMainThread, document: &NodeCell) -> Vec<ForeignCellRoot> {
+    super::document::ancestor_navigables(node(cx, document))
+}
+
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#descendant-navigables
+pub fn document_descendant_navigables(cx: impl OnMainThread, document: &NodeCell) -> Vec<ForeignCellRoot> {
+    super::document::descendant_navigables(node(cx, document))
+}
+
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigables
+pub fn document_document_tree_child_navigables(cx: impl OnMainThread, document: &NodeCell) -> Vec<ForeignCellRoot> {
+    super::document::document_tree_child_navigables(node(cx, document))
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#cookie-averse-document-object
+pub fn document_is_cookie_averse(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    super::document::is_cookie_averse(node(cx, document))
+}
+
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+pub fn document_browsing_context(cx: impl OnMainThread, document: &NodeCell) -> Option<BrowsingContextRef> {
+    node(cx, document).document_core().browsing_context()
+}
+
+pub fn document_has_browsing_context(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    node(cx, document).document_core().has_browsing_context()
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#has-focus-steps
+pub fn document_has_focus(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    crate::html::focus::has_focus(&mut main_thread, document)
+}
+
+/// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
+pub fn document_active_sandboxing_flag_set(cx: impl OnMainThread, document: &NodeCell) -> SandboxingFlagSet {
+    node(cx, document).document_core().active_sandboxing_flag_set()
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-compatmode
@@ -4705,24 +5244,30 @@ pub fn with_custom_element_reactions<R>(cx: impl OnMainThread, original_steps: i
 /// Steps 1 to 5 of https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element
 ///
 /// Returns false if step 1 returns.
-///
-/// # Safety
-///
-/// `definition` must be live.
-pub unsafe fn begin_upgrading_an_element(
+pub fn begin_upgrading_an_element(
     cx: impl OnMainThread,
     element: &NodeCell,
-    definition: RawCustomElementDefinition,
+    definition: CustomElementDefinition,
 ) -> bool {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
-    // SAFETY: Guaranteed by the caller.
-    let definition = unsafe { definition.get() }.expect("an element is upgraded with a definition");
     custom_element_algorithms::begin_upgrading_an_element(&mut main_thread, element, definition)
 }
 
-/// The custom element registry of `element`, or null.
-pub fn custom_element_registry_of_element(cx: impl OnMainThread, element: &NodeCell) -> RawCustomElementRegistry {
-    custom_element_registry::look_up_a_custom_element_registry(node(cx, element)).into()
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-registry
+pub fn look_up_a_custom_element_registry(cx: impl OnMainThread, node: &NodeCell) -> Option<CustomElementRegistry> {
+    custom_element_registry::look_up_a_custom_element_registry(self::node(cx, node))
+}
+
+/// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+pub fn choose_a_navigable(
+    cx: impl OnMainThread,
+    navigable: LocalNavigableRef,
+    name: &ak::Utf16String,
+    no_opener: bool,
+    hints: &WebViewHints,
+) -> (Option<NavigableRef>, WindowType) {
+    let mut main_thread = main_thread(cx);
+    navigable.choose_a_navigable(&mut main_thread, name, no_opener, ActivateTab::Yes, hints)
 }
 
 /// Navigates `navigable` to `url` using `source_document`. Can run script.
@@ -4738,6 +5283,44 @@ pub fn navigate(
     html_navigable::navigate(&mut main_thread, navigable, url, Some(source_document), params)
 }
 
+/// Can run script.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#set-the-ongoing-navigation
+pub fn set_the_ongoing_navigation(
+    cx: impl OnMainThread,
+    navigable: LocalNavigableRef,
+    new_value: Option<OngoingNavigation>,
+) {
+    navigable.set_the_ongoing_navigation(&mut main_thread(cx), new_value);
+}
+
+/// Runs script.
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
+pub fn check_if_unloading_is_canceled_without_a_prompt(cx: impl OnMainThread, navigable: LocalNavigableRef) -> bool {
+    navigable.check_if_unloading_is_canceled_without_a_prompt(&mut main_thread(cx))
+}
+
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#will-lazy-load-element-steps
+pub fn will_lazy_load_element(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    lazy_loading_element::will_lazy_load_element(&mut main_thread, element)
+}
+
+pub fn stop_lazy_loading(cx: impl OnMainThread, iframe: &NodeCell) {
+    let (mut main_thread, iframe) = main_thread_and_node(cx, iframe);
+    iframe::stop_lazy_loading(&mut main_thread, iframe);
+}
+
+/// Runs script.
+/// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
+pub fn run_iframe_load_event_steps(cx: impl OnMainThread, iframe: &NodeCell) {
+    let (mut main_thread, iframe) = main_thread_and_node(cx, iframe);
+    iframe::run_iframe_load_event_steps(&mut main_thread, iframe);
+}
+
+pub fn document_cross_process_id(cx: impl OnMainThread, document: &NodeCell) -> CrossProcessId {
+    html_navigable::document_cross_process_id(node(cx, document))
+}
+
 /// Runs "the end" for `document`, which the user agent acts as if it had stopped parsing. Can run script.
 /// https://html.spec.whatwg.org/multipage/parsing.html#the-end
 pub fn run_the_end_without_an_html_parser(_cx: impl OnMainThread, document: &NodeCell) {
@@ -4751,29 +5334,43 @@ pub fn run_focusing_steps(cx: impl OnMainThread, new_focus_target: &NodeCell) {
     html_focus::run_focusing_steps_for(&mut main_thread, new_focus_target);
 }
 
-/// The custom element registry of `document`, or null.
-pub fn custom_element_registry_of_document(cx: impl OnMainThread, document: &NodeCell) -> RawCustomElementRegistry {
-    node(cx, document)
-        .document_core()
-        .custom_element_registry()
-        .get()
-        .into()
+pub fn set_custom_element_registry_of_document(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    registry: CustomElementRegistry,
+) {
+    custom_element_registry::set_custom_element_registry_of_document(node(cx, document), Some(registry));
 }
 
-/// The custom element definition of `element`, or null.
-pub fn custom_element_definition_of_element(cx: impl OnMainThread, element: &NodeCell) -> RawCustomElementDefinition {
-    custom_element_registry::custom_element_definition(node(cx, element)).into()
+/// https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation
+pub fn set_text_directive_user_activation(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fragment_scrolling::set_text_directive_user_activation(&mut main_thread, document);
+}
+
+/// Runs the shared declarative refresh steps for the value of a `Refresh` header.
+/// https://html.spec.whatwg.org/multipage/semantics.html#shared-declarative-refresh-steps
+pub fn shared_declarative_refresh_steps(cx: impl OnMainThread, document: &NodeCell, input: &ak::Utf16String) {
+    declarative_refresh::shared_declarative_refresh_steps(node(cx, document), input.as_units(), None);
+}
+
+/// The custom element definition of `element`, if it has one.
+pub fn custom_element_definition_of_element(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+) -> Option<CustomElementDefinition> {
+    custom_element_registry::custom_element_definition(node(cx, element))
 }
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-definition
 pub fn look_up_a_custom_element_definition_of_element(
     cx: impl OnMainThread,
     element: &NodeCell,
-) -> RawCustomElementDefinition {
+) -> Option<CustomElementDefinition> {
     let element = node(cx, element);
     let core = element.element_core().expect("an element has an element core");
     let registry = custom_element_registry::look_up_a_custom_element_registry(element);
-    custom_element_registry::look_up_a_custom_element_definition(registry, core.qualified_name().parts(), None).into()
+    custom_element_registry::look_up_a_custom_element_definition(registry, core.qualified_name().parts(), None)
 }
 
 /// https://dom.spec.whatwg.org/#concept-element-is-value
@@ -4820,22 +5417,16 @@ pub fn finish_upgrading_an_element(cx: impl OnMainThread, element: &NodeCell) {
 }
 
 /// Steps 5.1.3.3 to 5.1.3.11 of https://dom.spec.whatwg.org/#concept-create-element
-///
-/// # Safety
-///
-/// `registry` must be null or live.
-pub unsafe fn finish_constructing_an_autonomous_custom_element(
+pub fn finish_constructing_an_autonomous_custom_element(
     cx: impl OnMainThread,
     result: &NodeCell,
     document: &NodeCell,
     local_name: &ak::Utf16FlyString,
     prefix: Option<&ak::Utf16FlyString>,
-    registry: RawCustomElementRegistry,
-) -> Result<(), AutonomousCustomElementError> {
+    registry: Option<CustomElementRegistry>,
+) -> Result<NodeRef, AutonomousCustomElementError> {
     let (mut main_thread, result) = main_thread_and_node(cx, result);
     let document = node(cx, document);
-    // SAFETY: Guaranteed by the caller.
-    let registry = unsafe { registry.get() };
     custom_element_algorithms::finish_constructing_an_autonomous_custom_element(
         &mut main_thread,
         result,
@@ -4843,31 +5434,36 @@ pub unsafe fn finish_constructing_an_autonomous_custom_element(
         local_name,
         prefix,
         registry,
-    )
+    )?;
+    Ok(result)
 }
 
 /// Steps 9.6 to 9.9 of https://html.spec.whatwg.org/multipage/dom.html#html-element-constructors
-///
-/// # Safety
-///
-/// `registry` must be null or live, and `definition` live.
-pub unsafe fn finish_html_element_constructor(
+pub fn finish_html_element_constructor(
     cx: impl OnMainThread,
     element: &NodeCell,
-    registry: RawCustomElementRegistry,
-    definition: RawCustomElementDefinition,
+    registry: Option<CustomElementRegistry>,
+    definition: CustomElementDefinition,
     is_value: Option<&ak::Utf16FlyString>,
 ) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
-    // SAFETY: Guaranteed by the caller.
-    let (registry, definition) = unsafe { (registry.get(), definition.get()) };
     custom_element_algorithms::finish_html_element_constructor(
         &mut main_thread,
         element,
         registry,
-        definition.expect("a constructor has a definition"),
+        definition,
         is_value,
     );
+}
+
+/// See [`element_factory::create_body_element`].
+pub fn create_body_element(cx: impl OnMainThread, node: &NodeCell, registry_node: Option<&NodeCell>) -> NodeRef {
+    let (mut main_thread, node) = main_thread_and_node(cx, node);
+    element_factory::create_body_element(
+        &mut main_thread,
+        node.document(),
+        registry_node.map(|node| self::node(cx, node)),
+    )
 }
 
 /// Steps 9.1 to 9.5 of https://html.spec.whatwg.org/multipage/dom.html#html-element-constructors, for an element of the
@@ -4899,78 +5495,52 @@ pub fn create_element_for_html_constructor(
 }
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#upgrade-particular-elements-within-a-document
-///
-/// # Safety
-///
-/// `registry` and `definition` must be live.
-pub unsafe fn upgrade_particular_elements_within_a_document(
+pub fn upgrade_particular_elements_within_a_document(
     cx: impl OnMainThread,
-    registry: RawCustomElementRegistry,
+    registry: CustomElementRegistry,
     document: &NodeCell,
-    definition: RawCustomElementDefinition,
+    definition: CustomElementDefinition,
     local_name: &ak::Utf16FlyString,
     name: Option<&ak::Utf16FlyString>,
 ) {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
-    // SAFETY: Guaranteed by the caller.
-    let (registry, definition) = unsafe { (registry.get(), definition.get()) };
     custom_element_registry::upgrade_particular_elements_within_a_document(
         &mut main_thread,
-        registry.expect("the caller passes a registry"),
+        registry,
         document,
-        definition.expect("the caller passes a definition"),
+        definition,
         local_name,
         name,
     );
 }
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-upgrade
-///
-/// # Safety
-///
-/// `registry` must be live.
-pub unsafe fn custom_element_registry_upgrade(
-    cx: impl OnMainThread,
-    registry: RawCustomElementRegistry,
-    root: &NodeCell,
-) {
+pub fn custom_element_registry_upgrade(cx: impl OnMainThread, registry: CustomElementRegistry, root: &NodeCell) {
     let (mut main_thread, root) = main_thread_and_node(cx, root);
-    // SAFETY: Guaranteed by the caller.
-    let registry = unsafe { registry.get() }.expect("the caller passes a registry");
     custom_element_registry::upgrade(&mut main_thread, registry, root);
 }
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-initialize
-///
-/// # Safety
-///
-/// `registry` must be live.
-pub unsafe fn custom_element_registry_initialize(
+pub fn custom_element_registry_initialize(
     cx: impl OnMainThread,
-    registry: RawCustomElementRegistry,
+    registry: CustomElementRegistry,
     root: &NodeCell,
 ) -> Result<(), InitializeError> {
     let (mut main_thread, root) = main_thread_and_node(cx, root);
-    // SAFETY: Guaranteed by the caller.
-    let registry = unsafe { registry.get() }.expect("the caller passes a registry");
     custom_element_registry::initialize(&mut main_thread, registry, root)
 }
 
 /// The options that createElement() and createElementNS() get.
 /// https://dom.spec.whatwg.org/#dictdef-elementcreationoptions
 pub struct ElementCreationOptions<'a> {
-    pub custom_element_registry: Option<RawCustomElementRegistry>,
+    pub custom_element_registry: Option<Option<CustomElementRegistry>>,
     pub is: Option<&'a ak::Utf16String>,
 }
 
 impl ElementCreationOptions<'_> {
-    /// # Safety
-    ///
-    /// The registry must be null or live.
-    unsafe fn to_dictionary(&self) -> document_steps::ElementCreationOptions {
+    fn to_dictionary(&self) -> document_steps::ElementCreationOptions {
         document_steps::ElementCreationOptions {
-            // SAFETY: Guaranteed by the caller.
-            custom_element_registry: self.custom_element_registry.map(|registry| unsafe { registry.get() }),
+            custom_element_registry: self.custom_element_registry,
             is: self.is.map(|is| fly_string_of(BorrowedString::of(is))),
         }
     }
@@ -4978,65 +5548,54 @@ impl ElementCreationOptions<'_> {
 
 /// https://dom.spec.whatwg.org/#dom-document-createelement
 ///
-/// # Safety
-///
-/// The registry of the options must be null or live. Creating the element may run script, and the returned element is
-/// only guaranteed to stay alive until the caller next calls into C++, so the caller must root it before then.
-pub unsafe fn create_element(
+/// Creating the element may run script.
+pub fn create_element(
     cx: impl OnMainThread,
     this: &NodeCell,
     local_name: &ak::Utf16String,
     options: &ElementCreationOptions<'_>,
-) -> Result<NonNull<NodeCell>, CreateElementError> {
+) -> Result<NodeRef, CreateElementError> {
     let (mut main_thread, document) = main_thread_and_node(cx, this);
-    // SAFETY: Guaranteed by the caller.
-    let options = unsafe { options.to_dictionary() };
+    let options = options.to_dictionary();
     document_steps::create_element(&mut main_thread, document, BorrowedString::of(local_name), options)
-        .map(|element| NonNull::from(element.cell()))
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-createelementns
 ///
-/// # Safety
-///
-/// The registry of the options must be null or live. Creating the element may run script, and the returned element is
-/// only guaranteed to stay alive until the caller next calls into C++, so the caller must root it before then.
-pub unsafe fn create_element_ns(
+/// Creating the element may run script.
+pub fn create_element_ns(
     cx: impl OnMainThread,
     this: &NodeCell,
     namespace: Option<&ak::Utf16String>,
     qualified_name: &ak::Utf16String,
     options: &ElementCreationOptions<'_>,
-) -> Result<NonNull<NodeCell>, CreateElementError> {
+) -> Result<NodeRef, CreateElementError> {
     // NB: The parts of a qualified name are interned strings.
     let namespace = namespace.map(|namespace| fly_string_of(BorrowedString::of(namespace)));
     let qualified_name = fly_string_of(BorrowedString::of(qualified_name));
     let (mut main_thread, document) = main_thread_and_node(cx, this);
-    // SAFETY: Guaranteed by the caller.
-    let options = unsafe { options.to_dictionary() };
+    let options = options.to_dictionary();
     document_steps::internal_create_element_ns(&mut main_thread, document, namespace.as_ref(), &qualified_name, options)
-        .map(|element| NonNull::from(element.cell()))
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-importnode
 ///
 /// # Safety
 ///
-/// `custom_element_registry` must be null or live, and `exception` must hold no exception. The returned node is only
+/// `exception` must hold no exception. The returned node is only
 /// guaranteed to stay alive until the caller next calls into C++, so the caller must root it before then.
 pub unsafe fn import_node(
     cx: impl OnMainThread,
     this: &NodeCell,
     node: &NodeCell,
-    custom_element_registry: RawCustomElementRegistry,
+    custom_element_registry: Option<CustomElementRegistry>,
     self_only: bool,
     exception: &mut HookException,
 ) -> Result<NodeRef, ImportNodeError> {
     let (mut main_thread, document) = main_thread_and_node(cx, this);
     let node = self::node(cx, node);
     let options = document_steps::ImportNodeOptions {
-        // SAFETY: Guaranteed by the caller.
-        custom_element_registry: unsafe { custom_element_registry.get() },
+        custom_element_registry,
         self_only,
     };
     // SAFETY: `cx` proves the call runs on the main thread.
@@ -5325,7 +5884,7 @@ pub fn set_form_element_action(cx: impl OnMainThread, this: &NodeCell, value: ak
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-track-track
-pub fn track_element_text_track(cx: impl OnMainThread, this: &NodeCell) -> NonNull<c_void> {
+pub fn track_element_text_track(cx: impl OnMainThread, this: &NodeCell) -> InterfaceObjectRef {
     html_track_element::text_track(node(cx, this))
 }
 
@@ -5339,9 +5898,8 @@ pub fn track_element_fire_load_or_error_event(cx: impl OnMainThread, this: &Node
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-rellist
-pub fn form_element_rel_list(cx: impl OnMainThread, this: &NodeCell) -> NonNull<c_void> {
-    let (mut main_thread, form) = main_thread_and_node(cx, this);
-    form::rel_list(&mut main_thread, form)
+pub fn form_element_rel_list(cx: impl OnMainThread, this: &NodeCell) -> InterfaceObjectRef {
+    form::rel_list(node(cx, this))
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
@@ -5445,6 +6003,18 @@ pub fn document_is_supported_property_name(
 ) -> bool {
     let (main_thread, document) = main_thread_and_node(cx, document);
     named_properties::is_supported_property_name(&main_thread, document, name.as_units())
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#the-form-element:supported-property-names
+pub fn form_supported_property_names(cx: impl OnMainThread, form: &NodeCell) -> Vec<ak::Utf16FlyString> {
+    let (main_thread, form) = main_thread_and_node(cx, form);
+    form::supported_property_names(&main_thread, form)
+}
+
+/// https://html.spec.whatwg.org/multipage/forms.html#the-form-element:supported-property-names
+pub fn form_is_supported_property_name(cx: impl OnMainThread, form: &NodeCell, name: &ak::Utf16FlyString) -> bool {
+    let (main_thread, form) = main_thread_and_node(cx, form);
+    form::is_supported_property_name(&main_thread, form, name.as_units())
 }
 
 /// Whether the element has either an id attribute or a name attribute equal to `name`.
@@ -5577,6 +6147,11 @@ pub fn media_current_src(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16Str
     media_core_of(cx, this).current_src.to_utf16_string()
 }
 
+/// https://html.spec.whatwg.org/multipage/media.html#dom-navigator-canplaytype
+pub fn media_can_play_type(r#type: ak::Utf16StringUnits<'_>) -> libmedia_rust::media_support::MediaSupport {
+    crate::html::media::can_play_type(r#type)
+}
+
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
 #[inline(always)]
 pub fn media_network_state(cx: impl OnMainThread, this: &NodeCell) -> u16 {
@@ -5601,19 +6176,98 @@ pub enum MediaFlag {
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
     Muted,
     IsPlayingAudio,
+    HasEnabledPreferredAudioTrack,
+    HasSelectedPreferredVideoTrack,
+    PlaysMediaStream,
+    /// https://html.spec.whatwg.org/multipage/media.html#show-poster-flag
+    ShowPoster,
 }
 
-/// Whether the flag `flag` of `this`, a media element, is set.
+impl MediaFlag {
+    fn bit(self) -> u32 {
+        match self {
+            MediaFlag::Seeking => crate::html::media::MEDIA_SEEKING,
+            MediaFlag::Paused => crate::html::media::MEDIA_PAUSED,
+            MediaFlag::Ended => crate::html::media::MEDIA_ENDED,
+            MediaFlag::Muted => crate::html::media::MEDIA_MUTED,
+            MediaFlag::IsPlayingAudio => crate::html::media::MEDIA_IS_PLAYING_AUDIO,
+            MediaFlag::HasEnabledPreferredAudioTrack => crate::html::media::MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK,
+            MediaFlag::HasSelectedPreferredVideoTrack => crate::html::media::MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK,
+            MediaFlag::PlaysMediaStream => crate::html::media::MEDIA_PLAYS_MEDIA_STREAM,
+            MediaFlag::ShowPoster => crate::html::media::MEDIA_SHOW_POSTER,
+        }
+    }
+}
+
 #[inline(always)]
 pub fn media_flag(cx: impl OnMainThread, this: &NodeCell, flag: MediaFlag) -> bool {
-    let flag = match flag {
-        MediaFlag::Seeking => crate::html::media::MEDIA_SEEKING,
-        MediaFlag::Paused => crate::html::media::MEDIA_PAUSED,
-        MediaFlag::Ended => crate::html::media::MEDIA_ENDED,
-        MediaFlag::Muted => crate::html::media::MEDIA_MUTED,
-        MediaFlag::IsPlayingAudio => crate::html::media::MEDIA_IS_PLAYING_AUDIO,
-    };
-    media_core_of(cx, this).has(flag)
+    media_core_of(cx, this).has(flag.bit())
+}
+
+pub fn set_media_flag(cx: impl OnMainThread, this: &NodeCell, flag: MediaFlag, value: bool) {
+    media_core_of(cx, this).set(flag.bit(), value);
+}
+
+/// The objects of a media element.
+#[derive(Clone, Copy)]
+pub enum MediaObject {
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
+    Error,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-audiotracks
+    AudioTracks,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-videotracks
+    VideoTracks,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-texttracks
+    TextTracks,
+    /// https://w3c.github.io/media-source/#mediasource-attach
+    AttachedMediaSource,
+}
+
+/// The object `object` of `this`, a media element, if it has one.
+#[inline(always)]
+pub fn media_object(cx: impl OnMainThread, this: &NodeCell, object: MediaObject) -> Option<InterfaceObjectRef> {
+    let core = media_core_of(cx, this);
+    match object {
+        MediaObject::Error => core.error.get(),
+        MediaObject::AudioTracks => core.audio_tracks.get(),
+        MediaObject::VideoTracks => core.video_tracks.get(),
+        MediaObject::TextTracks => core.text_tracks.get(),
+        MediaObject::AttachedMediaSource => core.attached_media_source.get(),
+    }
+}
+
+/// The video track that the playback of `this`, a media element, shows, if any.
+pub fn media_selected_video_track(cx: impl OnMainThread, this: &NodeCell) -> Option<InterfaceObjectRef> {
+    media_core_of(cx, this).state.get()?.selected_video_track.get()
+}
+
+pub fn set_media_selected_video_track(cx: impl OnMainThread, this: &NodeCell, video_track: Option<InterfaceObjectRef>) {
+    let selected_video_track = &media_core_of(cx, this).state.ensure().selected_video_track;
+    match video_track {
+        Some(video_track) => selected_video_track.set(video_track),
+        None => selected_video_track.clear(),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-srcobject
+#[inline(always)]
+pub fn media_src_object(cx: impl OnMainThread, this: &NodeCell) -> Option<(MediaProviderKind, InterfaceObjectRef)> {
+    // The srcObject IDL attribute, on getting, must return the element's assigned media provider object, if any, or
+    // null otherwise.
+    let core = media_core_of(cx, this);
+    let object = core.assigned_media_provider_object.get()?;
+    Some((core.assigned_media_provider_object_kind.get(), object))
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-srcobject
+pub fn set_media_src_object(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    kind: MediaProviderKind,
+    object: Option<InterfaceObjectRef>,
+) -> MediaException {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_src_object(&mut main_thread, element, kind, object)
 }
 
 pub fn set_media_ready_state(cx: impl OnMainThread, this: &NodeCell, ready_state: u8) {
@@ -5631,9 +6285,12 @@ pub fn set_media_seeking(cx: impl OnMainThread, this: &NodeCell, seeking: bool) 
     crate::html::media::set_seeking(&mut main_thread, element, seeking);
 }
 
-/// The numbers of a media element that its duration, defaultPlaybackRate, playbackRate and volume attributes return.
 #[derive(Clone, Copy)]
 pub enum MediaNumber {
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
+    CurrentTime,
+    /// https://html.spec.whatwg.org/multipage/media.html#current-playback-position
+    CurrentPlaybackPosition,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-duration
     Duration,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-defaultplaybackrate
@@ -5642,6 +6299,8 @@ pub enum MediaNumber {
     PlaybackRate,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
     Volume,
+    /// https://html.spec.whatwg.org/multipage/media.html#timeline-offset
+    TimelineOffset,
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-buffered
@@ -5659,21 +6318,164 @@ pub fn media_seekable_range(cx: impl OnMainThread, this: &NodeCell) -> Option<(f
 /// The number `number` of `this`, a media element.
 #[inline(always)]
 pub fn media_number(cx: impl OnMainThread, this: &NodeCell, number: MediaNumber) -> f64 {
-    let core = media_core_of(cx, this);
+    use crate::html::media;
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    let core = media::media_core(&element);
     match number {
+        MediaNumber::CurrentTime => media::current_time(&mut main_thread, element),
+        MediaNumber::CurrentPlaybackPosition => media::current_playback_position(&mut main_thread, element),
         MediaNumber::Duration => core.duration.get(),
         // NB: A media element whose assigned media provider object is a MediaStream always plays at the rate 1.0.
         //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
-        MediaNumber::DefaultPlaybackRate if core.has(crate::html::media::MEDIA_HAS_MEDIA_STREAM_PROVIDER) => 1.0,
+        MediaNumber::DefaultPlaybackRate if core.has_media_stream_provider() => 1.0,
         MediaNumber::DefaultPlaybackRate => core.default_playback_rate.get(),
         MediaNumber::PlaybackRate => core.effective_playback_rate(),
         MediaNumber::Volume => core.volume.get(),
+        MediaNumber::TimelineOffset => core.timeline_offset.get(),
     }
 }
 
-/// The steps of a media element that its setters and its load(), fastSeek() and pause() methods run.
+/// Queues a timeupdate event at `this`, a media element, as the time marches on steps do.
+/// https://html.spec.whatwg.org/multipage/media.html#time-marches-on
+pub fn queue_media_time_update_event_if_due(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::queue_time_update_event_if_due(&mut main_thread, element);
+}
+
+/// Runs the step `step` of `this`, a media element, and answers what it asks, or false.
+pub fn media_step(cx: impl OnMainThread, this: &NodeCell, step: MediaStep) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::step(&mut main_thread, element, step)
+}
+
+/// Updates what `this`, a media element, represents where it is a video element.
+pub fn update_video_representation(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::update_representation(&mut main_thread, element);
+}
+
+/// Sets the natural size of the video of `this`, a media element, where it is a video element.
+pub fn set_intrinsic_video_dimensions(cx: impl OnMainThread, this: &NodeCell, dimensions: Option<(u32, u32)>) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    if element.class_id() == NodeClassId::HTMLVideoElement {
+        crate::html::html_video_element::set_intrinsic_video_dimensions(&mut main_thread, element, dimensions);
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-video-videowidth
+pub fn video_width(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    crate::html::html_video_element::video_width(node(cx, this))
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-video-videoheight
+pub fn video_height(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    crate::html::html_video_element::video_height(node(cx, this))
+}
+
+/// The live cell of the PictureInPictureWindow of `this`, a video element, if it has one.
+pub fn video_picture_in_picture_window(cx: impl OnMainThread, this: &NodeCell) -> Option<NonNull<c_void>> {
+    crate::html::html_video_element::picture_in_picture_window(node(cx, this))
+}
+
+/// Adds `promise` to the pending promises of requestPictureInPicture() of `this`, a video element.
+pub fn append_pending_picture_in_picture_promise(cx: impl OnMainThread, this: &NodeCell, promise: PromiseRef) {
+    crate::html::html_video_element::append_pending_picture_in_picture_promise(node(cx, this), promise);
+}
+
+/// https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-requestvideoframecallback
+pub fn request_video_frame_callback(cx: impl OnMainThread, this: &NodeCell, callback: NonNull<c_void>) -> u32 {
+    let (mut main_thread, video) = main_thread_and_node(cx, this);
+    crate::html::html_video_element::request_video_frame_callback(&mut main_thread, video, callback)
+}
+
+/// https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-cancelvideoframecallback
+pub fn cancel_video_frame_callback(cx: impl OnMainThread, this: &NodeCell, handle: u32) {
+    let (mut main_thread, video) = main_thread_and_node(cx, this);
+    crate::html::html_video_element::cancel_video_frame_callback(&mut main_thread, video, handle);
+}
+
+/// Whether a callback that `this`, a video element, runs is at the index, and its live WebIDL::CallbackType, or none if
+/// it was canceled.
+#[allow(clippy::option_option)]
+pub fn running_video_frame_request_callback(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    index: usize,
+) -> Option<Option<NonNull<c_void>>> {
+    crate::html::html_video_element::running_video_frame_request_callback(node(cx, this), index)
+}
+
+/// Runs the steps for a change of the enabled audio tracks or the selected video track of `this`, a media element.
+pub fn stop_suspending_media_download_after_a_track_change(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::stop_suspending_the_download_after_a_track_change(&mut main_thread, element);
+}
+
+pub fn on_media_stream_active_change(cx: impl OnMainThread, this: &NodeCell, active: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::on_media_stream_active_change(&mut main_thread, element, active);
+}
+
+/// https://w3c.github.io/media-source/#buffer-monitoring
+pub fn update_media_ready_state(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::update_ready_state(&mut main_thread, element);
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#durationChange
+pub fn set_media_duration(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    duration: f64,
+    playback_position_before_the_change: f64,
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media::set_duration(
+        &mut main_thread,
+        element,
+        duration,
+        Some(playback_position_before_the_change),
+    );
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#media-data-processing-steps-list
+pub fn update_media_stream_ready_state(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::update_media_stream_ready_state(&mut main_thread, element);
+}
+
+/// Queues a media element task given `this` to run `steps`, which is kept until its document can run it.
+/// https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task
+pub fn queue_a_media_element_task_kept_until_runnable(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    steps: impl FnOnce(&NodeCell) + 'static,
+) {
+    use crate::html::event_loop::task::{TaskRetention, queue_a_media_element_task};
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    queue_a_media_element_task(
+        &mut main_thread,
+        element,
+        TaskRetention::KeptUntilRunnable,
+        move |_, element| steps(element.cell()),
+    );
+}
+
+/// Appends `promise` to the list of pending play promises of `this`, a media element.
+/// https://html.spec.whatwg.org/multipage/media.html#list-of-pending-play-promises
+pub fn append_media_pending_play_promise(cx: impl OnMainThread, this: &NodeCell, promise: PromiseRef) {
+    crate::html::media::append_pending_play_promise(node(cx, this), promise);
+}
+
+/// The steps of a media element that its setters and its load(), fastSeek(), play() and pause() methods run.
 #[derive(Clone, Copy)]
 pub enum MediaSteps {
+    /// https://html.spec.whatwg.org/multipage/media.html#internal-play-steps
+    InternalPlaySteps,
+    /// https://html.spec.whatwg.org/multipage/media.html#internal-pause-steps
+    InternalPauseSteps,
+    /// https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
+    TextTrackModeChanged,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-load
     Load,
     /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
@@ -5697,7 +6499,10 @@ pub fn media_steps(cx: impl OnMainThread, this: &NodeCell, steps: MediaSteps, va
     use crate::html::media;
     let (mut main_thread, element) = main_thread_and_node(cx, this);
     match steps {
-        MediaSteps::Load => return media::load(&mut main_thread, element, true),
+        MediaSteps::InternalPlaySteps => media::play_element(&mut main_thread, element),
+        MediaSteps::InternalPauseSteps => media::pause_element(&mut main_thread, element),
+        MediaSteps::TextTrackModeChanged => media::text_track_mode_changed(&mut main_thread, element),
+        MediaSteps::Load => return media::load(&mut main_thread, element),
         MediaSteps::SetCurrentTime => media::set_current_time(&mut main_thread, element, value),
         MediaSteps::FastSeek => media::fast_seek(&mut main_thread, element, value),
         MediaSteps::SetDefaultPlaybackRate => media::set_default_playback_rate(&mut main_thread, element, value),
@@ -5707,4 +6512,72 @@ pub fn media_steps(cx: impl OnMainThread, this: &NodeCell, steps: MediaSteps, va
         MediaSteps::Pause => media::pause(&mut main_thread, element),
     }
     MediaException::None
+}
+
+/// The fetch of the media resource of `this`, a media element, where its resource fetch algorithm runs in its remote
+/// mode.
+pub fn media_remote_fetch_data(cx: impl OnMainThread, this: &NodeCell) -> Option<std::rc::Rc<RemoteFetchData>> {
+    crate::html::media_data::remote_fetch_data(&node(cx, this))
+}
+
+/// Whether `fetch_generation` names the latest fetch of the media resource of `this`, a media element.
+pub fn media_is_current_fetch_generation(cx: impl OnMainThread, this: &NodeCell, fetch_generation: u32) -> bool {
+    crate::html::media_data::is_current_fetch_generation(&node(cx, this), fetch_generation)
+}
+
+/// Runs the steps that a failure of the resource fetch algorithm of `this`, a media element, returns to, with `message`
+/// for the MediaError.
+pub fn media_resource_fetch_failed(cx: impl OnMainThread, this: &NodeCell, message: ak::Utf16String) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::resource_fetch_failed(&mut main_thread, element, message);
+}
+
+/// Queues the steps for where the fetch of the media resource of `this`, a media element, was interrupted.
+pub fn queue_media_interrupted_fetch_steps(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::queue_interrupted_fetch_steps(&mut main_thread, element);
+}
+
+/// The steps of updateMedia for `this`, a media element.
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
+pub fn update_media(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    first_byte: u64,
+    response_is_cors_cross_origin: bool,
+    media_data: &[u8],
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::update_media(
+        &mut main_thread,
+        element,
+        first_byte,
+        response_is_cors_cross_origin,
+        media_data,
+    );
+}
+
+/// The steps of processEndOfMedia for `this`, a media element.
+/// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
+pub fn process_end_of_remote_media(cx: impl OnMainThread, this: &NodeCell, first_byte: u64, response_is_partial: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::process_end_of_remote_media(&mut main_thread, element, first_byte, response_is_partial);
+}
+
+/// Queues the media data processing steps that the end of stream algorithm of the MediaSource attached to `this`, a
+/// media element, runs.
+/// https://w3c.github.io/media-source/#end-of-stream-algorithm
+pub fn queue_media_source_failure_steps(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    failure_steps: MediaSourceFailureSteps,
+) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::queue_media_source_failure_steps(&mut main_thread, element, failure_steps);
+}
+
+/// Runs the steps for where the metadata of the MediaSource attached to `this`, a media element, is known.
+pub fn media_source_metadata_available(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    crate::html::media_data::metadata_parsed(&mut main_thread, element, false);
 }

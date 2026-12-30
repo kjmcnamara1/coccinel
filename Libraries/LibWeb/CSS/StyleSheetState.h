@@ -78,7 +78,6 @@ public:
     Optional<RustRule> parse_rule(Utf16View rule) const;
     RustRuleList parse_rules(Utf16View text) const;
 
-    void for_each_effective_rule_data(TraversalOrder, Function<void(RustRuleView const&, Utf16View)> const&) const;
     // Returns whether the match state of any media queries changed after evaluation.
     bool evaluate_media_queries(DOM::Document const&);
     bool evaluate_media_queries(DOM::Document const&, Parser::ValueParserFFI::NativeStyleSheetMediaEvaluation&);
@@ -87,6 +86,7 @@ public:
     ReadonlySpan<GC::Member<DOM::Node>> owning_documents_or_shadow_roots() const;
     void invalidate_owners();
     GC::Ptr<DOM::Document> owning_document() const;
+    GC::Ptr<DOM::Document> document_for_parsing() const;
     void set_disabled(bool);
     void for_each_owning_style_scope(Function<void(StyleScope const&)> const&) const;
 
@@ -102,9 +102,6 @@ public:
     Optional<::URL::URL> style_resource_base_url() const;
 
     bool constructed() const { return m_native_sheet.flag(RustStyleSheet::Flag::Constructed); }
-
-    // Whether the sheet was injected into its document from outside of it, as by a WebExtension. See StyleScope.
-    bool is_injected() const { return m_native_sheet.flag(RustStyleSheet::Flag::Injected); }
 
     void set_constructor_document(GC::Ptr<DOM::Document const>);
 
@@ -142,8 +139,6 @@ public:
 
     RustMediaList const& native_media_list() const { return m_native_sheet.media(); }
     void set_media(Utf16View);
-
-    void set_alternate(bool alternate) { m_native_sheet.set_flag(RustStyleSheet::Flag::Alternate, alternate); }
 
     bool is_origin_clean() const { return m_native_sheet.flag(RustStyleSheet::Flag::OriginClean); }
     void set_origin_clean(bool origin_clean) { m_native_sheet.set_flag(RustStyleSheet::Flag::OriginClean, origin_clean); }

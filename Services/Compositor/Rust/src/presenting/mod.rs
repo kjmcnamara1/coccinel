@@ -13,6 +13,7 @@ mod layer_overlay;
 mod layers;
 pub mod pacing;
 mod tile_keying;
+mod tile_surfaces;
 mod tiles;
 mod window_server;
 
@@ -20,7 +21,7 @@ use crate::backing_stores::{AllocationOutcome, BackingStores, Publication, Store
 use crate::context_scene::ContextScene;
 use crate::core::messages::display_list_timing_enabled;
 use crate::frame_inputs::FrameInputs;
-use crate::host::{ContextTimer, Host, PendingFrame, WebContentClientId};
+use crate::host::{ContextTimer, Host, PendingFrame, PresentationId, WebContentClientId};
 use crate::layer_plan::{LayerPlan, LayerPlanForFrame, PendingLayerPlan, StackPreparationTask};
 use crate::raster_host::{LiveContent, PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
 use crate::remote_layers::LayerOfContext;
@@ -41,6 +42,9 @@ use libcompositing_rust::display_list::replay::{
 };
 use libcompositing_rust::host::{FfiRaster, FfiRasterPainter};
 use libcompositing_rust::ipc_types::Compositing_CompositorLayersDescription as CompositorLayersDescription;
+use libcompositing_rust::ipc_types::compositor_presentation_client::messages::{
+    DidAddBackingStores, DidAllocateBackingStores, DidRetireBackingStores,
+};
 use libcompositing_rust::scrolling::DisplayList;
 use libgfx_rust::{
     AffineTransform, Color, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntPoint, IntRect, IntSize,
@@ -464,15 +468,18 @@ impl ContextPresenting {
         self.window_resize_in_progress = false;
     }
 
-    /// The viewport rect of the next frame, or of the frame presented last, at the viewport size.
-    pub fn viewport_rect_of_current_frame(&self) -> Option<IntRect> {
-        if self.viewport_size.is_empty() {
-            return None;
+    /// The viewport rect for a frame that the page didn't send. A paused page can't send one at a new viewport size, so
+    /// every such frame takes that size.
+    pub fn viewport_rect_to_present(&self, requested_rect: Option<IntRect>, page_is_paused: bool) -> Option<IntRect> {
+        let pending_rect = self.pending_present_frame.as_ref().map(|frame| frame.viewport_rect);
+        let known_rect = requested_rect.or(pending_rect);
+        if known_rect.is_some() && !page_is_paused {
+            return known_rect;
         }
-        let mut viewport_rect = match &self.pending_present_frame {
-            Some(pending_frame) => pending_frame.viewport_rect,
-            None => self.presented_frame.unwrap_or_default(),
-        };
+        if self.viewport_size.is_empty() {
+            return known_rect;
+        }
+        let mut viewport_rect = known_rect.or(self.presented_frame).unwrap_or_default();
         viewport_rect.width = self.viewport_size.width;
         viewport_rect.height = self.viewport_size.height;
         Some(viewport_rect)
@@ -484,7 +491,7 @@ impl ContextPresenting {
         env: &PresentingEnvironment<'_>,
         publication: StorePublication,
         gpu_sharing_allowed: bool,
-        presentation_id: Option<u64>,
+        presentation_id: Option<PresentationId>,
     ) -> StoreResizeOutcome {
         if !self.presents_to_client || self.backing_stores.is_rendering() {
             return StoreResizeOutcome::Unchanged;
@@ -507,8 +514,14 @@ impl ContextPresenting {
                 AllocationOutcome::ForViewer(stores) => {
                     if publication == StorePublication::Published {
                         let presentation_id = presentation_id.expect("published stores have a presentation");
-                        env.raster
-                            .publish_stores(presentation_id, env.context_id, false, stores);
+                        env.host.post_to_presentation(
+                            presentation_id,
+                            DidAllocateBackingStores {
+                                context_id: env.context_id,
+                                bitmap_ids: stores.bitmap_ids,
+                                backing_stores: stores.shared_images,
+                            },
+                        );
                     }
                     StoreResizeOutcome::ReallocatedForViewer
                 }
@@ -574,28 +587,35 @@ impl ContextPresenting {
     }
 
     fn publish_added_stores(
-        raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        presentation_id: Option<u64>,
+        presentation_id: Option<PresentationId>,
         stores: Publication,
     ) {
         if let Some(presentation_id) = presentation_id
             && !stores.bitmap_ids.is_empty()
         {
-            raster.publish_stores(presentation_id, context_id, true, stores);
+            host.post_to_presentation(
+                presentation_id,
+                DidAddBackingStores {
+                    context_id,
+                    bitmap_ids: stores.bitmap_ids,
+                    backing_stores: stores.shared_images,
+                },
+            );
         }
     }
 
     fn report_retired_stores(
-        raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        presentation_id: Option<u64>,
-        bitmap_ids: &[i32],
+        presentation_id: Option<PresentationId>,
+        bitmap_ids: Vec<i32>,
     ) {
         if let Some(presentation_id) = presentation_id
             && !bitmap_ids.is_empty()
         {
-            raster.retire_published_stores(presentation_id, context_id, bitmap_ids);
+            host.post_to_presentation(presentation_id, DidRetireBackingStores { context_id, bitmap_ids });
         }
     }
 
@@ -603,8 +623,9 @@ impl ContextPresenting {
     pub fn add_store_if_window_server_still_reads_every_released_store(
         &mut self,
         raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        publishing_presentation: Option<u64>,
+        publishing_presentation: Option<PresentationId>,
     ) -> bool {
         let Some(stores) = self
             .backing_stores
@@ -614,19 +635,19 @@ impl ContextPresenting {
         else {
             return false;
         };
-        Self::publish_added_stores(raster, context_id, publishing_presentation, stores);
+        Self::publish_added_stores(host, context_id, publishing_presentation, stores);
         true
     }
 
     /// Answers whether surplus stores are left.
     pub fn retire_idle_surplus_stores(
         &mut self,
-        raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        publishing_presentation: Option<u64>,
+        publishing_presentation: Option<PresentationId>,
     ) -> bool {
         let retired_bitmap_ids = self.backing_stores.retire_idle_surplus_stores();
-        Self::report_retired_stores(raster, context_id, publishing_presentation, &retired_bitmap_ids);
+        Self::report_retired_stores(host, context_id, publishing_presentation, retired_bitmap_ids);
         self.backing_stores.has_surplus_stores()
     }
 
@@ -653,12 +674,13 @@ impl ContextPresenting {
     pub fn start_over(
         &mut self,
         raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        publishing_presentation: Option<u64>,
+        publishing_presentation: Option<PresentationId>,
         purgeable_tiles: PurgeableTiles,
     ) -> bool {
         let retired_bitmap_ids = self.backing_stores.retire_every_store();
-        Self::report_retired_stores(raster, context_id, publishing_presentation, &retired_bitmap_ids);
+        Self::report_retired_stores(host, context_id, publishing_presentation, retired_bitmap_ids);
         raster.forget_images(context_id);
         self.layers.discard_pending_stack();
         let keeps_tiles = purgeable_tiles == PurgeableTiles::Keep && self.layers.tiles.let_system_purge_surfaces();
@@ -887,12 +909,13 @@ impl ContextPresenting {
         } else {
             self.pending_stack.plan.take()
         };
-        let (list, wanted) = wanted?;
+        let wanted = wanted?;
         let had_result = completed.is_some();
-        let reuse = || scene.reuse_layer_plan(&list, &wanted);
+        let reuse = || scene.reuse_layer_plan(&wanted);
         let adopt = || {
-            let (planned_for, prepared) = completed?.take();
-            (std::rc::Weak::ptr_eq(&list, &planned_for) && wanted.matches(&prepared.plan.inputs))
+            let prepared = completed?.take();
+            wanted
+                .matches(&prepared.plan.inputs)
                 .then(|| prepared.into_plan("taken"))
         };
         let prefer_held = matches!(request, LayerPlanRequest::PaintByParent)
@@ -907,13 +930,13 @@ impl ContextPresenting {
             (None, LayerPlanRequest::Present(_)) if had_result => ContextScene::make_layer_plan(wanted),
             (None, LayerPlanRequest::PaintByParent) => ContextScene::make_layer_plan(wanted),
             (None, LayerPlanRequest::Early(submit) | LayerPlanRequest::Present(submit)) => {
-                let (pending, task) = PendingLayerPlan::new(list, wanted);
+                let (pending, task) = PendingLayerPlan::new(wanted);
                 self.pending_stack.plan = Some(pending);
                 submit(task);
                 return Some(LayerPlanForFrame::Pending);
             }
         };
-        scene.hold_layer_plan(list, plan.clone());
+        scene.hold_layer_plan(plan.clone());
         Some(LayerPlanForFrame::Held(plan))
     }
 
@@ -1013,11 +1036,15 @@ impl ContextPresenting {
         }
     }
 
-    pub fn self_present_rect(&self) -> Option<IntRect> {
-        if self.presented_frame.is_some() {
-            return self.presented_frame;
-        }
-        (!self.viewport_size.is_empty()).then(|| rect_of_size(self.viewport_size))
+    pub fn queue_frame_for_changed_content(&mut self) -> bool {
+        let rect = self
+            .frame_rect_to_repaint()
+            .or_else(|| self.viewport_rect_to_present(None, false));
+        let Some(rect) = rect else {
+            return false;
+        };
+        self.queue_present_frame(PendingFrame::within(rect));
+        true
     }
 
     pub fn draws_canvas(&self, canvas_id: u64) -> bool {
@@ -1028,6 +1055,14 @@ impl ContextPresenting {
 
     pub fn did_submit_prepared_frame(&mut self, viewport_rect: IntRect) {
         self.presented_frame = Some(viewport_rect);
+    }
+
+    fn requeue_if_blocked(&mut self, frame: PendingFrame) -> bool {
+        if !self.is_present_blocked() {
+            return false;
+        }
+        self.queue_present_frame(frame);
+        true
     }
 
     fn is_present_blocked(&self) -> bool {
@@ -1108,8 +1143,7 @@ impl ContextPresenting {
         frame_inputs: Option<FrameInputs>,
         submit_stack_work: &dyn Fn(StackPreparationTask),
     ) -> Option<PreparedFrame> {
-        if self.is_present_blocked() {
-            self.queue_present_frame(pending_frame);
+        if self.requeue_if_blocked(pending_frame) {
             return None;
         }
         if !self.can_render_frame(display_list) {
@@ -1558,11 +1592,18 @@ impl ContextPresenting {
     fn allows_lcd_text(&self, env: &PresentingEnvironment<'_>, frame_inputs: &FrameInputs) -> bool {
         let tree = &frame_inputs.visual_context_tree;
         // LCD coverage follows the physical pixel grid.
-        self.backing_stores.publication() == StorePublication::Published
+        let frame_is_shown_on_physical_pixel_grid = match self.backing_stores.publication() {
+            StorePublication::Unpublished => false,
+            // The UI can resample a frame that it draws at a fractional scale.
+            StorePublication::Published => self.device_pixel_ratio.fract() == 0.0,
+            // DirectComposition shows each pixel of a frame as one pixel of the display, at any scale. The remote layers
+            // of macOS, which has no LCD text, never get here with a pixel order.
+            StorePublication::ShownInRemoteLayer => cfg!(windows),
+        };
+        frame_is_shown_on_physical_pixel_grid
             && !env.scales_frames_to_fit
             // A pinch from zoom 1 keeps the tiles it starts with, scaled, until it rasters at another scale.
             && frame_inputs.raster_scale == 1
-            && self.device_pixel_ratio.fract() == 0.0
             // A blend or backdrop filter that reads the root group needs its original isolation from the canvas fill.
             && !tree.blend_mode_or_backdrop_filter_reads_root_group()
     }
@@ -1684,6 +1725,123 @@ pub(crate) fn composite_inside_effects_of_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WINDOW: IntRect = IntRect::new(12, 80, 960, 540);
+    const FULLSCREEN: IntRect = IntRect::new(0, 0, 1920, 1080);
+
+    fn with_backing_stores() -> ContextPresenting {
+        use crate::backing_stores::NewStore;
+        use crate::surfaces::painting_surface::testing::surface_for_testing;
+
+        let mut presenting = ContextPresenting::new(true);
+        let stores = &mut presenting.backing_stores;
+        let publication = StorePublication::Unpublished;
+        let size = size_of(FULLSCREEN);
+        let allocation = stores.resize_if_needed(size, false, publication).unwrap();
+        stores.allocate(allocation, publication, false, &mut |_, size| {
+            Some(NewStore {
+                surface: surface_for_testing(size, 0),
+                window_server_surface: None,
+                shared_image_buffer: None,
+                shared_image: None,
+            })
+        });
+        presenting
+    }
+
+    #[test]
+    fn live_content_keeps_the_pending_page_rect() {
+        let mut presenting = with_backing_stores();
+        presenting.did_submit_prepared_frame(WINDOW);
+        presenting.set_viewport_size(size_of(FULLSCREEN), 1.0, false);
+        presenting.queue_present_frame(PendingFrame::within(FULLSCREEN));
+
+        let mut presented = Vec::new();
+        for _ in 0..3 {
+            assert!(presenting.queue_frame_for_changed_content());
+            let frame = presenting.take_pending_present_frame_if_unblocked().unwrap();
+            presented.push(frame.viewport_rect);
+            presenting.did_submit_prepared_frame(frame.viewport_rect);
+            assert!(presenting.take_pending_present_frame_if_unblocked().is_none());
+        }
+        assert_eq!(presented, [FULLSCREEN; 3]);
+    }
+
+    #[test]
+    fn leaving_fullscreen_keeps_the_last_of_several_page_rects() {
+        let mut presenting = ContextPresenting::new(true);
+        presenting.did_submit_prepared_frame(FULLSCREEN);
+        for rect in [IntRect::new(0, 0, 1280, 720), WINDOW] {
+            presenting.set_viewport_size(size_of(rect), 1.0, false);
+            presenting.queue_present_frame(PendingFrame::within(rect));
+            assert!(presenting.queue_frame_for_changed_content());
+        }
+        assert_eq!(presenting.frame_rect_to_repaint(), Some(WINDOW));
+    }
+
+    #[test]
+    fn a_blocked_resize_keeps_its_rect_and_full_repaint() {
+        let mut presenting = with_backing_stores();
+        presenting.did_submit_prepared_frame(WINDOW);
+        presenting.set_viewport_size(size_of(FULLSCREEN), 1.0, true);
+        presenting.present_next_frame_in_full();
+        presenting.queue_present_frame(PendingFrame::within(FULLSCREEN));
+        let frame = presenting.take_pending_present_frame_if_unblocked().unwrap();
+        let (store, _) = presenting.backing_stores.acquire_render_target().unwrap();
+        assert!(presenting.requeue_if_blocked(frame));
+        assert!(presenting.queue_frame_for_changed_content());
+        assert!(presenting.take_pending_present_frame_if_unblocked().is_none());
+        presenting.did_finish_gpu_present(store, size_of(WINDOW));
+        let frame = presenting.take_pending_present_frame_if_unblocked().unwrap();
+        assert!(presenting.window_resize_in_progress());
+        assert!(presenting.presents_next_frame_in_full);
+        assert_eq!(frame.viewport_rect, FULLSCREEN);
+    }
+
+    #[test]
+    fn live_content_in_a_nested_context_keeps_its_first_page_rect() {
+        let mut child = ContextPresenting::new(false);
+        child.set_viewport_size(size_of(WINDOW), 1.0, false);
+        child.queue_present_frame(PendingFrame::within(WINDOW));
+        let generation = child.frame_generation();
+        assert!(child.queue_frame_for_changed_content());
+        assert!(child.frame_generation() > generation);
+        assert_eq!(child.frame_rect_to_repaint(), Some(WINDOW));
+    }
+
+    #[test]
+    fn a_display_tick_keeps_the_pending_page_rect_during_another_resize() {
+        let mut presenting = ContextPresenting::new(true);
+        presenting.set_viewport_size(size_of(FULLSCREEN), 1.0, true);
+        presenting.queue_present_frame(PendingFrame::within(WINDOW));
+        assert_eq!(presenting.viewport_rect_to_present(None, false), Some(WINDOW));
+    }
+
+    #[test]
+    fn a_paused_page_is_repainted_at_the_new_viewport_size() {
+        let mut presenting = ContextPresenting::new(true);
+        presenting.did_submit_prepared_frame(WINDOW);
+        presenting.set_viewport_size(size_of(FULLSCREEN), 1.0, false);
+        let resized = IntRect::new(WINDOW.x, WINDOW.y, FULLSCREEN.width, FULLSCREEN.height);
+        assert_eq!(presenting.viewport_rect_to_present(None, true), Some(resized));
+
+        presenting.queue_present_frame(PendingFrame::within(WINDOW));
+        let rect = presenting.viewport_rect_to_present(None, true).unwrap();
+        assert_eq!(rect, resized);
+        presenting.queue_present_frame(PendingFrame::within(rect));
+
+        let scrolled = IntRect::new(WINDOW.x, WINDOW.y + 40, WINDOW.width, WINDOW.height);
+        assert_eq!(
+            presenting.viewport_rect_to_present(Some(scrolled), false),
+            Some(scrolled)
+        );
+        let resized = IntRect::new(scrolled.x, scrolled.y, FULLSCREEN.width, FULLSCREEN.height);
+        let rect = presenting.viewport_rect_to_present(Some(scrolled), true).unwrap();
+        assert_eq!(rect, resized);
+        presenting.queue_present_frame(PendingFrame::within(rect));
+        assert!(presenting.queue_frame_for_changed_content());
+        assert_eq!(presenting.frame_rect_to_repaint(), Some(resized));
+    }
 
     const UNSCALED: FloatSize = FloatSize {
         width: 1.0,

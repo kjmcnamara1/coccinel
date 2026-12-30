@@ -26,6 +26,7 @@ namespace Web::SVG::AttributeNames {
     __ENUMERATE_SVG_ATTRIBUTE(bias, "bias")                                             \
     __ENUMERATE_SVG_ATTRIBUTE(calcMode, "calcMode")                                     \
     __ENUMERATE_SVG_ATTRIBUTE(class_, "class")                                          \
+    __ENUMERATE_SVG_ATTRIBUTE(clip, "clip")                                             \
     __ENUMERATE_SVG_ATTRIBUTE(clip_path, "clip-path")                                   \
     __ENUMERATE_SVG_ATTRIBUTE(clip_rule, "clip-rule")                                   \
     __ENUMERATE_SVG_ATTRIBUTE(clipPathUnits, "clipPathUnits")                           \
@@ -130,6 +131,7 @@ namespace Web::SVG::AttributeNames {
     __ENUMERATE_SVG_ATTRIBUTE(scale, "scale")                                           \
     __ENUMERATE_SVG_ATTRIBUTE(seed, "seed")                                             \
     __ENUMERATE_SVG_ATTRIBUTE(shape_rendering, "shape-rendering")                       \
+    __ENUMERATE_SVG_ATTRIBUTE(side, "side")                                             \
     __ENUMERATE_SVG_ATTRIBUTE(slope, "slope")                                           \
     __ENUMERATE_SVG_ATTRIBUTE(specularConstant, "specularConstant")                     \
     __ENUMERATE_SVG_ATTRIBUTE(specularExponent, "specularExponent")                     \

@@ -12,7 +12,6 @@
 #include <AK/NonnullRefPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
-#include <LibCompositing/Scrolling/AsyncScrollingState.h>
 #include <LibCompositing/Types.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
@@ -26,7 +25,6 @@
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Page/Pointers.h>
 #include <LibWeb/Painting/Forward.h>
-#include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Page/EventResult.h>
@@ -46,9 +44,7 @@ enum class EventHandlerStep : uint8_t;
 enum class EventResult : uint8_t;
 enum class InputEventsTargetMovement : uint8_t;
 enum class InputType : uint8_t;
-enum class KeyScroll : uint8_t;
 enum class SelectedContentsCopy : uint8_t;
-enum class KeyboardActivationStep : uint8_t;
 
 }
 
@@ -162,7 +158,7 @@ private:
     void run_activation_behavior(DOM::Node const&, unsigned button, unsigned modifiers);
 
     EventResult finish_pointer_input(EventResult, PointerInputOutcome const&, u32 button, u32 modifiers, Optional<RemoteInputEventTarget>* remote_target);
-    void show_context_menu(ContextMenu const&, unsigned modifiers);
+    void show_context_menu(ContextMenu const&, unsigned modifiers, String extension_options);
 
     void note_hover_may_be_stale();
     bool has_committed_root_box() const;

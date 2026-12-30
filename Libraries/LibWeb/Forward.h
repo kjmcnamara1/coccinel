@@ -22,12 +22,6 @@
 #include <LibWeb/Export.h>
 #include <LibWebCommon/Forward.h>
 
-namespace Gfx {
-
-class Typeface;
-
-}
-
 namespace Web::Fetch::Engine {
 
 class FetchBodyDeliveryGate;
@@ -46,7 +40,6 @@ GC_UNTRACED_CAPTURE(Web::Fetch::Engine::FetchByteChannel);
 GC_UNTRACED_CAPTURE_WITH_ROOTED_CALLBACKS(Web::Fetch::Engine::FetchEngineRecord);
 GC_UNTRACED_CAPTURE(Web::Fetch::Engine::FetchLoad);
 GC_UNTRACED_CAPTURE_WITH_ROOTED_CALLBACKS(Web::Fetch::Engine::WholeBodyTransport);
-GC_UNTRACED_CAPTURE(Gfx::Typeface);
 GC_UNTRACED_CAPTURE(HTTP::HeaderList);
 GC_UNTRACED_CAPTURE(URL::URL);
 GC_UNTRACED_CAPTURE(URL::Origin);
@@ -71,7 +64,6 @@ struct RemoteInputEventTarget;
 namespace Web::Compositor {
 
 class CompositorConnection;
-class EncodedImage;
 class CompositorContextHandle;
 class CompositorHost;
 class NavigablePresenter;
@@ -82,8 +74,6 @@ namespace Web::Painting {
 
 class BackingStore;
 enum class PaintCommandCacheMode : u8;
-struct GradientPaintStyle;
-struct PatternPaintStyle;
 
 }
 
@@ -99,18 +89,9 @@ class TimelineView;
 namespace Web::Bindings {
 
 class Intrinsics;
-enum class NamedPropertyDeletionResult : u8;
 class Wrappable;
-class WrapperWorld;
-
-enum class WrapperWorldType : u8 {
-    Main,
-    Internal,
-    Extension,
-};
 
 enum class AudioContextLatencyCategory : u8;
-enum class CanPlayTypeResult : u8;
 enum class CanvasColorType : u8;
 enum class CanvasFillRule : u8;
 enum class CanvasDirection : u8;
@@ -168,8 +149,6 @@ class RTCRtpReceiver;
 class RTCRtpScriptTransform;
 class RTCRtpScriptTransformer;
 class RTCRtpSender;
-class RTCSFrameReceiverTransform;
-class RTCSFrameSenderTransform;
 class TransformedAudioSink;
 
 }
@@ -178,7 +157,6 @@ namespace Web::ContentSecurityPolicy {
 
 class Policy;
 class PolicyList;
-class Violation;
 
 }
 
@@ -197,11 +175,7 @@ class SubtleCrypto;
 
 namespace Web::CSS {
 
-enum class ElementBoxKind : u8;
-
 class CustomPropertyData;
-enum class IsAnimationOverlay : bool;
-class ColorStyleValue;
 class ComputedValues;
 class ComputedStyleRecordView;
 class CSSStyleProperties;
@@ -209,27 +183,15 @@ class RustDeclarationBlock;
 class StyleSheetState;
 class CursorStyleValue;
 class Display;
-class FontFace;
-class KeywordStyleValue;
-class Length;
-class LengthStyleValue;
-class NumberStyleValue;
-class Percentage;
-class PercentageStyleValue;
 class PropertyNameAndID;
 class StyleComputer;
-class StylePropertyMap;
 class StyleScope;
 class StyleSheetImport;
-class StyleValue;
-class StyleValueList;
 class URL;
 
-enum class FontFeatureValueType : u8;
 enum class Keyword : u16;
 enum class LayoutTreeRebuildRoot : u8;
 enum class PropertyID : u16;
-enum class ValueType : u8;
 
 enum class AbsoluteSize : u8;
 enum class AnchorSize : u8;
@@ -273,6 +235,7 @@ enum class RelativeSize : u8;
 enum class Repetition : u8;
 enum class RoundingStrategy : u8;
 enum class Scroller : u8;
+enum class SerializationMode : u8;
 enum class StepPosition : u8;
 enum class StrokeLinecap : u8;
 enum class StrokeLinejoin : u8;
@@ -284,14 +247,12 @@ enum class TextUnderlinePositionVertical : u8;
 enum class TransitionBehavior : u8;
 enum class WritingMode : u8;
 
+class RustStyleValueHandle;
 struct ColorResolutionStyle;
-struct CustomPropertyRegistration;
-struct LogicalAliasMappingContext;
 struct RequiredInvalidationAfterStyleChange;
 struct StyleProperty;
 
 using PaintOrderList = Array<PaintOrder, 3>;
-using StyleValueVector = Vector<ValueComparingNonnullRefPtr<StyleValue const>>;
 
 }
 
@@ -316,6 +277,7 @@ namespace Web::DOM::RustFFI {
 enum class SelectionAlteration : u8;
 enum class SelectionDirection : u8;
 enum class SelectionGranularity : u8;
+enum class UpdateLayoutReason : u8;
 struct PageHoverLink;
 
 }
@@ -336,38 +298,31 @@ class DocumentFragment;
 class DocumentLoadEventDelayer;
 class DocumentObserver;
 class DocumentType;
-class DOMEventListener;
 class DOMTokenList;
 class Element;
 class Event;
 class EventHandler;
 class EventTarget;
-class HTMLCollection;
 class NamedNodeMap;
 class Node;
 class NodeIdentity;
-class NodeList;
 class ParentNode;
 class Position;
 class ProcessingInstruction;
-class PseudoElement;
 class Range;
 class ShadowRoot;
 class StaticRange;
-class SubtreeInsertionScope;
-class SyntheticPseudoElement;
 class Text;
 class XMLDocument;
 
 enum class QuirksMode;
-enum class SetNeedsLayoutReason;
-enum class UpdateLayoutReason;
+enum class StyleEnvironmentChange : u8;
+using UpdateLayoutReason = RustFFI::UpdateLayoutReason;
 
 }
 
 namespace Web::Editing {
 
-class EditCommand;
 enum class HistoryAction : u8;
 
 }
@@ -463,7 +418,6 @@ class AutoplaySettings;
 class BrowsingContext;
 class CheckUnloadingCanceledState;
 class ClassicScript;
-class CustomElementDefinition;
 class CustomElementRegistry;
 class DecodedImageData;
 class DedicatedWorkerThreadLink;
@@ -553,7 +507,6 @@ class LocalNavigable;
 class LocalTraversableNavigable;
 class Location;
 class MediaError;
-class MediaStreamPlayback;
 class MessagePort;
 class Navigable;
 class NavigableContainer;
@@ -598,7 +551,6 @@ enum class SelectionDirection : u8;
 
 struct Agent;
 class ScriptAbortHandle;
-struct Environment;
 struct EnvironmentSettingsObject;
 struct NavigationParams;
 struct PreparedNavigation;
@@ -794,7 +746,6 @@ class SVGViewElement;
 
 namespace Web::UIEvents {
 
-struct MouseEventData;
 class UIEvent;
 
 }
@@ -850,14 +801,5 @@ class FormData;
 class XMLHttpRequest;
 
 struct FormDataEntry;
-
-}
-
-namespace Web::TrustedTypes {
-
-class TrustedHTML;
-class TrustedScript;
-class TrustedScriptURL;
-class TrustedTypePolicy;
 
 }

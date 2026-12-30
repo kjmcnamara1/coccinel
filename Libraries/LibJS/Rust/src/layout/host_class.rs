@@ -150,7 +150,32 @@ pub struct JSHostObjectHooks {
     pub error_data: Option<unsafe extern "C" fn(object: *mut JSObject) -> *mut c_void>,
     pub get_indexed_value: Option<unsafe extern "C" fn(object: *mut JSObject, index: u32) -> JSCompletion>,
     pub has_own_index: Option<unsafe extern "C" fn(object: *mut JSObject, index: u32) -> bool>,
+    pub index_of_object:
+        Option<unsafe extern "C" fn(object: *mut JSObject, value: *mut JSObject, start: u32, end: u32) -> JSValue>,
     pub preserve_identity: Option<unsafe extern "C" fn(object: *mut JSObject)>,
+}
+
+impl JSHostObjectHooks {
+    /// The hooks of an object whose internal methods are all the ordinary ones.
+    pub const ORDINARY: Self = Self {
+        get_prototype_of: None,
+        set_prototype_of: None,
+        is_extensible: None,
+        prevent_extensions: None,
+        get_own_property: None,
+        define_own_property: None,
+        has_property: None,
+        get: None,
+        set: None,
+        delete_property: None,
+        own_property_keys: None,
+        is_cacheable_for_inherited_property: None,
+        error_data: None,
+        get_indexed_value: None,
+        has_own_index: None,
+        index_of_object: None,
+        preserve_identity: None,
+    };
 }
 
 #[repr(C)]

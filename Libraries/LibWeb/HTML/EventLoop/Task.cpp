@@ -12,6 +12,7 @@
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
@@ -146,7 +147,12 @@ namespace Web::DOM::RustFFI {
 static_assert(to_underlying(TaskSource::DOMManipulation) == to_underlying(HTML::Task::Source::DOMManipulation));
 static_assert(to_underlying(TaskSource::UserInteraction) == to_underlying(HTML::Task::Source::UserInteraction));
 static_assert(to_underlying(TaskSource::Networking) == to_underlying(HTML::Task::Source::Networking));
+static_assert(to_underlying(TaskSource::NavigationAndTraversal) == to_underlying(HTML::Task::Source::NavigationAndTraversal));
 static_assert(to_underlying(TaskSource::Embed) == to_underlying(HTML::Task::Source::Embed));
+
+static_assert(to_underlying(TaskRetention::DroppedWithDocument) == to_underlying(HTML::Task::Retention::DroppedWithDocument));
+static_assert(to_underlying(TaskRetention::KeptUntilRunnable) == to_underlying(HTML::Task::Retention::KeptUntilRunnable));
+static_assert(to_underlying(TaskRetention::KeptUntilNodeDocumentIsFullyActive) == to_underlying(HTML::Task::Retention::KeptUntilNodeDocumentIsFullyActive));
 
 namespace {
 
@@ -172,7 +178,7 @@ public:
             rust_html_drop_node_task_steps(m_steps);
     }
 
-    void run(Node& node) { rust_html_run_node_task_steps(&node, exchange(m_steps, nullptr)); }
+    void run(Node& node, Node* other = nullptr) { rust_html_run_node_task_steps(&node, other, exchange(m_steps, nullptr)); }
 
 private:
     void* m_steps { nullptr };
@@ -180,14 +186,32 @@ private:
 
 }
 
-void web_html_queue_a_global_task(Node* node, TaskSource task_source, void* steps, void* discard_steps)
+u64 web_html_queue_a_global_task(Node* node, Node* other, TaskSource task_source, void* steps, void* discard_steps)
 {
     auto create_steps = [&](void* steps) {
-        return GC::create_function(GC::Heap::the(), GC::captures(*node, OwnedNodeTaskSteps { steps }), [](Node& node, OwnedNodeTaskSteps& steps) {
-            steps.run(node);
+        return GC::create_function(GC::Heap::the(), GC::captures(*node, GC::Ptr { other }, OwnedNodeTaskSteps { steps }), [](Node& node, GC::Ptr<Node>& other, OwnedNodeTaskSteps& steps) {
+            steps.run(node, other.ptr());
         });
     };
-    HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), HTML::relevant_settings_object(*node), create_steps(steps), HTML::Task::Priority::Normal, discard_steps ? create_steps(discard_steps).ptr() : nullptr);
+    auto task_id = HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), HTML::relevant_settings_object(*node), create_steps(steps), HTML::Task::Priority::Normal, discard_steps ? create_steps(discard_steps).ptr() : nullptr);
+    return task_id.value();
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
+void web_html_queue_a_task_without_a_document(Node* node, TaskSource task_source, void* steps)
+{
+    HTML::queue_a_task(static_cast<HTML::Task::Source>(task_source), nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(*node, OwnedNodeTaskSteps { steps }), [](Node& node, OwnedNodeTaskSteps& steps) {
+        steps.run(node);
+    }));
+}
+
+// https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task
+void web_html_queue_a_media_element_task(Node* element, TaskRetention retention, void* steps)
+{
+    HTML::queue_a_media_element_task(as<HTML::HTMLMediaElement>(*element), GC::create_function(GC::Heap::the(), GC::captures(OwnedNodeTaskSteps { steps }), [](OwnedNodeTaskSteps& steps, HTML::HTMLMediaElement& element) {
+        steps.run(element);
+    }),
+        static_cast<HTML::Task::Retention>(retention));
 }
 
 }

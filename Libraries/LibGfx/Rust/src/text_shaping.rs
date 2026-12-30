@@ -21,7 +21,7 @@ pub(crate) const TEXT_SHAPING_RESOLUTION: f32 = 64.0;
 
 unsafe extern "C" {
     fn ladybird_gfx_code_point_has_cursive_script_extension(code_point: u32) -> bool;
-    fn ladybird_gfx_code_point_is_default_ignorable(code_point: u32) -> bool;
+    pub(crate) safe fn ladybird_gfx_code_point_is_default_ignorable(code_point: u32) -> bool;
 }
 
 /// What HarfBuzz needs of a font to shape text with it.
@@ -369,7 +369,7 @@ fn cluster_takes_letter_spacing(text: &[u16], cluster_start: u32) -> bool {
     cluster_start as usize >= text.len() || !is_cursive_script(code_point_at(text, cluster_start as usize))
 }
 
-fn is_hangul_filler(code_point: u32) -> bool {
+pub(crate) fn is_hangul_filler(code_point: u32) -> bool {
     code_point == 0x115F || code_point == 0x1160 || code_point == 0x3164 || code_point == 0xFFA0
 }
 
@@ -490,8 +490,7 @@ pub(crate) fn shape_text(
                 has_hangul_filler = true;
                 continue;
             }
-            // SAFETY: The lookup reads only immutable Unicode tables.
-            if !unsafe { ladybird_gfx_code_point_is_default_ignorable(code_point) } {
+            if !ladybird_gfx_code_point_is_default_ignorable(code_point) {
                 return true;
             }
         }

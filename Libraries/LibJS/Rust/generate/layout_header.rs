@@ -346,10 +346,10 @@ pub fn generate() -> LayoutHeader {
         private_environment_in_frame,
         frame_id,
         program_counter,
-        yield_continuation,
         caller_is_construct,
         frame_initialized,
         suspend_kind,
+        yield_continuation,
         this_value,
         executable,
         caller_frame,
@@ -405,9 +405,7 @@ pub fn generate() -> LayoutHeader {
     w.section("TypedArrayBase");
     offset!(w, "TYPED_ARRAY_KIND", TypedArrayBase, kind);
     offset!(w, "TYPED_ARRAY_ELEMENT_SIZE", TypedArrayBase, element_size);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, window.length.length);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_ALTERNATIVE_INDEX", TypedArrayBase, window.length.alternative_index);
-    w.define("TYPED_ARRAY_ARRAY_LENGTH_LENGTH_ALTERNATIVE_INDEX", BYTE_LENGTH_LENGTH_INDEX);
+    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, window.length);
     offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, window.byte_offset);
 
     w.section("TypedArrayBase kinds");
@@ -466,6 +464,7 @@ pub fn generate() -> LayoutHeader {
         error_data,
         get_indexed_value,
         has_own_index,
+        index_of_object,
         preserve_identity,
     });
     check_host_object_abi_struct!(w, JSHostFunctionHooks { call, construct, finalize });

@@ -7,15 +7,19 @@
 //! The steps of the input of pointing devices that need the tree, style and layout of a document, for
 //! Bindings/Rust/src/ui_events and Bindings/Rust/src/page/pointers.
 
+use crate::dom::queries::hovered_element_of;
 use core::ptr::NonNull;
 
 use crate::css::css_pixels::CssPixelPoint;
+use crate::css::element_states;
 use crate::css::style::arrival_walk::record_hover;
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::tree::StyleNodeID;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
-use crate::dom::cssom_view::{MouseEventGeometry, document_and_host, forced_read, layout_node};
-use crate::dom::hooks::{self, GeometryRead};
+use crate::dom::cssom_view::{
+    ContentNavigablePointer, MouseEventGeometry, document_and_host, forced_read, layout_node,
+};
+use crate::dom::document::{self, UpdateLayoutReason};
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::visual_viewport;
@@ -23,8 +27,10 @@ use crate::html::hover_link::enclosing_link_element;
 pub use crate::html::input_interaction::{
     committed_slider_value, drag_slider_to, end_slider_drag, may_drag_slider, slider_dragged_by_press, slider_value,
 };
+use crate::html::navigable_container::natural_size_of_shown_content_document;
 use crate::html::offset_parent::flat_tree_parent_element;
 pub use crate::html::popover::LightDismissEventType;
+pub use crate::html::select_rendering::{choose_pressed_list_box_option, report_list_box_choice};
 use crate::html::{dialog, focus, mouse_selection, press_targets};
 use crate::layout::node_data::{
     GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, NodeKind, NodeSlotId,
@@ -34,11 +40,6 @@ use crate::painting::ffi::{event_dispatch_target_of_paintable, render_state_has_
 use crate::render_state::DocumentHost;
 use crate::render_state::mouse_event_is_outdated as host_mouse_event_is_outdated;
 use crate::stage::MainThread;
-
-unsafe extern "C" {
-    /// Makes `node`, or none where it is null, the hovered node of the document.
-    fn web_dom_document_set_hovered_node(document: &NodeCell, node: Option<&NodeCell>);
-}
 
 /// Notes that the boundary events of a pointer target a node of `document`, so that the removal of one moves the target.
 pub fn note_pointer_boundary_target(cx: impl OnMainThread, document: &NodeCell) {
@@ -54,21 +55,14 @@ pub fn set_hovered_node(cx: impl OnMainThread, document: &NodeCell, node: Option
     // The style's hover follows the node the events hover. A hover beside the host may have moved it already, while the
     // hovered node of the events stayed.
     let (main_thread, document_node) = main_thread_and_node(cx, document);
+    let hovered_node = node.map(|node| NodeRef::from_cell(node, &main_thread));
     if let Some(host) = document_and_host(&main_thread, document_node) {
-        // A node that is no element hovers the element it is inside of.
-        let element = node.and_then(|node| {
-            let (_, node) = main_thread_and_node(cx, node);
-            if node.is_element() {
-                Some(node)
-            } else {
-                node.parent().filter(|parent| parent.is_element())
-            }
-        });
-        let target = element.and_then(|element| element.read(&main_thread).core().style_node_id());
+        let target = hovered_node
+            .and_then(hovered_element_of)
+            .and_then(|element| element.read(&main_thread).core().style_node_id());
         record_hover(host, document_node, target);
     }
-    // SAFETY: The nodes are live.
-    unsafe { web_dom_document_set_hovered_node(document, node) };
+    document_node.document_core().set_hovered_node(hovered_node);
     if node.is_some() {
         note_pointer_boundary_target(cx, document);
     }
@@ -166,7 +160,12 @@ fn event_dispatch_target(
 /// committed box of its viewport.
 pub fn update_layout(cx: impl OnMainThread, document: &NodeCell) -> bool {
     let (mut main_thread, document) = main_thread_and_node(cx, document);
-    hooks::prepare_geometry_read(&mut main_thread, document, GeometryRead::MouseSelection).is_rendered
+    document::update_layout(
+        &mut main_thread,
+        document,
+        UpdateLayoutReason::EventHandlerHandleMouseDown,
+    );
+    document.cpp_flags().is_rendered()
 }
 
 /// What a hit test finds under a pointer.
@@ -310,17 +309,25 @@ pub fn box_of_viewport(cx: impl OnMainThread, document: &NodeCell) -> Option<Nod
 }
 
 /// The position in the viewport of the content navigable that the box in `slot` of the layout of `document` shows, of
-/// `position` in the visual viewport of the document, or none if that box shows no content navigable.
+/// `position` in the visual viewport of the document, or none if that box shows no content navigable, or `pointer` hits
+/// the container itself there.
 pub fn position_in_content_navigable(
     cx: impl OnMainThread,
     document: &NodeCell,
     slot: NodeSlotId,
     position: CssPixelPoint,
+    pointer: ContentNavigablePointer,
 ) -> Option<CssPixelPoint> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
-    let facts = hooks::prepare_geometry_read(&mut main_thread, document, GeometryRead::DocumentState);
-    let geometry = MouseEventGeometry::of_document(&main_thread, document, &facts);
-    geometry.position_in_content_navigable(slot, position)
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    let geometry = MouseEventGeometry::of_document(&main_thread, document);
+    // NB: The paint facts of the box have the natural size as of the last frame, which may be older than the layout.
+    let natural_size = document_and_host(&main_thread, document)?
+        .row_identities(forced_read())
+        .style_node(slot)
+        .and_then(|container| node_for_style_node(document, container.raw()))
+        .and_then(natural_size_of_shown_content_document)
+        .unwrap_or_default();
+    geometry.position_in_content_navigable(slot, &natural_size, position, pointer)
 }
 
 /// Whether the mouse event with the id `input_event_id` is older than the newest pointer move that `document` heard of,
@@ -381,6 +388,18 @@ pub fn document_element(cx: impl OnMainThread, document: &NodeCell) -> Option<No
 pub fn focused_area_of(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<NodeCell>> {
     let (_, document) = main_thread_and_node(cx, document);
     focus::focused_area(document).map(|node| NonNull::from(node.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
+pub fn set_being_activated(cx: impl OnMainThread, element: &NodeCell, active: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    element_states::set_being_activated(&mut main_thread, element, active);
+}
+
+/// https://drafts.csswg.org/selectors-4/#useraction-pseudos
+pub fn set_node_and_ancestors_being_activated(cx: impl OnMainThread, node: &NodeCell, active: bool) {
+    let (mut main_thread, node) = main_thread_and_node(cx, node);
+    element_states::set_node_and_ancestors_being_activated(&mut main_thread, Some(node), active);
 }
 
 /// Whether `node` is in a link, as the flat tree has it.

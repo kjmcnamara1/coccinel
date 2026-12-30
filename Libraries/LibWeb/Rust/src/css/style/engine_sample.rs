@@ -278,6 +278,17 @@ impl RetainedState {
             let group = crate::css::property_metadata::property_style_group_index(entry.property)?;
             let readers = match entry.property {
                 prop::COLOR => longhands.current_color_groups(),
+                // NB: Percentages in letter-spacing and word-spacing are of the font size.
+                prop::FONT_SIZE
+                    if [prop::LETTER_SPACING, prop::WORD_SPACING].iter().any(|&spacing| {
+                        matches!(
+                            longhands.effective_value(Some(overlay), spacing).optional_data(),
+                            Some(StyleValueData::Percentage { .. } | StyleValueData::Calculated { .. })
+                        )
+                    }) =>
+                {
+                    1 << group_index::INHERITED_TEXT
+                }
                 _ => 0,
             };
             Some(groups | 1 << group | readers)
@@ -375,8 +386,43 @@ impl RetainedState {
                 font: font_inputs,
                 defaults: &self.process_style.default_groups,
             };
+            // OPTIMIZATION: Where `color` is all the overlay changes of the inherited text group, only the colors in the
+            //               group can differ from those of the base record's. Patch them into a copy of that group.
+            let text = group_index::INHERITED_TEXT;
+            let patches_text_colors = groups & (1 << text) != 0
+                && !rebuilds_every_group
+                && !rebuilds_font
+                && longhands.same_record_as(view.longhands())
+                && overlay.entries().iter().all(|entry| {
+                    entry.property == prop::COLOR
+                        || crate::css::property_metadata::property_style_group_index(entry.property).map(usize::from)
+                            != Some(text)
+                });
+            let built_groups = if patches_text_colors {
+                groups & !(1 << text)
+            } else {
+                groups
+            };
             unsafe {
-                crate::css::table_group_builder::build_group_payloads(&source, groups, &build_inputs, &mut rebuilt);
+                crate::css::table_group_builder::build_group_payloads(
+                    &source,
+                    built_groups,
+                    &build_inputs,
+                    &mut rebuilt,
+                );
+            }
+            if patches_text_colors {
+                // SAFETY: We copied the base record's live inherited text payload above.
+                rebuilt[text] = unsafe {
+                    patch_group_payload(
+                        text,
+                        payloads[text],
+                        |values| {
+                            crate::css::table_group_builder::fill_inherited_text_colors(&source, &color_input, values);
+                        },
+                        GroupShares::new(&self.process_style.default_groups, text, None),
+                    )
+                };
             }
         }
         // A sample may add a will-change hint without changing any interaction longhand.
@@ -470,7 +516,7 @@ impl super::StyleEngine {
         node: StyleNodeID,
         record: u64,
         samples: super::animations::AnimationTimelineSamples<'_>,
-        transform_reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        transform_reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         bounds: super::style_invalidation::SampleBounds,
     ) -> Result<(super::layout_style::DerivedStyleRecord, AnimatedOverlay), NeedsHost> {
         use crate::css::animation as anim;
@@ -496,7 +542,11 @@ impl super::StyleEngine {
             {
                 Some(current_key) => {
                     composed.push(anim::SampledAnimationEffect {
-                        accumulated_iterations: timing.accumulated_iterations(effect.keyframe_set.as_deref(), samples),
+                        accumulated_iterations: timing.accumulated_iterations(
+                            effect.description(),
+                            samples,
+                            crate::animations::timing::EndpointInclusiveActiveInterval::No,
+                        ),
                         description: effect.description().clone(),
                         current_key,
                     });
@@ -564,7 +614,7 @@ impl super::StyleEngine {
         mut overlay: AnimatedOverlay,
         fresh: Option<&[super::effect_descriptions::PublishedEffect]>,
         composed: crate::css::style_compute::SampledEffects,
-        transform_reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        transform_reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         bounds: super::style_invalidation::SampleBounds,
         timeline_samples: super::animations::AnimationTimelineSamples<'_>,
     ) -> Result<(super::layout_style::DerivedStyleRecord, AnimatedOverlay), NeedsHost> {
@@ -579,7 +629,7 @@ impl super::StyleEngine {
                 timeline_samples,
             )?
             .outcome;
-        if outcome == crate::css::style_compute::FfiHostAnimationSampleOutcome::Cleared {
+        if outcome == crate::css::style_compute::HostAnimationSampleOutcome::Cleared {
             overlay = AnimatedOverlay::default();
         }
         let sample = self.compose_overlay_over_record(node, record, &overlay, bounds)?;
@@ -661,9 +711,9 @@ impl super::StyleEngine {
         overlay: &mut AnimatedOverlay,
         fresh: Option<&[super::effect_descriptions::PublishedEffect]>,
         composed: crate::css::style_compute::SampledEffects,
-        transform_reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        transform_reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         timeline_samples: super::animations::AnimationTimelineSamples<'_>,
-    ) -> Result<crate::css::style_compute::FfiHostAnimationSampleResult, NeedsHost> {
+    ) -> Result<crate::css::style_compute::HostAnimationSampleResult, NeedsHost> {
         let base = super::StyleRecordView::of_host_record(record).retained_record();
         let longhands = ViewLonghands::of_record(&base);
         // A keyframe substitutes against the custom properties of the element and of its parent, as the host's
@@ -727,7 +777,7 @@ impl super::StyleEngine {
             custom_property_registration_generation: inputs.custom_property_registration_generation,
             element_box_slot: crate::layout::node_data::NodeSlotId::INVALID.index,
         };
-        crate::css::style_compute::sample_without_host(
+        let result = crate::css::style_compute::sample_without_host(
             &input,
             overlay,
             self,
@@ -735,7 +785,18 @@ impl super::StyleEngine {
             composed,
             transform_reference_box,
             timeline_samples,
-        )
+        )?;
+        // NB: Only the host publishes custom properties, here those that follow the font, or no longer do.
+        let holds_following = self
+            .retained
+            .sampled_custom_property_store(node)
+            .flatten()
+            .is_some_and(|store| store.follows_animated_font());
+        match self.follow_animated_font(node, None, record, overlay) {
+            Some(following) if following.is_empty() && !holds_following => {}
+            _ => return Err(NeedsHost),
+        }
+        Ok(result)
     }
 
     /// The elements whose style a size query or container-relative unit decided below `container`, whose content box a

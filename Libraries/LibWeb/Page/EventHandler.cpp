@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonObject.h>
 #include <AK/Math.h>
 #include <LibGC/Heap.h>
 #include <LibURL/Parser.h>
@@ -33,7 +34,6 @@
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/EventHandler.h>
@@ -140,6 +140,7 @@ EventResult EventHandler::handle_mouse_input(MouseInput input, Optional<RemoteIn
 // Does what the input of a pointer left to do here.
 EventResult EventHandler::finish_pointer_input(EventResult result, PointerInputOutcome const& outcome, u32 button, u32 modifiers, Optional<RemoteInputEventTarget>* remote_target)
 {
+    auto extension_options = outcome.context_menu.extension_options ? Utf16String::adopt_raw(outcome.context_menu.extension_options).to_utf8() : String {};
     auto& page = m_navigable->page();
     if (auto remote_container = outcome.remote_container) {
         if (!remote_target)
@@ -159,7 +160,7 @@ EventResult EventHandler::finish_pointer_input(EventResult result, PointerInputO
     }
     if (auto document = outcome.context_menu.document) {
         if (auto navigable = document->navigable())
-            navigable->event_handler().show_context_menu(outcome.context_menu, modifiers);
+            navigable->event_handler().show_context_menu(outcome.context_menu, modifiers, move(extension_options));
     }
     return result;
 }
@@ -303,7 +304,7 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
         return false;
     web_page_pointers_update_hover(*m_pointers, mouse_context(), {
                                                                      .cause = HoverUpdate::Cause::PointerRests,
-                                                                     .hovered_node = document->hovered_node(),
+                                                                     .hovered_node = document->hovered_node().ptr(),
                                                                      .has_visual_animation_sample_time = sample_time.has_value(),
                                                                      .visual_animation_sample_time_nanoseconds = sample_time.value_or(0),
                                                                  });
@@ -334,7 +335,7 @@ EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() co
 
     // Remember the entire composed path even when scrolling is blocked: removing a listener on it can make the
     // next snapshot eligible. These weak dependencies let mutations elsewhere avoid invalidating keyboard routing.
-    auto event = UIEvents::create_keyboard_event_from_platform_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document)), UIEvents::EventNames::keydown, UIEvents::Key_Space, 0, ' ', false);
+    auto event = UIEvents::create_keyboard_event_from_platform_event(UIEvents::EventNames::keydown, UIEvents::Key_Space, 0, ' ', false);
     DOM::EventTarget* event_target = focused_area.ptr();
     if (!event_target)
         event_target = document->body() ?: &document->root();
@@ -415,7 +416,7 @@ EventResult EventHandler::handle_keydown(Web::KeyEvent const& event, bool was_le
     // Using the keyboard means focus is indicated again, even if a click moved it last. A shortcut, with Ctrl, Alt, or
     // Super held, doesn't count.
     if (!(event.modifiers & (UIEvents::KeyModifier::Mod_Alt | UIEvents::KeyModifier::Mod_Ctrl | UIEvents::KeyModifier::Mod_Super)))
-        document->note_keyboard_interaction();
+        DOM::RustFFI::rust_html_note_keyboard_interaction(document.ptr());
 
     auto key = key_stroke_of(event);
     key.async_scroll_performed_default_action |= was_left_behind_by_compositor;
@@ -502,6 +503,7 @@ EventResult EventHandler::handle_pinch_event(CSSPixelPoint point, PinchEvent con
     if (!document || !document->is_fully_active())
         return EventResult::Dropped;
 
+    HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
     HTML::web_navigable_scrolling_zoom_visual_viewport(m_navigable->scrolling(), HTML::VisualViewportZoom::ByPinch, point, event.scale_delta);
     return EventResult::Handled;
 }
@@ -625,9 +627,9 @@ DOM::RustFFI::EventResult EventHandler::key_input_step(DOM::Node* node, DOM::Rus
     case Step::PastePlainText:
         return to_rust(handler.perform_paste_action(Clipboard::PasteMode::PlainTextOnly));
     case Step::DismissTextFragmentIndication:
-        if (document.text_fragment_ranges().is_empty())
+        if (!DOM::RustFFI::rust_html_has_text_fragment_ranges(&document))
             return DOM::RustFFI::EventResult::Accepted;
-        document.dismiss_text_fragment_indication();
+        DOM::RustFFI::rust_html_dismiss_text_fragment_indication(&document);
         document.set_needs_repaint(Badge<EventHandler> {});
         return DOM::RustFFI::EventResult::Handled;
     }
@@ -696,7 +698,29 @@ private:
     Optional<Utf16String> m_url;
 };
 
-void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers)
+// The label that menus.onShown and menus.onClicked report for a link. Use the same plain text as copying
+// its contents would give, including the alternative text of an image inside the link.
+static String link_text_for_context_menu(DOM::Element& link, URL::URL const& url)
+{
+    auto range = DOM::Range::create(link, 0, link, link.length());
+    auto text = Utf16String::adopt_raw(DOM::RustFFI::rust_editing_serialize_range_as_plain_text_for_clipboard(range.ptr()));
+    auto label = MUST(text.to_utf8().trim_whitespace());
+    if (label.is_empty())
+        label = MUST(link.get_attribute_value(HTML::AttributeNames::title).to_utf8().trim_whitespace());
+    if (label.is_empty())
+        label = MUST(link.get_attribute_value(HTML::AttributeNames::alt).to_utf8().trim_whitespace());
+    if (label.is_empty())
+        label = url.serialize();
+
+    // Never send more than a menu event can carry.
+    constexpr size_t max_link_text_length = 64 * 1024;
+    if (label.byte_count() <= max_link_text_length)
+        return label;
+    auto points = label.code_points();
+    return MUST(String::from_utf8(points.unicode_substring_view(0, min(points.length(), max_link_text_length)).as_string()));
+}
+
+void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers, String extension_options)
 {
     auto document = m_navigable->active_document();
     if (!document)
@@ -708,7 +732,14 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
     ContextMenuTarget target {};
     if (!web_page_find_context_menu_target(menu, target))
         return;
-    auto [context_menu_node, image_element, link] = target;
+    auto [context_menu_node, image_element, link, target_element_id] = target;
+
+    JsonObject options;
+    if (target_element_id)
+        options.set("targetElementId"sv, target_element_id);
+    if (!extension_options.is_empty())
+        options.set("override"sv, move(extension_options));
+    extension_options = options.serialized();
 
     auto local_root_id = m_navigable->local_root()->id();
     auto page_viewport_position = m_navigable->to_page_position(menu.viewport_position);
@@ -719,9 +750,12 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
     };
 
     Optional<URL::URL> link_url;
+    String link_text;
     Optional<ByteString> link_download_filename;
     if (link) {
         link_url = document->encoding_parse_url(link->hyperlink_href());
+        if (link_url.has_value())
+            link_text = link_text_for_context_menu(*link, *link_url);
         link_download_filename = link->attribute(HTML::AttributeNames::download).map([](auto const& filename) {
             return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
         });
@@ -751,15 +785,18 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
         auto navigation = HTML::prepare_navigation_from_document(image_element->document(), image_url.release_value(), ReferrerPolicy::ReferrerPolicy::EmptyString);
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Image, .target = *image_element, .position = page_viewport_position, .link_url = move(link_url), .image_mime_type = image_mime_type });
         m_navigable->page().did_request_image_context_menu(image_element->unique_id());
-        m_navigable->page().client().page_did_request_image_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), "", modifiers, image_can_be_copied, move(link_navigation), move(link_download_filename), move(image_mime_type), HTML::image_request_settings(*image_element));
+        m_navigable->page().client().page_did_request_image_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), move(link_text), modifiers, image_can_be_copied, move(link_navigation), move(link_download_filename), move(image_mime_type), HTML::image_request_settings(*image_element), move(extension_options));
     } else if (link) {
         // A selected range is only offered when the click lands within it.
         ContextMenuText text;
         web_page_pointers_select_text_for_context_menu(pointers(), menu, link.ptr(), text);
         if (link_url.has_value()) {
             auto navigation = HTML::prepare_navigation_from_document(*document, link_url.release_value(), link->hyperlink_referrer_policy());
+            Utf16String selected_text;
+            if (text.has_selection)
+                selected_text = m_navigable->selected_text();
             m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Link, .target = *link, .position = page_viewport_position });
-            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), link->get_attribute_value(HTML::AttributeNames::target).to_byte_string(), modifiers, text_range_for(text), move(link_download_filename));
+            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), move(link_text), modifiers, move(selected_text), text_range_for(text), move(link_download_filename), move(extension_options));
         }
     } else if (is<HTML::HTMLMediaElement>(*context_menu_node)) {
         auto& media_element = as<HTML::HTMLMediaElement>(*context_menu_node);
@@ -769,27 +806,27 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
         // A media element without a source, or one whose source does not resolve against the document's base
         // URL, has no URL to open or copy.
         Optional<URL::URL> media_url;
-        if (auto const& current_src = media_element.current_src(); !current_src.is_empty())
+        if (auto const& current_src = HTML::media_current_src(media_element); !current_src.is_empty())
             media_url = media_element.document().encoding_parse_url(current_src);
 
         Page::MediaContextMenu menu {
             .media_url = move(media_url),
             .is_video = is_video,
-            .is_playing = media_element.potentially_playing(),
-            .is_muted = media_element.muted(),
+            .is_playing = HTML::is_media_potentially_playing(media_element),
+            .is_muted = HTML::is_media_muted(media_element),
             .has_user_agent_controls = media_element.has_attribute(HTML::AttributeNames::controls),
             .is_looping = media_element.has_attribute(HTML::AttributeNames::loop),
-            .is_showing_statistics = media_element.is_showing_statistics(),
+            .is_showing_statistics = HTML::is_media_showing_statistics(media_element),
             .is_fullscreen = is_video && media_element.is_fullscreen_element(),
             .is_picture_in_picture = media_element.is_picture_in_picture_element(),
-            .can_enter_picture_in_picture = is_video && video_element->can_enter_picture_in_picture(),
+            .can_enter_picture_in_picture = is_video && HTML::can_enter_picture_in_picture(*video_element),
             .playback_rate = {},
         };
-        if (media_element.can_change_playback_rate())
-            menu.playback_rate = media_element.playback_rate();
+        if (HTML::can_change_media_playback_rate(media_element))
+            menu.playback_rate = HTML::media_playback_rate(media_element);
 
         Optional<BlobURLForContextMenu> blob_url;
-        if (auto fetched_url = media_element.fetched_url(); fetched_url.has_value())
+        if (auto fetched_url = HTML::media_fetched_url(media_element); fetched_url.has_value())
             blob_url.emplace(media_element.document(), *fetched_url);
 
         auto navigation = menu.media_url.map([&](auto const& current_src) {
@@ -797,7 +834,7 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
             return HTML::prepare_navigation_from_document(media_element.document(), url.value_or(current_src), ReferrerPolicy::ReferrerPolicy::EmptyString);
         });
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Media, .target = media_element, .position = page_viewport_position, .media = menu });
-        m_navigable->page().did_request_media_context_menu(media_element.unique_id(), local_root_id, m_navigable->id(), page_viewport_position, "", modifiers, menu, move(navigation), { .cors_setting = media_element.crossorigin() });
+        m_navigable->page().did_request_media_context_menu(media_element.unique_id(), local_root_id, m_navigable->id(), page_viewport_position, "", modifiers, menu, move(navigation), { .cors_setting = HTML::media_cors_setting(media_element) }, move(extension_options));
     } else {
         ContextMenuText text;
         web_page_pointers_select_text_for_context_menu(pointers(), menu, nullptr, text);
@@ -807,7 +844,7 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
 
         auto for_input_events_target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) ? ContextMenuForInputEventsTarget::Yes : ContextMenuForInputEventsTarget::No;
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Page, .target = *context_menu_node, .position = page_viewport_position });
-        m_navigable->page().client().page_did_request_context_menu(local_root_id, m_navigable->id(), page_viewport_position, for_input_events_target, move(misspelled_word), text_range_for(text));
+        m_navigable->page().client().page_did_request_context_menu(local_root_id, m_navigable->id(), page_viewport_position, for_input_events_target, move(misspelled_word), text_range_for(text), move(extension_options));
     }
 }
 
@@ -884,7 +921,7 @@ bool web_page_show_image_cursor(DOM::Document* document, CSS::ComputedValuesFFI:
     if (!cursor_style_value)
         cursor_style_value = CSS::ComputedValues::InheritedUIValues::cursor_style_value(*cursor);
     VERIFY(cursor_style_value);
-    auto image = Layout::RustFFI::layout_style_cursor_image(arena.host(), owner_slot, index, cursor_style_value->rust_style_value_data());
+    auto image = Layout::RustFFI::layout_style_cursor_image(arena.host(), owner_slot, index, cursor_style_value->value().data());
     auto image_cursor = cursor_style_value->make_image_cursor(layout_node, image);
     if (!image_cursor.has_value())
         return false;

@@ -23,10 +23,11 @@ use libcore_rust::event_loop_handle::LoopBoundWeak;
 use libipc_rust::transport::Transport;
 use libipc_rust::{Decoder, Encoder, TransportHandle};
 use libjs_rust::api::{
-    CellRoot, DeferGc, EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Realm, Trace, Value, Vm, is_host_instance_of,
+    CellRoot, DeferGc, EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Realm, RecordedCell, Trace, Value, Vm,
+    is_host_instance_of,
 };
 
-use crate::bindings::event_target::{CppEventTarget, GetTheParent, set_event_handler_attribute};
+use crate::bindings::event_target::{CppEventTarget, set_event_handler_attribute};
 use crate::bindings::interface::{
     Interface, Ref, Wrappable, Wrapped, allocate, implementation_if_wrapper, implementation_of,
     with_temporary_execution_context,
@@ -58,7 +59,7 @@ pub(crate) struct MessagePort {
     message_event_target: GcRefCell<CppEventTarget>,
 
     // The port this port is entangled with, if that port is in this agent. A port entangled over a transport has none.
-    remote_port: Cell<Option<Ref<MessagePort>>>,
+    remote_port: RecordedCell<Option<Ref<MessagePort>>>,
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#has-been-shipped
     has_been_shipped: Cell<bool>,
@@ -107,12 +108,6 @@ impl Wrappable for MessagePort {
     }
 }
 
-impl GetTheParent for MessagePort {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 /// The ports of the thread's agent, which disentangle_ports_of_realm() visits: references that do not keep them alive,
 /// which a collected port leaves empty. The empty ones are pruned once the list has grown to twice what was live after
 /// the last pruning.
@@ -150,7 +145,7 @@ impl MessagePort {
             message_event_target: GcRefCell::new(event_target.clone()),
             event_target,
             realm,
-            remote_port: Cell::new(None),
+            remote_port: RecordedCell::new(None),
             has_been_shipped: Cell::new(false),
             has_ever_been_entangled: Cell::new(false),
             fail_next_transfer_for_testing: Cell::new(false),
@@ -326,9 +321,9 @@ impl MessagePort {
 
         // 2. If transfer contains sourcePort, then throw a "DataCloneError" DOMException.
         if Self::transfer_list_contains(transfer, this) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "DataCloneError",
-                Utf16String::from_ascii(b"Cannot transfer a MessagePort to itself"),
+                "Cannot transfer a MessagePort to itself",
             ));
         }
 
@@ -507,7 +502,6 @@ impl MessagePort {
                 // If this throws an exception, catch it, fire an event named messageerror at messageEventTarget, using MessageEvent, and then return.
                 let event = MessageEvent::create(
                     vm,
-                    target_realm,
                     &Utf16String::from_utf8("messageerror"),
                     MessageEventInit::new(vm),
                     None,
@@ -532,7 +526,7 @@ impl MessagePort {
             let mut event_init = MessageEventInit::new(vm);
             event_init.data = message_clone.into();
             event_init.ports = new_ports;
-            let event = MessageEvent::create(vm, target_realm, &Utf16String::from_utf8("message"), event_init, None);
+            let event = MessageEvent::create(vm, &Utf16String::from_utf8("message"), event_init, None);
             message_event_target.dispatch_event(event);
         });
     }
@@ -663,10 +657,7 @@ impl Transferable for MessagePort {
         let vm = cx.vm();
 
         if this.is_entangled() && this.fail_next_transfer_for_testing.replace(false) {
-            return Err(Exception::Dom(
-                "DataCloneError",
-                Utf16String::from_ascii(b"Forced MessagePort transfer failure"),
-            ));
+            return Err(Exception::dom("DataCloneError", "Forced MessagePort transfer failure"));
         }
 
         // 1. Set value's has been shipped flag to true.
@@ -922,10 +913,11 @@ impl MessagePortTransport {
             return false;
         };
         let mut encoder = Encoder::new();
-        message.encode_into(&mut encoder).expect("a message record encodes");
+        if let Err(error) = message.encode_into(&mut encoder) {
+            ak::warnln!("Failed to encode message: {error:?}");
+            return false;
+        }
         let (bytes, attachments) = encoder.finish();
-        assert!(bytes.len() <= libipc_rust::MAX_MESSAGE_PAYLOAD_SIZE);
-        assert!(attachments.len() <= libipc_rust::MAX_MESSAGE_ATTACHMENT_COUNT);
         if let Err(error) = socket.post_message(bytes, attachments) {
             ak::warnln!("Failed to post message: {error}");
             return false;

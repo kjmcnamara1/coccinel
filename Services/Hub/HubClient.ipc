@@ -31,6 +31,8 @@
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionOmnibox.h>
+#include <LibWebView/ExtensionButton.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/FileDownloader.h>
@@ -99,15 +101,27 @@ struct WebView::ExtensionHistoryPage {
     String url;
     Optional<String> title;
     i64 visit_count;
-    UnixDateTime last_visit_time;
+    i64 typed_count;
+    i64 last_visit_time_in_milliseconds;
+    Optional<String> favicon;
+}
+
+[ExistingCpp]
+struct WebView::ExtensionHistoryVisit {
+    URL::URL url;
+    Optional<String> title;
+    i64 time_in_milliseconds;
+    WebView::HistoryVisitTransition transition;
 }
 
 [ExistingCpp]
 struct WebView::ExtensionHistorySearch {
     String text;
-    UnixDateTime visited_since;
-    UnixDateTime visited_until;
+    i64 visited_since_in_milliseconds;
+    i64 visited_until_in_milliseconds;
     u32 max_results;
+    WebView::ExtensionHistorySearch::Order order;
+    bool with_favicons;
 }
 
 [ExistingCpp]
@@ -118,6 +132,7 @@ struct WebView::WindowRequest {
     u64 window_key;
     bool pinned;
     Vector<URL::URL> urls;
+    bool allow_scripts_to_close;
     String extension_name;
     Optional<bool> focused;
     Optional<WebView::WindowState> state;
@@ -127,6 +142,7 @@ struct WebView::WindowRequest {
     Optional<i32> width;
     Optional<i32> height;
     bool draw_attention;
+    Optional<String> title_preface;
     bool is_private;
 }
 
@@ -216,12 +232,29 @@ struct Hub::DownloadState {
     Vector<WebView::FileDownloader::SegmentProgress> segments;
 }
 
+[ExistingCpp]
+struct WebView::ExtensionOmnibox::Suggestion {
+    u64 id;
+    String content;
+    String description;
+    bool deletable;
+}
+
+struct Hub::ExtensionKeyword {
+    u64 load_serial;
+    String keyword;
+    String description;
+    bool runs_in_private_windows;
+}
+
 // What the toolbar button of an extension shows, with its texts as the UI may show them.
 struct Hub::ExtensionActionState {
     // The tooltip of the button.
     String title;
     // The icon of the button, once it is decoded, if the extension has one.
     Optional<Gfx::ShareableBitmap> icon;
+    // The icon for a dark surface, unless the extension set one with setIcon().
+    Optional<Gfx::ShareableBitmap> dark_icon;
     // The text of the badge over the icon, if any, and its colors, if the extension set them. Otherwise they are the
     // UI's own.
     String badge_text;
@@ -246,11 +279,11 @@ struct Hub::ExtensionAction {
     Vector<Hub::ExtensionActionTab> tabs;
     // Whether the button shows in the toolbar, rather than only in the extensions menu.
     bool pinned;
-    // Whether the button is a page action, which shows only for the tabs that it is enabled for.
-    bool is_page_action;
+    WebView::ExtensionButton button;
     // Whether the extension has an options page, which the menu of the button opens.
     bool has_options_page;
-    bool is_sidebar;
+    // A second or third entry of this extension in the menu names its function.
+    bool secondary;
     // Whether the extension runs in private windows, where the button does nothing otherwise.
     bool runs_in_private_windows;
 }
@@ -319,6 +352,7 @@ struct Hub::UIInfo {
 
 // What the UI needs from the Hub before it can show anything.
 struct Hub::InitialState {
+    Optional<URL::URL> new_tab_page_override;
     ByteString settings_json;
     ByteString config_directory;
     ByteString data_directory;
@@ -351,6 +385,9 @@ struct WebView::ExtensionMenuItem {
     String title;
     bool enabled;
     bool checked;
+    Gfx::IntSize icon_size;
+    ByteBuffer icon_rgba;
+    bool icon_is_premultiplied;
 }
 
 [ExistingCpp]
@@ -358,6 +395,7 @@ struct WebView::ExtensionMenu {
     String extension_id;
     String extension_name;
     Vector<WebView::ExtensionMenuItem> items;
+    bool icons_only;
 }
 
 [ExistingCpp]
@@ -366,6 +404,7 @@ struct WebView::ContextMenuRequest {
     WebView::ContextMenuKind kind;
     Gfx::IntPoint widget_position;
     bool is_editable;
+    bool has_selection;
     Optional<String> selected_text;
     Optional<WebView::DictionaryLookup> dictionary_lookup;
     Gfx::IntPoint dictionary_lookup_position;
@@ -377,6 +416,8 @@ struct WebView::ContextMenuRequest {
     Optional<URL::URL> resource_url;
     bool image_can_be_copied;
     Optional<Web::MediaContextMenu> media;
+    Optional<String> overriding_extension;
+    bool hide_default_items;
     Vector<WebView::ExtensionMenu> extension_menus;
 }
 
@@ -402,6 +443,8 @@ struct Hub::TranslationTarget {
 struct Hub::ViewState {
     URL::URL url;
     URL::URL displayed_url;
+    Optional<URL::URL> deferred_first_load;
+    Optional<URL::URL> extension_document_url;
     Utf16String title;
     String handle;
     bool is_loading;
@@ -446,12 +489,15 @@ endpoint HubClient
     pip_hide(u64 view_id) =|
     pip_set_video_size(u64 view_id, Gfx::IntSize video_size) =|
     pip_close(u64 view_id) =|
-    extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts) =|
+    new_tab_page_override_changed(Optional<URL::URL> url) =|
+    extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion> suggestions) =|
+    extension_default_suggestion_changed(u64 load_serial, String description) =|
+    extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords) =|
     extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) =|
     extension_sidebar_open(u64 view_id, u64 window_key, String extension_id) =|
     extension_sidebar_visibility(u64 view_id, bool visible) =|
     extension_sidebar_close(u64 view_id) =|
-    extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) =|
+    extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, WebView::ExtensionButton button, Gfx::IntSize size) =|
     extension_popup_resize(u64 view_id, Gfx::IntSize size) =|
     extension_popup_show(u64 view_id) =|
     extension_popup_close(u64 view_id) =|
@@ -474,6 +520,8 @@ endpoint HubClient
     translator_translate(u64 session_id, Web::TranslationUnit unit) => async (Optional<Vector<Web::TranslationRun>> runs)
     translator_open_language_download_settings() =|
     capture_request_authorization(WebView::CaptureDevice device) => async (WebView::CaptureAuthorization authorization)
+    system_prompt_did_open() =|
+    system_prompt_did_close() =|
     default_browser_make_default() => async (WebView::MakeDefaultBrowserResult result)
     gamepad_start(bool ignore_system_gamepads) =|
     gamepad_set_polling(bool polling) =|
@@ -511,13 +559,20 @@ endpoint HubClient
     app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) =|
     // A request of extensions for the UI's tabs and windows. See LibWebView/ExtensionTabs.h.
     window_request(WebView::WindowRequest request) => async (Optional<String> error, Optional<u64> window_key)
-    extension_history_search(WebView::ExtensionHistorySearch search) => async (Vector<WebView::ExtensionHistoryPage> pages)
+    extension_idle_time() => async (u64 seconds)
+    extension_history_search(WebView::ExtensionHistorySearch search) => async (Optional<Vector<WebView::ExtensionHistoryPage>> pages)
+    extension_add_history_visit(WebView::ExtensionHistoryVisit visit) => async (bool recorded)
+    extension_remove_history_entry(URL::URL url) => async (bool success)
+    extension_clear_history() => async (bool success)
     extension_bookmarks_read() => async (String items_json)
-    extension_read_closed_tabs() => async (String closed_tabs_json)
-    extension_restore_closed_tab(Optional<u64> closed_tab_id) => async (Optional<String> error, u64 tab_id)
+    extension_bookmarks_edit(String edit_json) => async (String result_json)
+    extension_read_closed_sessions(u64 max_results) => async (String closed_sessions_json)
+    extension_forget_closed_session(Optional<u64> source_window_key, u64 closed_session_id, bool is_window) => async (bool forgotten)
+    extension_restore_closed_session(Optional<u64> closed_session_id) => async (Optional<String> error, u64 tab_id, Optional<u64> window_key)
     app_display_error_dialog(String message) =|
     app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) =|
-    app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod install_method, WebView::UpdateCheckTrigger trigger) =|
+    app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod install_method, bool has_artifact, WebView::UpdateCheckTrigger trigger) =|
+    app_finish_update_download(String version, WebView::UpdateDownloadResult result, ByteString path) =|
     app_display_download_confirmation_dialog(String download_name, ByteString path) =|
     app_read_clipboard_text(WebView::Application::ClipboardType type) => async (Utf16String text)
     app_read_clipboard_item() => async (Web::Clipboard::SystemClipboardItem item)
@@ -528,6 +583,7 @@ endpoint HubClient
     web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) =|
     web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_closed(u64 web_ui_id) =|
+    view_refresh_extension_menu(u64 view_id, u64 request_id, WebView::ExtensionMenu menu) =|
     view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) =|
     view_session_history_changed(u64 view_id, WebView::SessionHistorySnapshot history, URL::URL url) =|
     view_visited_page(u64 view_id, URL::URL url, Optional<String> title, WebView::HistoryVisitTransition transition) =|
@@ -565,12 +621,12 @@ endpoint HubClient
     view_finish_handling_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|
     view_release_input(u64 view_id, u64 input_id) =|
     view_state_changed(u64 view_id, Hub::ViewState state) =|
-    view_load_start(u64 view_id) =|
     view_load_finish(u64 view_id, URL::URL url) =|
     view_activate_tab(u64 view_id) =|
     view_activate_tab_and_window(u64 view_id) =|
     view_close(u64 view_id) =|
-    view_discard(u64 view_id) =|
+    view_set_tab_successor(u64 view_id, Optional<u64> successor_id) =|
+    view_discard(u64 view_id, u64 generation) =|
     view_link_hover(u64 view_id, URL::URL url) =|
     view_link_unhover(u64 view_id) =|
     view_title_change(u64 view_id, Utf16String title) =|
@@ -593,6 +649,8 @@ endpoint HubClient
     // A navigation that asks the user to sign in covers the page that the view shows until its document is there.
     view_page_cover_change(u64 view_id, bool is_covered) =|
     view_before_browser_initiated_navigation(u64 view_id) =|
+    // The user pressed a key or mouse button that goes back or forward, and the page let it.
+    view_history_traversal_from_input(u64 view_id, u64 input_id) =|
     view_request_accept_dialog(u64 view_id) =|
     view_request_dismiss_dialog(u64 view_id) =|
     view_request_website_issue_report(u64 view_id) =|
@@ -608,7 +666,8 @@ endpoint HubClient
     view_fullscreen_window(u64 view_id) =|
     view_exit_fullscreen_window(u64 view_id) =|
     view_pointer_lock_change(u64 view_id, bool locked, String host) =|
-    view_request_color_picker(u64 view_id, Color current_color) =|
+    view_request_color_picker(u64 view_id, u64 picker_id, Color current_color) =|
+    view_withdraw_color_picker(u64 view_id) =|
     // Asks the user of the tab to choose a monitor or a window of a kind that the options offer, in the browser's own
     // picker. The tab may embed the document whose origin the Hub supplies.
     view_request_display_capture_choice(u64 view_id, ScreenCapture::SelectionOptions options, URL::Origin origin_of_asking_document) => async (Optional<WebView::DisplayCaptureChoice> choice)

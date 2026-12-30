@@ -19,6 +19,7 @@ use crate::painting::host::{FfiFlexOverlayInput, FfiGridOverlayInput};
 use crate::painting::paintable_geometry;
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::inputs::InspectorHighlight;
+use crate::painting::space::PageRect;
 use crate::platform::font_plugin::FontPlugin;
 use libgfx_rust::font::FontHandle;
 use libgfx_rust::{Color, FloatPoint, GlyphRunOrientation, IntPoint, IntRect, LineStyle};
@@ -83,7 +84,7 @@ fn paint_box_model_highlight<O: Observer>(
     paintable: NodeSlotId,
     highlight: &InspectorHighlight,
 ) {
-    let content_rect = paintable_geometry::absolute_rect(recorder.source, paintable);
+    let content_rect = recorder.content_box_rect(paintable);
     let margin = paintable_geometry::committed_margin(recorder.source, paintable);
     let border = paintable_geometry::committed_border(recorder.source, paintable);
     let padding = paintable_geometry::committed_padding(recorder.source, paintable);
@@ -93,8 +94,8 @@ fn paint_box_model_highlight<O: Observer>(
         margin.bottom + border.bottom + padding.bottom,
         margin.left + border.left + padding.left,
     );
-    let border_rect = paintable_geometry::absolute_border_box_rect(recorder.source, paintable);
-    let padding_rect = paintable_geometry::absolute_padding_box_rect(recorder.source, paintable);
+    let border_rect = recorder.border_box_rect(paintable);
+    let padding_rect = recorder.padding_box_rect(paintable);
 
     let converter = recorder.converter;
     let paint_inspector_rect = |recorder: &mut PaintRecorder<'_, O>, rect: CssPixelRect, color: Color| {
@@ -102,9 +103,7 @@ fn paint_box_model_highlight<O: Observer>(
         recorder
             .recorder
             .fill_rect(device_rect, color.with_alpha(100), ForceDarkRole::None);
-        recorder
-            .recorder
-            .draw_rect(device_rect, color, false, ForceDarkRole::None);
+        recorder.recorder.draw_rect(device_rect, color, ForceDarkRole::None);
     };
     paint_inspector_rect(recorder, margin_rect, Color::from_rgb(255, 255, 0));
     paint_inspector_rect(recorder, padding_rect, Color::from_rgb(0, 255, 255));
@@ -125,7 +124,7 @@ fn paint_box_model_highlight<O: Observer>(
         .fill_rect(device_rect, inputs.tooltip_color, ForceDarkRole::None);
     recorder
         .recorder
-        .draw_rect(device_rect, inputs.tooltip_border_color, false, ForceDarkRole::None);
+        .draw_rect(device_rect, inputs.tooltip_border_color, ForceDarkRole::None);
     draw_label(recorder, &label, device_rect, inputs.tooltip_text_color);
 }
 
@@ -139,12 +138,12 @@ fn paint_flex_overlay<O: Observer>(
     else {
         return;
     };
-    let content_rect = paintable_geometry::absolute_rect(recorder.source, paintable);
+    let content_rect = recorder.content_box_rect(paintable);
     let origin = CssPixelPoint {
         x: content_rect.x,
         y: content_rect.y,
     };
-    let viewport_rect = recorder.inputs.css_viewport_rect;
+    let viewport_rect = PageRect::new(recorder.inputs.css_viewport_rect).in_space(recorder.space_inside(paintable));
     let color = input.color;
     let line_color = color.with_alpha(220);
     let container_fill_color = color.with_alpha(28);
@@ -176,7 +175,6 @@ fn paint_flex_overlay<O: Observer>(
         recorder.recorder.draw_rect(
             converter.enclosing_device_rect(visible_rect),
             rect_color,
-            false,
             ForceDarkRole::None,
         );
     };
@@ -281,12 +279,12 @@ fn paint_grid_overlay<O: Observer>(
     else {
         return;
     };
-    let content_rect = paintable_geometry::absolute_rect(recorder.source, paintable);
+    let content_rect = recorder.content_box_rect(paintable);
     let origin = CssPixelPoint {
         x: content_rect.x,
         y: content_rect.y,
     };
-    let viewport_rect = recorder.inputs.css_viewport_rect;
+    let viewport_rect = PageRect::new(recorder.inputs.css_viewport_rect).in_space(recorder.space_inside(paintable));
     let color = input.color;
     let label_height = CssPixels::nearest_value_for_f32(fonts.css_font.facts().pixel_size) + CssPixels::from_integer(4);
     let two = CssPixels::from_integer(2);
@@ -313,7 +311,7 @@ fn paint_grid_overlay<O: Observer>(
             .fill_rect(label_device_rect, label_background, ForceDarkRole::None);
         recorder
             .recorder
-            .draw_rect(label_device_rect, color.with_alpha(255), false, ForceDarkRole::None);
+            .draw_rect(label_device_rect, color.with_alpha(255), ForceDarkRole::None);
         draw_label(recorder, &label, label_device_rect, input.label_foreground_color);
     };
     let paint_centered_label = |recorder: &mut PaintRecorder<'_, O>, rect: CssPixelRect, text: &[u16]| {
@@ -571,15 +569,9 @@ fn paint_caret_debug_marker<O: Observer>(recorder: &mut PaintRecorder<'_, O>, cs
     let marker_color = Color::from_rgb(255, 0, 255);
 
     let mut draw_marker_line = |from: IntPoint, to: IntPoint| {
-        recorder.recorder.draw_line(
-            from,
-            to,
-            marker_color,
-            2,
-            LineStyle::Solid,
-            Color::TRANSPARENT,
-            ForceDarkRole::None,
-        );
+        recorder
+            .recorder
+            .draw_line(from, to, marker_color, 2, LineStyle::Solid, ForceDarkRole::None);
     };
     draw_marker_line(
         IntPoint {

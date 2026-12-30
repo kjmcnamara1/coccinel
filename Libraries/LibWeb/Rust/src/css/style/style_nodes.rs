@@ -12,9 +12,9 @@
 //! a sheet detached with an identity that has been retired detaches nothing rather than something else.
 
 use crate::dom::entry_node::EntryHost;
+use crate::fast_hash::FastSet;
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 
 use libgc_api::Visitor;
 use libgc_api::capi::GCVisitor;
@@ -47,7 +47,7 @@ pub(crate) struct StyleNodes {
     /// Indexed by the text index of a text node's identity.
     texts: RefCell<Vec<NodeMember>>,
     /// The element identities that left their nodes since a rendering update last took in what the lanes reported.
-    retired_beside_lanes: RefCell<HashSet<u32>>,
+    retired_beside_lanes: RefCell<FastSet<u32>>,
     /// The root each scope numbers, in the order of the scopes, which only grow. The entries of roots that died or moved
     /// to another document are dropped as more scopes are numbered, so that the table stays about as big as the set of
     /// numbered roots alive in it.
@@ -118,6 +118,12 @@ impl StyleNodes {
         }
     }
 
+    /// The number of element identities the document has a slot for, which every identity of an element, a shadow root
+    /// or the document is less than.
+    pub(super) fn element_slot_count(&self) -> u32 {
+        self.elements.borrow().len() as u32
+    }
+
     pub(crate) fn node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
         let nodes = match style_node.text_index() {
             Some(_) => self.texts.borrow(),
@@ -133,7 +139,7 @@ impl StyleNodes {
     /// The node an identity the render clock's lanes report names, or none where the identity left its node since the
     /// rendering update the lanes follow took them in last: the identity may name another node by now, which the
     /// lanes, on a fork of the render state from before, never saw.
-    fn lane_node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
+    pub(super) fn lane_node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
         if self.retired_beside_lanes.borrow().contains(&style_node.raw()) {
             return None;
         }
@@ -199,7 +205,7 @@ impl StyleNodes {
             })
     }
 
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+    pub(super) fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: The collector traces while the main thread is stopped, and the main thread never stops while it
         //         changes the tables, as nothing it calls with them borrowed allocates.
         let (elements, texts) = unsafe { (&*self.elements.as_ptr(), &*self.texts.as_ptr()) };
@@ -250,26 +256,10 @@ pub unsafe extern "C" fn style_engine_node_for_lane_style_node(
         .into()
 }
 
-/// The number of element identities the document of `host` has a slot for, which every identity of an element, a shadow
-/// root or the document is less than.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_element_style_node_slot_count(host: &DocumentHost) -> u32 {
-    host.engine_memo().style_nodes.elements.borrow().len() as u32
-}
-
 /// Forgets the identities that left their nodes, once a rendering update took in what the lanes reported.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_forget_style_nodes_retired_beside_lanes(host: &DocumentHost) {
     host.engine_memo().style_nodes.retired_beside_lanes.borrow_mut().clear();
-}
-
-/// The scope the tree whose root is `document_or_shadow_root` stands in, numbered in the document of `host`, which is
-/// the root's node document, as it first needs one.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_tree_scope_of(host: EntryHost<'_>, document_or_shadow_root: &NodeCell) -> u32 {
-    let (main_thread, host) = host.enter();
-    let node = NodeRef::from_cell(document_or_shadow_root, &main_thread);
-    host.engine_memo().style_nodes.tree_scope_of(node).0
 }
 
 /// The last tree scope numbered in the document of `host`, or zero.
@@ -297,7 +287,7 @@ pub extern "C" fn style_engine_next_numbered_shadow_root(
         .into()
 }
 
-/// Visits each node the document of `host` names by a style node identity.
+/// Visits each node the document of `host` names by a style node identity, and the timer of its style engine.
 ///
 /// # Safety
 ///
@@ -307,7 +297,6 @@ pub extern "C" fn style_engine_next_numbered_shadow_root(
 pub unsafe extern "C" fn style_engine_visit_style_nodes(host: &DocumentHost, visitor: *mut c_void) {
     // SAFETY: Guaranteed by the caller.
     host.engine_memo()
-        .style_nodes
         .trace(&mut unsafe { Visitor::from_raw(visitor.cast::<GCVisitor>()) });
 }
 
