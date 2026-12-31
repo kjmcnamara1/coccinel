@@ -537,13 +537,13 @@ impl Keymap {
         self.def(Mode::Normal, "ta", "adblock-toggle", "Toggle ad blocker");
         self.def(
             Mode::Normal,
-            "gd",
+            "td",
             "darkmode-toggle -u {url:host}",
             "Toggle dark mode for this site",
         );
         self.def(
             Mode::Normal,
-            "gD",
+            "tD",
             "darkmode-toggle -u *.{url:domain}",
             "Toggle dark mode for this domain",
         );
