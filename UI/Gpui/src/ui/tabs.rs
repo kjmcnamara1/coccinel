@@ -19,7 +19,9 @@ use super::theme::{HOVER, ICON, MUTED, STRIP, TEXT, TOOLBAR};
 use super::{BLANK_PAGE, Shell};
 use crate::hub::{Opening, TabsEvent};
 use crate::types::ViewId;
-pub(super) use windows::{TransferredTab, open_window, open_window_with_views, route_events, webapp_app_id};
+pub(super) use windows::{
+    TransferredTab, open_window, open_window_with_startup_tabs, open_window_with_views, route_events, webapp_app_id,
+};
 
 #[allow(dead_code)]
 const TAB_STRIP_HEIGHT: f32 = 35.0;
@@ -298,6 +300,43 @@ impl Shell {
         }
         // The window starts in normal mode with the page focused, as Fret's does.
         window.focus(&self.panes[0].focus, cx);
+        Ok(())
+    }
+
+    /// Restores startup tabs with saved title, URL, favicon, pin state, and optional lazy loading.
+    pub(super) fn open_first_startup_tabs(
+        &mut self,
+        tabs: Vec<super::fret::StartupTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        if tabs.is_empty() {
+            return self.open_first_tabs(Vec::new(), window, cx);
+        }
+        let active_index = tabs.iter().position(|tab| tab.active).unwrap_or(0);
+        for (idx, tab) in tabs.into_iter().enumerate() {
+            let pane_idx = self.create_tab(Opening::Url(tab.url.clone()), self.panes.len(), window, cx)?;
+            let view = self.panes[pane_idx].view;
+            let shown_url = self.shown_url(&tab.url);
+            if let Some(pane) = self.panes.get_mut(pane_idx) {
+                pane.state.url = shown_url;
+                pane.state.title = tab.title;
+                pane.is_pinned = tab.pinned;
+                pane.is_unloaded = tab.lazy && idx != active_index;
+            }
+            if tab.pinned {
+                self.hub.set_pinned(view, true);
+            }
+            if let Some(favicon) = tab.favicon {
+                if let Some(image) = super::chrome::convert_favicon_to_render_image(&favicon) {
+                    self.fret.favicon_cache.insert(view, image);
+                }
+                self.fret.page_bridge.favicons.insert(view, Some(favicon));
+            }
+        }
+        self.active = active_index.min(self.panes.len().saturating_sub(1));
+        window.focus(&self.panes[self.active].focus, cx);
+        self.sync_views(window);
         Ok(())
     }
 

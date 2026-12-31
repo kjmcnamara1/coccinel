@@ -73,13 +73,13 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let app = fret::init_app_runtime(&cli)?;
-    let startup_urls = fret::resolve_startup_urls(&app, &cli);
+    let startup_tabs = fret::resolve_startup_tabs(&app, &cli);
     let is_private = cli.is_private || cli.target == Some(OpenTarget::Private);
     let is_app_mode = cli.app_url.is_some();
     let app_id = cli
         .app_url
         .as_deref()
-        .map(|raw| tabs::webapp_app_id(startup_urls.first().map_or(raw, String::as_str)));
+        .map(|raw| tabs::webapp_app_id(startup_tabs.first().map_or(raw, |tab| tab.url.as_str())));
     let profile = if cli.has_profile_option {
         HubProfile::FromArguments
     } else if let Some(dir) = cli.basedir.as_ref() {
@@ -118,15 +118,14 @@ pub fn run() -> anyhow::Result<()> {
         let hub = hub.clone();
         move |cx| {
             bind_keys(cx);
-            let urls = startup_urls.into_iter().map(Opening::Url).collect();
-            let window = tabs::open_window(
+            let window = tabs::open_window_with_startup_tabs(
                 hub,
                 cli.uses_cpu_frames,
                 false,
                 is_private,
                 is_app_mode,
                 app_id,
-                urls,
+                startup_tabs,
                 cx,
             );
             if let Some(download) = ublock_download {
@@ -293,6 +292,18 @@ impl Shell {
     fn start(&mut self, urls: Vec<Opening>, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
         self.init_window_compositor(window, cx)?;
         self.open_first_tabs(urls, window, cx)?;
+        self.finish_start(window, cx);
+        Ok(())
+    }
+
+    fn start_with_tabs(
+        &mut self,
+        tabs: Vec<fret::StartupTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.init_window_compositor(window, cx)?;
+        self.open_first_startup_tabs(tabs, window, cx)?;
         self.finish_start(window, cx);
         Ok(())
     }

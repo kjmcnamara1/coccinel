@@ -1766,6 +1766,7 @@ hint_match_fg = "accent"
                         scroll_y: 120.5,
                         view_id: 10,
                         private: false,
+                        favicon_key: None,
                     },
                     SessionTab {
                         url: "https://docs.rs".to_owned(),
@@ -1776,6 +1777,7 @@ hint_match_fg = "accent"
                         scroll_y: 0.0,
                         view_id: 11,
                         private: false,
+                        favicon_key: None,
                     },
                     SessionTab {
                         url: "https://secret.test".to_owned(),
@@ -1786,6 +1788,7 @@ hint_match_fg = "accent"
                         scroll_y: 0.0,
                         view_id: 12,
                         private: true,
+                        favicon_key: None,
                     },
                 ],
                 workspaces: vec![

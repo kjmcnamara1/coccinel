@@ -77,6 +77,42 @@ pub(in crate::ui) fn open_window(
     })
 }
 
+/// Opens the initial window with restored startup tabs (title, URL, favicon, and lazy unload state).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn open_window_with_startup_tabs(
+    hub: Hub,
+    uses_cpu_frames: bool,
+    did_start: bool,
+    is_private: bool,
+    is_app_mode: bool,
+    app_id: Option<String>,
+    tabs: Vec<crate::ui::fret::StartupTab>,
+    cx: &mut App,
+) -> Task<anyhow::Result<()>> {
+    let options = WindowOptions {
+        window_background: WindowBackgroundAppearance::Transparent,
+        inactive_frame_interval: None,
+        app_id: Some(app_id.unwrap_or_else(|| "fret-gpui".to_owned())),
+        ..Default::default()
+    };
+    let window = cx.open_window(options, move |_, cx| {
+        cx.new(|_| {
+            let mut shell = Shell::new(hub, uses_cpu_frames, is_private, is_app_mode);
+            shell.did_start = did_start;
+            shell
+        })
+    });
+    cx.spawn(async move |cx| {
+        window.await?.update(cx, |shell, window, cx| {
+            let started = shell.start_with_tabs(tabs, window, cx);
+            if started.is_err() {
+                shell.close_window(window, cx);
+            }
+            started
+        })?
+    })
+}
+
 /// Opens a new window adopting existing live views without closing them in the Hub.
 pub(in crate::ui) fn open_window_with_views(
     hub: Hub,

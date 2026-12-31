@@ -223,6 +223,31 @@ impl Shell {
         }
     }
 
+    /// Reloads the tab at `index`, or starts its deferred initial load if it was lazily restored.
+    pub(super) fn reload_or_load_tab(&mut self, index: usize) {
+        let Some(pane) = self.panes.get_mut(index) else {
+            return;
+        };
+        let view = pane.view;
+        let has_pending_opening = !matches!(pane.opening, Opening::Nothing);
+        pane.is_unloaded = false;
+        if has_pending_opening {
+            if index != self.active
+                && pane.viewport.is_none()
+                && let Some((size, scale)) = self.panes.get(self.active).and_then(|p| p.viewport)
+            {
+                let pane = &mut self.panes[index];
+                pane.viewport = Some((size, scale));
+                self.hub.set_viewport(view, size, scale.into());
+            }
+            if self.panes[index].viewport.is_some() {
+                self.start_loading(index);
+            }
+        } else {
+            self.hub.reload(view);
+        }
+    }
+
     /// Removes a hidden split clone pane without recording a closed tab.
     pub(super) fn discard_split_clone(&mut self, view: ViewId) {
         let Some(index) = self.pane_of(view) else {
@@ -415,17 +440,81 @@ impl Shell {
         self.focus_pane(self.active, window, cx);
     }
 
-    /// Moves the tab of `view` to `to`, where the tab at `to` was.
+    /// Moves the tab of `view` to `to`, where the tab at `to` was, joining an expanded target group.
     pub(super) fn move_tab(&mut self, view: ViewId, to: usize, cx: &mut Context<Self>) {
         let Some(from) = self.pane_of(view) else {
             return;
         };
         let active = self.panes[self.active].view;
         self.grab = None;
-        let pane = self.panes.remove(from);
-        self.panes.insert(to.min(self.panes.len()), pane);
+        let moving = TabSlot {
+            workspace_id: self.panes[from].workspace_id,
+            is_pinned: self.panes[from].is_pinned,
+            is_split_clone: self.panes[from].split_clone_of.is_some(),
+            group_id: self.panes[from].group_id,
+        };
+        let target = self.panes.get(to).map(|pane| TabSlot {
+            workspace_id: pane.workspace_id,
+            is_pinned: pane.is_pinned,
+            is_split_clone: pane.split_clone_of.is_some(),
+            group_id: pane.group_id,
+        });
+        let joined_group = target_expanded_group(from, to, moving, target, &self.fret.groups);
+        let dest = if joined_group.is_none()
+            && !moving.is_pinned
+            && !moving.is_split_clone
+            && let Some(target_slot) = target
+            && !target_slot.is_pinned
+            && !target_slot.is_split_clone
+            && target_slot.workspace_id == moving.workspace_id
+            && let Some(gid) = target_slot.group_id
+            && moving.group_id != Some(gid)
+            && self.fret.groups.iter().any(|g| g.id == gid && g.collapsed)
+        {
+            let slots = self.tab_group_slots();
+            collapsed_group_destination(from, to, moving.workspace_id, gid, &slots)
+        } else {
+            to
+        };
+        let mut pane = self.panes.remove(from);
+        let group_changed = if let Some(gid) = joined_group
+            && pane.group_id != Some(gid)
+        {
+            pane.group_id = Some(gid);
+            true
+        } else {
+            false
+        };
+        let moved_group = (!pane.is_pinned && pane.split_clone_of.is_none())
+            .then_some(pane.group_id)
+            .flatten()
+            .map(|gid| (pane.workspace_id, gid));
+        self.panes.insert(dest.min(self.panes.len()), pane);
+        if let Some((ws_id, gid)) = moved_group {
+            let mut slots = self.tab_group_slots();
+            if absorb_ungrouped_tabs_in_group(ws_id, gid, &mut slots) {
+                for (pane, slot) in self.panes.iter_mut().zip(slots) {
+                    pane.group_id = slot.group_id;
+                }
+            }
+        }
+        if group_changed {
+            self.prune_empty_tab_groups();
+        }
         self.active = self.pane_of(active).unwrap_or(0);
         cx.notify();
+    }
+
+    pub(super) fn tab_group_slots(&self) -> Vec<TabGroupSlot> {
+        self.panes
+            .iter()
+            .map(|p| TabGroupSlot {
+                workspace_id: p.workspace_id,
+                is_pinned: p.is_pinned,
+                is_split_clone: p.split_clone_of.is_some(),
+                group_id: p.group_id,
+            })
+            .collect()
     }
 
     /// Makes the tab at `index` current, in the pane that has the focus.
@@ -525,8 +614,10 @@ impl Shell {
         self.hub.set_viewport(pane.view, size, scale.into());
         if previous.is_none() {
             self.sync_views(window);
-            self.start_loading(index);
-            if !self.did_start && self.panes.iter().all(|pane| pane.viewport.is_some()) {
+            if !self.panes[index].is_unloaded {
+                self.start_loading(index);
+            }
+            if !self.did_start && self.panes.iter().all(|pane| pane.viewport.is_some() || pane.is_unloaded) {
                 self.did_start = true;
                 self.hub.did_start();
             }
@@ -562,6 +653,10 @@ impl Shell {
                 let mut state = *state;
                 state.url = self.shown_url(&state.url);
                 let pane = &mut self.panes[index];
+                // Keep restored title/url/unloaded display intact until a lazily restored tab starts loading.
+                if pane.is_unloaded && !matches!(pane.opening, Opening::Nothing) {
+                    return;
+                }
                 let mut previous = replace(&mut pane.state, state);
                 let ime_changed = previous.input_method.is_enabled != pane.state.input_method.is_enabled;
                 let ime_enabled = pane.state.input_method.is_enabled;
@@ -676,13 +771,13 @@ impl Shell {
             history.retain(|&v| v != pane.view);
             history.push(pane.view);
         }
-        if let Some(pane) = self.panes.get_mut(index) {
-            pane.last_active_at = Instant::now();
-            if pane.is_unloaded {
-                pane.is_unloaded = false;
-                let view = pane.view;
-                self.hub.reload(view);
+        if self.panes.get(index).is_some_and(|pane| pane.is_unloaded) {
+            if let Some(pane) = self.panes.get_mut(index) {
+                pane.last_active_at = Instant::now();
             }
+            self.reload_or_load_tab(index);
+        } else if let Some(pane) = self.panes.get_mut(index) {
+            pane.last_active_at = Instant::now();
         }
         if self.palette.is_none()
             && !self.fret.tab_bar_focus.active
@@ -784,5 +879,282 @@ impl Shell {
                 .absolute()
                 .size_full(),
             )
+    }
+}
+
+/// Group-membership metadata for a pane in tab order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TabGroupSlot {
+    pub(super) workspace_id: u64,
+    pub(super) is_pinned: bool,
+    pub(super) is_split_clone: bool,
+    pub(super) group_id: Option<u64>,
+}
+
+/// Computes the new pane order (as original indices) when removing `targets` from their groups.
+/// Each removed tab whose former group still has members is placed right after that group's last
+/// remaining member in the same workspace, preserving removed tabs' relative order. Tabs from a
+/// group whose entire membership is being removed stay in place.
+pub(super) fn ungrouped_pane_order(slots: &[TabGroupSlot], targets: &std::collections::HashSet<usize>) -> Vec<usize> {
+    let mut remaining_groups: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    for (idx, slot) in slots.iter().enumerate() {
+        if !targets.contains(&idx)
+            && !slot.is_split_clone
+            && let Some(gid) = slot.group_id
+        {
+            remaining_groups.insert((slot.workspace_id, gid));
+        }
+    }
+
+    let mut order: Vec<usize> = Vec::with_capacity(slots.len());
+    let mut moved_order: Vec<(u64, u64)> = Vec::new();
+    let mut moved: std::collections::HashMap<(u64, u64), Vec<usize>> = std::collections::HashMap::new();
+
+    for (idx, slot) in slots.iter().enumerate() {
+        if targets.contains(&idx)
+            && !slot.is_split_clone
+            && let Some(gid) = slot.group_id
+        {
+            let key = (slot.workspace_id, gid);
+            if remaining_groups.contains(&key) {
+                let entry = moved.entry(key).or_insert_with(|| {
+                    moved_order.push(key);
+                    Vec::new()
+                });
+                entry.push(idx);
+                continue;
+            }
+        }
+        order.push(idx);
+    }
+
+    for key in moved_order {
+        let (ws_id, gid) = key;
+        let insert_at = order
+            .iter()
+            .rposition(|&idx| {
+                let slot = slots[idx];
+                !slot.is_split_clone
+                    && slot.workspace_id == ws_id
+                    && slot.group_id == Some(gid)
+                    && !targets.contains(&idx)
+            })
+            .map_or(order.len(), |pos| pos + 1);
+        if let Some(items) = moved.remove(&key) {
+            order.splice(insert_at..insert_at, items);
+        }
+    }
+
+    order
+}
+
+/// Assigns `group_id` to any ungrouped eligible tabs caught between the first and last member
+/// of `(workspace_id, group_id)` so moving a grouped tab past ungrouped tabs grows the group.
+fn absorb_ungrouped_tabs_in_group(workspace_id: u64, group_id: u64, slots: &mut [TabGroupSlot]) -> bool {
+    let mut first = None;
+    let mut last = 0;
+    for (idx, slot) in slots.iter().enumerate() {
+        if slot.workspace_id == workspace_id
+            && !slot.is_split_clone
+            && !slot.is_pinned
+            && slot.group_id == Some(group_id)
+        {
+            first.get_or_insert(idx);
+            last = idx;
+        }
+    }
+    let Some(first) = first else {
+        return false;
+    };
+    if first == last {
+        return false;
+    }
+    let mut changed = false;
+    for slot in &mut slots[first + 1..last] {
+        if slot.workspace_id == workspace_id
+            && !slot.is_split_clone
+            && !slot.is_pinned
+            && slot.group_id.is_none()
+        {
+            slot.group_id = Some(group_id);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Adjusts a move targeting a collapsed group member so the moved tab lands outside the group.
+fn collapsed_group_destination(from: usize, to: usize, workspace_id: u64, group_id: u64, slots: &[TabGroupSlot]) -> usize {
+    let mut first = None;
+    let mut last = to;
+    for (idx, slot) in slots.iter().enumerate() {
+        if slot.workspace_id == workspace_id
+            && !slot.is_split_clone
+            && !slot.is_pinned
+            && slot.group_id == Some(group_id)
+        {
+            first.get_or_insert(idx);
+            last = idx;
+        }
+    }
+    match first {
+        Some(first) if from > to => first,
+        Some(_) if from < to => last,
+        _ => to,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TabSlot {
+    workspace_id: u64,
+    is_pinned: bool,
+    is_split_clone: bool,
+    group_id: Option<u64>,
+}
+
+/// Returns the expanded group ID that moving `from` onto `to` should join, if any.
+fn target_expanded_group(
+    from: usize,
+    to: usize,
+    moving: TabSlot,
+    target: Option<TabSlot>,
+    groups: &[crate::contract::TabGroupInfo],
+) -> Option<u64> {
+    if from == to || moving.is_pinned || moving.is_split_clone {
+        return None;
+    }
+    let target = target?;
+    if target.is_pinned || target.is_split_clone || target.workspace_id != moving.workspace_id {
+        return None;
+    }
+    let gid = target.group_id?;
+    groups.iter().any(|g| g.id == gid && !g.collapsed).then_some(gid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TabGroupSlot, TabSlot, absorb_ungrouped_tabs_in_group, collapsed_group_destination, target_expanded_group,
+        ungrouped_pane_order,
+    };
+    use crate::contract::TabGroupInfo;
+    use std::collections::HashSet;
+
+    fn slot(workspace_id: u64, is_pinned: bool, is_split_clone: bool, group_id: Option<u64>) -> TabSlot {
+        TabSlot {
+            workspace_id,
+            is_pinned,
+            is_split_clone,
+            group_id,
+        }
+    }
+
+    fn group(id: u64, collapsed: bool) -> TabGroupInfo {
+        TabGroupInfo {
+            id,
+            name: format!("Group {id}"),
+            icon: None,
+            accent: 0,
+            collapsed,
+        }
+    }
+
+    fn gslot(workspace_id: u64, group_id: Option<u64>) -> TabGroupSlot {
+        TabGroupSlot {
+            workspace_id,
+            is_pinned: false,
+            is_split_clone: false,
+            group_id,
+        }
+    }
+
+    #[test]
+    fn target_expanded_group_joins_expanded_and_skips_collapsed_or_ineligible() {
+        let groups = [group(1, false), group(2, true)];
+        let ungrouped = slot(1, false, false, None);
+        let expanded = slot(1, false, false, Some(1));
+        let collapsed = slot(1, false, false, Some(2));
+
+        assert_eq!(target_expanded_group(0, 1, ungrouped, Some(expanded), &groups), Some(1));
+        assert_eq!(target_expanded_group(0, 0, ungrouped, Some(expanded), &groups), None);
+        assert_eq!(target_expanded_group(0, 1, ungrouped, Some(collapsed), &groups), None);
+        assert_eq!(target_expanded_group(0, 1, ungrouped, Some(ungrouped), &groups), None);
+        assert_eq!(target_expanded_group(0, 5, ungrouped, None, &groups), None);
+        assert_eq!(
+            target_expanded_group(0, 1, slot(1, true, false, None), Some(expanded), &groups),
+            None
+        );
+        assert_eq!(
+            target_expanded_group(0, 1, slot(2, false, false, None), Some(expanded), &groups),
+            None
+        );
+        assert_eq!(
+            target_expanded_group(0, 1, ungrouped, Some(slot(1, false, true, Some(1))), &groups),
+            None
+        );
+    }
+
+    #[test]
+    fn ungrouped_pane_order_places_removed_tabs_right_after_their_group() {
+        // Removing middle tab moves it right after the group.
+        let slots = [gslot(1, Some(1)), gslot(1, Some(1)), gslot(1, Some(1)), gslot(1, None)];
+        let targets: HashSet<usize> = [1].into_iter().collect();
+        assert_eq!(ungrouped_pane_order(&slots, &targets), vec![0, 2, 1, 3]);
+
+        // Removing multiple tabs preserves their relative order after the group.
+        let slots = [
+            gslot(1, Some(1)),
+            gslot(1, Some(1)),
+            gslot(1, Some(1)),
+            gslot(1, Some(1)),
+            gslot(1, None),
+        ];
+        let targets: HashSet<usize> = [0, 1].into_iter().collect();
+        assert_eq!(ungrouped_pane_order(&slots, &targets), vec![2, 3, 0, 1, 4]);
+
+        // Removing every member of a group leaves them in place.
+        let slots = [gslot(1, None), gslot(1, Some(1)), gslot(1, Some(1)), gslot(1, None)];
+        let targets: HashSet<usize> = [1, 2].into_iter().collect();
+        assert_eq!(ungrouped_pane_order(&slots, &targets), vec![0, 1, 2, 3]);
+
+        // Removing across two groups places each right after its own group.
+        let slots = [
+            gslot(1, Some(1)),
+            gslot(1, Some(1)),
+            gslot(1, Some(2)),
+            gslot(1, Some(2)),
+        ];
+        let targets: HashSet<usize> = [1, 2].into_iter().collect();
+        assert_eq!(ungrouped_pane_order(&slots, &targets), vec![0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn collapsed_group_destination_keeps_moved_tab_outside_group() {
+        let slots = [gslot(1, None), gslot(1, Some(2)), gslot(1, Some(2)), gslot(1, None)];
+        assert_eq!(collapsed_group_destination(0, 1, 1, 2, &slots), 2);
+        assert_eq!(collapsed_group_destination(3, 2, 1, 2, &slots), 1);
+        assert_eq!(collapsed_group_destination(3, 1, 1, 2, &slots), 1);
+    }
+
+    #[test]
+    fn absorb_ungrouped_tabs_in_group_captures_caught_tabs_only() {
+        // Group 1 spans indices 0..=3 with ungrouped tabs caught at 1 and 2, leaving tab 4 alone.
+        let mut slots = [
+            gslot(1, Some(1)),
+            gslot(1, None),
+            gslot(1, None),
+            gslot(1, Some(1)),
+            gslot(1, None),
+        ];
+        assert!(absorb_ungrouped_tabs_in_group(1, 1, &mut slots));
+        assert_eq!(
+            slots.iter().map(|s| s.group_id).collect::<Vec<_>>(),
+            vec![Some(1), Some(1), Some(1), Some(1), None]
+        );
+
+        // Single-member group does not absorb neighbors.
+        let mut single = [gslot(1, Some(1)), gslot(1, None)];
+        assert!(!absorb_ungrouped_tabs_in_group(1, 1, &mut single));
+        assert_eq!(single[1].group_id, None);
     }
 }

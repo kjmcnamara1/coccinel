@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Favicons (cached images, `about:` SVG icons, unloaded grayscale, and monogram fallbacks) on completion rows in the tab-select menu (`T`).
+- Session favicon persistence (`<sessions_dir>/favicons/<hash>.bgra`, downscaled to at most 64x64) and startup restoration of tab titles, URLs, pinned state, active tab, and favicons before pages load.
+- Wired `session.lazy_restore` so inactive restored tabs stay unloaded (italic, muted, grayscale favicon) and defer loading until selected or reloaded.
+
+### Changed
+- Moving a tab onto a tab in an expanded group now joins it into that group at its landing position; moving onto a collapsed group lands outside it so groups do not contain ungrouped tabs.
+- Moving a grouped tab past ungrouped tabs now absorbs any ungrouped tabs caught inside the group, allowing the group to be resized by moving its boundary tabs.
+- Removing a tab (or selection) from a group with `f` or `U` now places the removed tab(s) right after their group's last remaining member.
+- Pressing `f` in the tab bar on a tab or selection where all tabs are already grouped toggles them out of their group(s); pressing `f` on a group header ungroups the group and leaves its tabs selected.
 
 ## [0.2.1] - 2026-12-31
 

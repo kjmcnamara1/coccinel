@@ -532,3 +532,91 @@ fn startup_urls_restore_the_auto_saved_session() {
     );
     let _ = fs::remove_dir_all(&basedir);
 }
+
+#[test]
+fn startup_tabs_restore_metadata_favicons_and_lazy_flag() {
+    let basedir = temp_basedir("session-lazy-restore");
+    fs::write(
+        basedir.join("config/config.toml"),
+        "\"session.auto_save\" = true\n\"session.lazy_restore\" = true\n",
+    )
+    .unwrap();
+    let cli = CliOptions {
+        basedir: Some(basedir.clone()),
+        ..CliOptions::default()
+    };
+    let app = init_app_runtime(&cli).unwrap();
+    let favicon = FaviconBitmap {
+        width: 1,
+        height: 1,
+        bgra: vec![1, 2, 3, 255],
+    };
+    {
+        let runtime = app.borrow();
+        let fav_key = runtime.sessions.save_favicon(&favicon).unwrap();
+        let session = Session {
+            windows: vec![SessionWindow {
+                tabs: vec![
+                    SessionTab {
+                        url: "https://one.example/".to_owned(),
+                        title: "One".to_owned(),
+                        pinned: true,
+                        active: false,
+                        favicon_key: Some(fav_key.clone()),
+                        ..SessionTab::default()
+                    },
+                    SessionTab {
+                        url: "https://two.example/".to_owned(),
+                        title: "Two".to_owned(),
+                        pinned: false,
+                        active: true,
+                        favicon_key: Some(fav_key),
+                        ..SessionTab::default()
+                    },
+                    SessionTab {
+                        url: "https://three.example/".to_owned(),
+                        title: "Three".to_owned(),
+                        ..SessionTab::default()
+                    },
+                ],
+                ..SessionWindow::default()
+            }],
+            ..Session::default()
+        };
+        runtime
+            .sessions
+            .save(runtime.config.session_default_name(), &session)
+            .unwrap();
+    }
+
+    let tabs = resolve_startup_tabs(&app, &cli);
+    assert_eq!(tabs.len(), 3);
+    assert_eq!(tabs[0].url, "https://one.example/");
+    assert_eq!(tabs[0].title, "One");
+    assert!(tabs[0].pinned);
+    assert!(!tabs[0].active);
+    assert!(tabs[0].lazy);
+    assert_eq!(tabs[0].favicon.as_ref(), Some(&favicon));
+
+    assert_eq!(tabs[1].url, "https://two.example/");
+    assert_eq!(tabs[1].title, "Two");
+    assert!(tabs[1].active);
+    assert!(!tabs[1].lazy);
+    assert_eq!(tabs[1].favicon.as_ref(), Some(&favicon));
+
+    assert_eq!(tabs[2].url, "https://three.example/");
+    assert_eq!(tabs[2].title, "Three");
+    assert!(tabs[2].lazy);
+    assert!(tabs[2].favicon.is_none());
+
+    // When lazy_restore is disabled, tabs still restore metadata/favicons but load eagerly.
+    app.borrow_mut()
+        .config
+        .set("session.lazy_restore", SettingValue::Bool(false), None)
+        .unwrap();
+    let eager = resolve_startup_tabs(&app, &cli);
+    assert!(eager.iter().all(|tab| !tab.lazy));
+    assert_eq!(eager[0].favicon.as_ref(), Some(&favicon));
+
+    let _ = fs::remove_dir_all(&basedir);
+}

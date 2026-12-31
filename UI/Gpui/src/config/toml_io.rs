@@ -714,8 +714,8 @@ pub fn render_toml_layer_with_engines(
     out
 }
 
-/// Atomically writes `content` to `path` by writing to a sibling temp file and renaming it into place.
-pub fn write_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
+/// Atomically writes raw `bytes` to `path` by writing to a sibling temp file and renaming it into place.
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -734,13 +734,18 @@ pub fn write_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
         .unwrap_or_else(|| Path::new("."))
         .join(format!(".{file_name}.{pid}.{seq}.tmp"));
 
-    fs::write(&temp_path, content)
+    fs::write(&temp_path, bytes)
         .with_context(|| format!("failed to write temporary file {}", temp_path.display()))?;
     if let Err(err) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
         return Err(err).with_context(|| format!("failed to move {} into {}", temp_path.display(), path.display()));
     }
     Ok(())
+}
+
+/// Atomically writes `content` to `path` by writing to a sibling temp file and renaming it into place.
+pub fn write_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
+    write_atomic_bytes(path, content.as_bytes())
 }
 
 #[cfg(test)]

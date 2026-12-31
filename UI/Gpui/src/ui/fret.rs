@@ -27,8 +27,8 @@ use crate::config::{
     setting_names,
 };
 use crate::contract::{
-    ConfigAccess, FilePickerOverlay, FloatOverlay, HintGroup, HintTarget, InputOverlay, LuaAction, LuaEvent,
-    LuaHostSnapshot, LuaTabInfo, MessageLevel, Mode, OpenTarget, PanelOverlay, SelectOverlay, SettingValue,
+    ConfigAccess, FaviconBitmap, FilePickerOverlay, FloatOverlay, HintGroup, HintTarget, InputOverlay, LuaAction,
+    LuaEvent, LuaHostSnapshot, LuaTabInfo, MessageLevel, Mode, OpenTarget, PanelOverlay, SelectOverlay, SettingValue,
     SplitDirection, SplitNode, StatusMessage, TabGroupInfo, TabShow, TabSummary, WorkspaceInfo,
 };
 use crate::hub::{ExtensionAction, ExtensionsEvent, Opening, PageBridgeEvent, TRANSITION_OMNIBOX};
@@ -311,17 +311,41 @@ pub(super) fn app_runtime() -> Rc<RefCell<AppRuntime>> {
     init_app_runtime(&cli).expect("default app runtime initializes")
 }
 
-/// Resolves startup URLs from `--app`, CLI arguments, saved session, start pages, or default page.
-pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptions) -> Vec<String> {
+/// Tab resolved during startup from CLI arguments, saved session, start pages, or default page.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StartupTab {
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) pinned: bool,
+    pub(super) active: bool,
+    pub(super) lazy: bool,
+    pub(super) favicon: Option<FaviconBitmap>,
+}
+
+impl StartupTab {
+    fn from_url(url: String) -> Self {
+        Self {
+            url,
+            title: String::new(),
+            pinned: false,
+            active: false,
+            lazy: false,
+            favicon: None,
+        }
+    }
+}
+
+/// Resolves startup tabs from `--app`, CLI arguments, saved session, start pages, or default page.
+pub(super) fn resolve_startup_tabs(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptions) -> Vec<StartupTab> {
     let runtime = app.borrow();
     if let Some(app_url) = &cli.app_url {
-        return vec![resolve_open_url(&runtime.config, app_url)];
+        return vec![StartupTab::from_url(resolve_open_url(&runtime.config, app_url))];
     }
     if !cli.urls.is_empty() {
         return cli
             .urls
             .iter()
-            .map(|raw| resolve_open_url(&runtime.config, raw))
+            .map(|raw| StartupTab::from_url(resolve_open_url(&runtime.config, raw)))
             .collect();
     }
     if runtime.config.auto_save_session() {
@@ -329,27 +353,56 @@ pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptio
         if runtime.sessions.exists(name)
             && let Ok(session) = runtime.sessions.load(name)
         {
-            let urls: Vec<String> = session
+            let saved: Vec<SessionTab> = session
                 .windows
                 .into_iter()
                 .flat_map(|window| window.tabs.into_iter())
-                .map(|tab| tab.url)
-                .filter(|url| !url.is_empty())
+                .filter(|tab| !tab.url.is_empty())
                 .collect();
-            if !urls.is_empty() {
-                return urls;
+            if !saved.is_empty() {
+                let active_index = saved.iter().position(|tab| tab.active).unwrap_or(0);
+                let lazy_restore = runtime.config.session_lazy_restore();
+                return saved
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, tab)| {
+                        let is_active = idx == active_index;
+                        let favicon = tab
+                            .favicon_key
+                            .as_deref()
+                            .and_then(|key| runtime.sessions.load_favicon(key));
+                        StartupTab {
+                            url: tab.url,
+                            title: tab.title,
+                            pinned: tab.pinned,
+                            active: is_active,
+                            lazy: lazy_restore && !is_active,
+                            favicon,
+                        }
+                    })
+                    .collect();
             }
         }
     }
     let start_pages = runtime.config.start_pages();
     if !start_pages.is_empty() {
-        return start_pages.to_vec();
+        return start_pages
+            .iter()
+            .cloned()
+            .map(StartupTab::from_url)
+            .collect();
     }
     let default_page = runtime.config.default_page();
     if !default_page.is_empty() {
-        return vec![default_page.to_owned()];
+        return vec![StartupTab::from_url(default_page.to_owned())];
     }
-    vec![super::BLANK_PAGE.to_owned()]
+    vec![StartupTab::from_url(super::BLANK_PAGE.to_owned())]
+}
+
+/// Resolves startup URLs from `--app`, CLI arguments, saved session, start pages, or default page.
+#[cfg(test)]
+pub(super) fn resolve_startup_urls(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptions) -> Vec<String> {
+    resolve_startup_tabs(app, cli).into_iter().map(|tab| tab.url).collect()
 }
 
 /// Resolves a user-supplied open target using configured search engines, `url.auto_search`, and `input`.
@@ -1110,19 +1163,31 @@ impl Shell {
     }
 
     fn capture_session(&self, name: &str) -> Session {
+        let sessions = &self.fret.app.borrow().sessions;
         let tabs = self
             .panes
             .iter()
             .enumerate()
-            .map(|(index, pane)| SessionTab {
-                url: pane.state.url.clone(),
-                title: pane.state.title.clone(),
-                pinned: pane.is_pinned,
-                active: index == self.active,
-                workspace_id: pane.workspace_id,
-                scroll_y: 0.0,
-                view_id: pane.view,
-                private: self.is_private,
+            .map(|(index, pane)| {
+                let favicon_key = if self.is_private {
+                    None
+                } else {
+                    self.fret
+                        .page_bridge
+                        .favicon(pane.view)
+                        .and_then(|bitmap| sessions.save_favicon(bitmap))
+                };
+                SessionTab {
+                    url: pane.state.url.clone(),
+                    title: pane.state.title.clone(),
+                    pinned: pane.is_pinned,
+                    active: index == self.active,
+                    workspace_id: pane.workspace_id,
+                    scroll_y: 0.0,
+                    view_id: pane.view,
+                    private: self.is_private,
+                    favicon_key,
+                }
             })
             .collect();
         Session {
@@ -5295,9 +5360,8 @@ impl Shell {
                     TabBatchOp::Reload => {
                         for view in views {
                             if let Some(index) = self.pane_of(view) {
-                                self.panes[index].is_unloaded = false;
+                                self.reload_or_load_tab(index);
                             }
-                            self.hub.reload(view);
                         }
                     }
                     TabBatchOp::Duplicate => {
@@ -5473,9 +5537,8 @@ impl Shell {
             }
             ChromeAction::ReloadTab(view) => {
                 if let Some(index) = self.pane_of(view) {
-                    self.panes[index].is_unloaded = false;
+                    self.reload_or_load_tab(index);
                 }
-                self.hub.reload(view);
             }
             ChromeAction::DuplicateTab(view) => {
                 if let Some(index) = self.pane_of(view) {
@@ -7176,6 +7239,33 @@ impl Shell {
         self.fret.groups.retain(|g| used.contains(&g.id));
     }
 
+    fn remove_tabs_from_groups(&mut self, views: &[ViewId]) {
+        if views.is_empty() {
+            return;
+        }
+        let targets: HashSet<usize> = views.iter().filter_map(|&v| self.pane_of(v)).collect();
+        if targets.is_empty() {
+            return;
+        }
+        let active_view = self.panes.get(self.active).map(|p| p.view);
+        let slots = self.tab_group_slots();
+        let order = super::pane::ungrouped_pane_order(&slots, &targets);
+        let mut by_old_idx: Vec<_> = self.panes.drain(..).map(Some).collect();
+        for idx in order {
+            let mut pane = by_old_idx[idx].take().unwrap();
+            if targets.contains(&idx) {
+                pane.group_id = None;
+            }
+            self.panes.push(pane);
+        }
+        self.prune_empty_tab_groups();
+        if let Some(active) = active_view
+            && let Some(idx) = self.pane_of(active)
+        {
+            self.active = idx;
+        }
+    }
+
     fn prompt_new_tab_group(&mut self, views: Vec<ViewId>, window: &mut Window, cx: &mut Context<Self>) {
         if views.is_empty() {
             return;
@@ -7526,9 +7616,8 @@ impl Shell {
             ("r", false) => {
                 for view in self.tab_bar_target_views(&visible) {
                     if let Some(index) = self.pane_of(view) {
-                        self.panes[index].is_unloaded = false;
+                        self.reload_or_load_tab(index);
                     }
-                    self.hub.reload(view);
                 }
                 self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();
@@ -7548,8 +7637,34 @@ impl Shell {
                 cx.stop_propagation();
             }
             ("f", false) => {
-                let targets = self.tab_bar_target_views(&visible);
-                self.prompt_new_tab_group(targets, window, cx);
+                if let Some(group_id) = self.fret.tab_bar_focus.focused_group_id {
+                    let members = self.tab_group_member_views(group_id);
+                    for pane in &mut self.panes {
+                        if pane.group_id == Some(group_id) {
+                            pane.group_id = None;
+                        }
+                    }
+                    self.prune_empty_tab_groups();
+                    if let (Some(&first), Some(&last)) = (members.first(), members.last()) {
+                        self.fret.tab_bar_focus.select_range(first, last);
+                    } else {
+                        self.fret.tab_bar_focus.focused_group_id = None;
+                    }
+                    cx.notify();
+                } else {
+                    let targets = self.tab_bar_target_views(&visible);
+                    let all_grouped = !targets.is_empty()
+                        && targets
+                            .iter()
+                            .all(|&view| self.pane_of(view).is_some_and(|i| self.panes[i].group_id.is_some()));
+                    if all_grouped {
+                        self.remove_tabs_from_groups(&targets);
+                        self.fret.tab_bar_focus.cancel_caret();
+                        cx.notify();
+                    } else {
+                        self.prompt_new_tab_group(targets, window, cx);
+                    }
+                }
                 cx.stop_propagation();
             }
             ("u", false) => {
@@ -7565,12 +7680,8 @@ impl Shell {
                 cx.stop_propagation();
             }
             ("u", true) => {
-                for view in self.tab_bar_target_views(&visible) {
-                    if let Some(index) = self.pane_of(view) {
-                        self.panes[index].group_id = None;
-                    }
-                }
-                self.prune_empty_tab_groups();
+                let targets = self.tab_bar_target_views(&visible);
+                self.remove_tabs_from_groups(&targets);
                 self.fret.tab_bar_focus.focused_group_id = None;
                 self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();

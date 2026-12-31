@@ -102,6 +102,7 @@ fn save_and_load_round_trip_every_field() {
                 scroll_y: 123.5,
                 view_id: 42,
                 private: false,
+                favicon_key: Some("0123456789abcdef".to_owned()),
             },
             tab("https://b.test"),
         ],
@@ -288,6 +289,48 @@ fn list_returns_sorted_toml_stems_only() {
     assert_eq!(
         store.list().unwrap(),
         vec!["_crashed-2026-10-06-115803", "alpha", "zeta"]
+    );
+}
+
+#[test]
+fn favicons_round_trip_downscale_deduplicate_and_reject_invalid_keys() {
+    let temp = TempDir::new("sess-favicons");
+    let store = store(&temp);
+
+    let small = crate::contract::FaviconBitmap {
+        width: 2,
+        height: 2,
+        bgra: vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ],
+    };
+    let key1 = store.save_favicon(&small).expect("saves small favicon");
+    let key2 = store.save_favicon(&small).expect("deduplicates identical favicon");
+    assert_eq!(key1, key2);
+    assert_eq!(store.load_favicon(&key1), Some(small));
+
+    // Large favicon is downscaled to at most 64x64 while preserving aspect ratio.
+    let large = crate::contract::FaviconBitmap {
+        width: 128,
+        height: 64,
+        bgra: vec![200; 128 * 64 * 4],
+    };
+    let large_key = store.save_favicon(&large).expect("saves large favicon");
+    let loaded_large = store.load_favicon(&large_key).expect("loads downscaled favicon");
+    assert_eq!(loaded_large.width, 64);
+    assert_eq!(loaded_large.height, 32);
+
+    // Invalid keys and malformed inputs are rejected.
+    assert!(store.load_favicon("../escape").is_none());
+    assert!(store.load_favicon("not-hex").is_none());
+    assert!(
+        store
+            .save_favicon(&crate::contract::FaviconBitmap {
+                width: 2,
+                height: 2,
+                bgra: vec![0; 4],
+            })
+            .is_none()
     );
 }
 
