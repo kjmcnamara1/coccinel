@@ -1162,25 +1162,6 @@ fn build_settings() -> Vec<SettingMeta> {
             Some(10080),
             "Automatically unload inactive tabs after this many minutes to free memory (0 to disable).",
         ),
-        meta_bool(
-            "tabs.autoshow",
-            true,
-            "Automatically reveal a hidden tab bar on focus or when the pointer nears the window edge.",
-        ),
-        meta_int(
-            "tabs.autoshow_edge_px",
-            12,
-            Some(2),
-            Some(100),
-            "Distance in pixels from the tab bar edge that triggers autoshow on hover.",
-        ),
-        meta_int(
-            "tabs.autoshow_hide_delay_ms",
-            1000,
-            Some(0),
-            Some(30000),
-            "Time in milliseconds a revealed hidden tab bar stays visible after losing hover.",
-        ),
         meta_enum(
             "tabs.close_mouse_button",
             &["right", "middle", "none"],
@@ -1217,6 +1198,11 @@ fn build_settings() -> Vec<SettingMeta> {
             Some(0),
             None,
             "Width in pixels of the active tab indicator bar.",
+        ),
+        meta_bool(
+            "tabs.island",
+            false,
+            "Render the tab bar as a compact rounded bubble sized to its contents when tabs.show is switching.",
         ),
         meta_enum(
             "tabs.last_close",
@@ -1294,14 +1280,21 @@ fn build_settings() -> Vec<SettingMeta> {
             "tabs.show",
             &["always", "never", "multiple", "switching"],
             "always",
-            "When to show the tab bar.",
+            "When to show the tab bar. Use switching to reveal it as an overlay when switching tabs or hovering the edge.",
+        ),
+        meta_int(
+            "tabs.show_edge_px",
+            12,
+            Some(2),
+            Some(100),
+            "Distance in pixels from the window edge that triggers the tab bar when tabs.show is switching.",
         ),
         meta_int(
             "tabs.show_switching_delay",
             800,
             Some(0),
             None,
-            "Duration in ms the tab bar remains visible when tabs.show is switching.",
+            "Duration in ms the tab bar remains visible after switching tabs or leaving hover when tabs.show is switching.",
         ),
         meta_bool(
             "tabs.tabs_are_windows",

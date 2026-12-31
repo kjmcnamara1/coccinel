@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Keyboard focus, caret multi-select range logic, and edge-hover autoshow math for the tab bar.
+//! Keyboard focus, caret multi-select range logic, and edge-hover reveal math for the tab bar.
 
 use std::collections::HashSet;
 
@@ -244,7 +244,7 @@ pub fn half_page_step(visible_count: usize) -> usize {
     (visible_count / 2).max(1)
 }
 
-/// Returns whether a pointer coordinate `(x, y)` lies within the autoshow edge strip of the window.
+/// Returns whether a pointer coordinate `(x, y)` lies within the edge-reveal strip of the window.
 pub fn is_pointer_near_tab_edge(
     position: TabPosition,
     x: f32,

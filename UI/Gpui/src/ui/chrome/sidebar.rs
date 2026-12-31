@@ -246,6 +246,88 @@ pub(super) fn render_focused_tab_preview(model: &ChromeModel, show_status: bool)
     Some(placed.into_any_element())
 }
 
+/// Renders the focused tab preview card in normal flow so it sits directly beside an island tab bar.
+pub(super) fn render_focused_tab_preview_inline(model: &ChromeModel) -> Option<AnyElement> {
+    let focus = model.tab_bar_focus.as_ref()?;
+    let cursor_view = focus.cursor_view?;
+    let tab = model.tabs.iter().find(|t| t.view == cursor_view)?;
+    let ws = active_workspace_info(model);
+    let accent = effective_accent(&model.config.theme, ws.map(|w| w.accent), model.is_private);
+    let card = tab_tooltip_card(tab, model, accent)?;
+    let max_w = card.max_width.max(120.0);
+    Some(render_tab_tooltip_body(&card, max_w).flex_none().into_any_element())
+}
+
+/// Outer concave corner position connecting an island tab bar smoothly to the window edge.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FilletCorner {
+    LeftTop,
+    LeftBottom,
+    RightTop,
+    RightBottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Renders a concave quarter-circle fillet filled with `fill` and stroked with `border` along its arc.
+pub(super) fn render_island_fillet(
+    corner: FilletCorner,
+    size: f32,
+    fill: gpui::Rgba,
+    border: gpui::Rgba,
+) -> AnyElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let x0 = f32::from(bounds.origin.x);
+            let y0 = f32::from(bounds.origin.y);
+            let s = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+            let c = s * 0.552_284_75;
+            let p = |dx: f32, dy: f32| gpui::point(px(x0 + dx), px(y0 + dy));
+
+            let (start, end, ctrl_a, ctrl_b, corner_pt) = match corner {
+                // Connects left edge (vertical) down-right to top of left island (horizontal).
+                FilletCorner::LeftTop => (p(0.0, 0.0), p(s, s), p(0.0, c), p(s - c, s), p(0.0, s)),
+                // Connects bottom of left island (horizontal) down-left to left edge (vertical).
+                FilletCorner::LeftBottom => (p(s, 0.0), p(0.0, s), p(s - c, 0.0), p(0.0, s - c), p(0.0, 0.0)),
+                // Connects right edge (vertical) down-left to top of right island (horizontal).
+                FilletCorner::RightTop => (p(s, 0.0), p(0.0, s), p(s, c), p(c, s), p(s, s)),
+                // Connects bottom of right island (horizontal) down-right to right edge (vertical).
+                FilletCorner::RightBottom => (p(0.0, 0.0), p(s, s), p(c, 0.0), p(s, s - c), p(s, 0.0)),
+                // Connects top edge (horizontal) down-right to left of top island (vertical).
+                FilletCorner::TopLeft => (p(0.0, 0.0), p(s, s), p(c, 0.0), p(s, s - c), p(s, 0.0)),
+                // Connects right of top island (vertical) up-right to top edge (horizontal).
+                FilletCorner::TopRight => (p(0.0, s), p(s, 0.0), p(0.0, s - c), p(s - c, 0.0), p(0.0, 0.0)),
+                // Connects bottom edge (horizontal) up-right to left of bottom island (vertical).
+                FilletCorner::BottomLeft => (p(0.0, s), p(s, 0.0), p(c, s), p(s, c), p(s, s)),
+                // Connects right of bottom island (vertical) down-right to bottom edge (horizontal).
+                FilletCorner::BottomRight => (p(0.0, 0.0), p(s, s), p(0.0, c), p(s - c, s), p(0.0, s)),
+            };
+
+            let mut fill_path = gpui::PathBuilder::fill();
+            fill_path.move_to(corner_pt);
+            fill_path.line_to(start);
+            fill_path.cubic_bezier_to(end, ctrl_a, ctrl_b);
+            fill_path.close();
+            if let Ok(path) = fill_path.build() {
+                window.paint_path(path, fill);
+            }
+
+            let mut stroke_path = gpui::PathBuilder::stroke(px(1.0));
+            stroke_path.move_to(start);
+            stroke_path.cubic_bezier_to(end, ctrl_a, ctrl_b);
+            if let Ok(path) = stroke_path.build() {
+                window.paint_path(path, border);
+            }
+        },
+    )
+    .flex_none()
+    .size(px(size))
+    .into_any_element()
+}
+
 pub(super) fn tab_tooltip_card(tab: &TabSummary, model: &ChromeModel, accent: u32) -> Option<TabTooltipCard> {
     if !model.config.tab_tooltips {
         return None;
@@ -535,6 +617,16 @@ pub fn render_icon_button<S: 'static>(
 
 /// Renders the vertical sidebar on the left or right edge in either expanded or collapsed rail mode.
 pub fn render_sidebar<S: 'static>(model: &ChromeModel, cx: &Context<S>, on_action: &ActionHandler<S>) -> AnyElement {
+    render_sidebar_with_mode(model, false, cx, on_action)
+}
+
+/// Renders the vertical sidebar, optionally as a compact rounded bubble island sized to its contents.
+pub fn render_sidebar_with_mode<S: 'static>(
+    model: &ChromeModel,
+    is_island: bool,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
     let theme = &model.config.theme;
     let width = model.config.sidebar_width.max(44.0);
     let is_rail = model.config.sidebar_collapsed || width < SIDEBAR_RAIL_THRESHOLD;
@@ -557,11 +649,22 @@ pub fn render_sidebar<S: 'static>(model: &ChromeModel, cx: &Context<S>, on_actio
         .flex()
         .flex_none()
         .flex_col()
-        .h_full()
+        .when(!is_island, |el| {
+            el.h_full()
+                .when(is_right, |el| el.border_l_1().border_color(border_col))
+                .when(!is_right, |el| el.border_r_1().border_color(border_col))
+        })
+        .when(is_island, |el| {
+            el.max_h_full()
+                .overflow_hidden()
+                .shadow_lg()
+                .border_1()
+                .border_color(border_col)
+                .when(is_right, |el| el.border_r_0().rounded_l(px(16.0)))
+                .when(!is_right, |el| el.border_l_0().rounded_r(px(16.0)))
+        })
         .w(px(effective_width))
         .bg(surface)
-        .when(is_right, |el| el.border_l_1().border_color(border_col))
-        .when(!is_right, |el| el.border_r_1().border_color(border_col))
         .when_some(model.tab_bar_focus_handle.clone(), |el, handle| el.track_focus(&handle))
         .on_mouse_down(
             MouseButton::Left,
@@ -573,17 +676,49 @@ pub fn render_sidebar<S: 'static>(model: &ChromeModel, cx: &Context<S>, on_actio
             }),
         );
 
-    if is_rail {
-        render_icon_rail(container, model, &pinned, &regular, accent, cx, on_action)
+    let inner = if is_rail {
+        render_icon_rail(container, model, is_island, &pinned, &regular, accent, cx, on_action)
     } else {
-        render_expanded_sidebar(container, model, ws, &pinned, &regular, accent, cx, on_action)
+        render_expanded_sidebar(container, model, is_island, ws, &pinned, &regular, accent, cx, on_action)
+    };
+
+    if !is_island {
+        return inner;
     }
+
+    const FILLET: f32 = 16.0;
+    let (top_corner, bottom_corner) = if is_right {
+        (FilletCorner::RightTop, FilletCorner::RightBottom)
+    } else {
+        (FilletCorner::LeftTop, FilletCorner::LeftBottom)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .max_h_full()
+        .when(is_right, |el| el.items_end())
+        .when(!is_right, |el| el.items_start())
+        .child(
+            div()
+                .flex_none()
+                .mb(px(-1.0))
+                .child(render_island_fillet(top_corner, FILLET, surface, border_col)),
+        )
+        .child(div().flex_none().max_h_full().overflow_hidden().child(inner))
+        .child(
+            div()
+                .flex_none()
+                .mt(px(-1.0))
+                .child(render_island_fillet(bottom_corner, FILLET, surface, border_col)),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_expanded_sidebar<S: 'static>(
     container: gpui::Stateful<Div>,
     model: &ChromeModel,
+    is_island: bool,
     ws: Option<&WorkspaceInfo>,
     pinned: &[&TabSummary],
     regular: &[&TabSummary],
@@ -775,7 +910,7 @@ fn render_expanded_sidebar<S: 'static>(
         .id("sidebar-tabs-scroll")
         .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
         .flex()
-        .flex_1()
+        .when(!is_island, |el| el.flex_1())
         .flex_col()
         .gap(px(3.0))
         .min_h_0()
@@ -808,9 +943,11 @@ fn render_expanded_sidebar<S: 'static>(
 
     container
         .p(px(8.0))
-        .gap(px(8.0))
+        .gap(px(if is_island { 6.0 } else { 8.0 }))
         .children(essentials)
-        .child(div().h(px(1.0)).w_full().bg(color_with_alpha(theme.frame_border, 0.7)))
+        .when(!is_island || !pinned.is_empty(), |el| {
+            el.child(div().h(px(1.0)).w_full().bg(color_with_alpha(theme.frame_border, 0.7)))
+        })
         .child(tab_list)
         .children(focus_hint)
         .child(footer)
@@ -1420,9 +1557,11 @@ fn render_workspace_bar<S: 'static>(
 }
 
 /// Collapsed icon rail (50–56px wide, matching `tabrail.fret`).
+#[allow(clippy::too_many_arguments)]
 fn render_icon_rail<S: 'static>(
     container: gpui::Stateful<Div>,
     model: &ChromeModel,
+    is_island: bool,
     pinned: &[&TabSummary],
     regular: &[&TabSummary],
     accent: u32,
@@ -1464,7 +1603,7 @@ fn render_icon_rail<S: 'static>(
         .id("rail-tabs-scroll")
         .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
         .flex()
-        .flex_1()
+        .when(!is_island, |el| el.flex_1())
         .flex_col()
         .items_center()
         .gap(px(6.0))

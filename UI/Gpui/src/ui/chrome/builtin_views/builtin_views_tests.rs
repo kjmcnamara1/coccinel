@@ -197,7 +197,7 @@ fn settings_page_embeds_cog_favicon_link() {
 #[test]
 fn settings_page_renders_section_icons_in_toc_and_headings() {
     let html = settings_page(vec![
-        setting("tabs.autoshow", "true", SettingControl::Switch),
+        setting("tabs.island", "false", SettingControl::Switch),
         setting("colors.tabs.bar.bg", "", SettingControl::Color { theme_color: "#28201b".to_owned() }),
     ]);
     assert!(html.contains("<svg viewBox=\"0 0 24 24\""));

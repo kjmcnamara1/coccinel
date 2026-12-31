@@ -548,6 +548,7 @@ pub(super) struct FretState {
     pub(super) tab_bar_scroll: ScrollHandle,
     pub(super) tab_bar_hover_revealed: bool,
     pub(super) tab_bar_hide_at: Option<Instant>,
+    pub(super) tab_bar_force_visible: bool,
     pending_group_views: Option<Vec<ViewId>>,
     pending_icon_group_id: Option<u64>,
     pending_group_rename_id: Option<u64>,
@@ -631,6 +632,7 @@ impl FretState {
             tab_bar_scroll: ScrollHandle::new(),
             tab_bar_hover_revealed: false,
             tab_bar_hide_at: None,
+            tab_bar_force_visible: false,
             pending_group_views: None,
             pending_icon_group_id: None,
             pending_group_rename_id: None,
@@ -825,9 +827,7 @@ fn url_segment_ranges(url: &str) -> [(&'static str, std::ops::Range<usize>); 5] 
 impl Shell {
     pub(super) fn on_fret_actions(&self, root: Div, cx: &Context<Self>) -> Div {
         root.on_action(cx.listener(|shell, _: &ToggleCompact, window, cx| {
-            shell.fret.compact = !shell.fret.compact;
-            shell.sync_views(window);
-            cx.notify();
+            shell.toggle_tab_bar_visibility(window, cx);
         }))
         .on_action(cx.listener(|shell, _: &ToggleSidebarCollapsed, window, cx| {
             shell.fret.sidebar_collapsed = !shell.fret.sidebar_collapsed;
@@ -976,16 +976,21 @@ impl Shell {
     }
 
     pub(super) fn mark_tab_switching(&mut self) {
-        let delay_ms = self
-            .fret
-            .app
-            .borrow()
-            .config
-            .get_int("tabs.show_switching_delay")
-            .max(0) as u64;
-        if delay_ms > 0 {
+        let (switch_delay_ms, tab_show) = {
+            let cfg = &self.fret.app.borrow().config;
+            (
+                cfg.get_int("tabs.show_switching_delay").max(0) as u64,
+                cfg.tab_show(),
+            )
+        };
+        if switch_delay_ms > 0 {
+            let deadline = Instant::now() + Duration::from_millis(switch_delay_ms);
             self.fret.is_switching_tabs = true;
-            self.fret.switching_until = Some(Instant::now() + Duration::from_millis(delay_ms));
+            self.fret.switching_until = Some(deadline);
+            if tab_show == TabShow::Switching && !self.fret.tab_bar_force_visible && !self.is_app_mode && !self.is_fullscreen() {
+                self.fret.tab_bar_hover_revealed = true;
+                self.fret.tab_bar_hide_at = Some(deadline);
+            }
         }
     }
 
@@ -1201,7 +1206,7 @@ impl Shell {
             dirty = true;
         }
 
-        // Expire tabs.autoshow hover reveal after pointer leaves the bar.
+        // Expire tabs.show = "switching" hover reveal after pointer leaves the bar.
         if let Some(deadline) = self.fret.tab_bar_hide_at
             && deadline <= now
         {
@@ -2933,6 +2938,7 @@ impl Shell {
                 if !nav.is_empty() {
                     let cur = self.current_navigable_pos(&nav);
                     let next = nav[(cur + count.max(1) as usize) % nav.len()];
+                    self.mark_tab_switching();
                     self.select_tab(next, window, cx);
                 }
             }
@@ -2943,6 +2949,7 @@ impl Shell {
                     let cur = self.current_navigable_pos(&nav);
                     let step = count.max(1) as usize % len;
                     let prev = nav[(cur + len - step) % len];
+                    self.mark_tab_switching();
                     self.select_tab(prev, window, cx);
                 }
             }
@@ -2992,6 +2999,7 @@ impl Shell {
                         }
                     }
                 };
+                self.mark_tab_switching();
                 self.select_tab(pos, window, cx);
             }
             BrowserCommand::TabMove { target } => {
@@ -3343,9 +3351,7 @@ impl Shell {
                 cx.notify();
             }
             BrowserCommand::ToggleCompact => {
-                self.fret.compact = !self.fret.compact;
-                self.sync_views(window);
-                cx.notify();
+                self.toggle_tab_bar_visibility(window, cx);
             }
             BrowserCommand::ToggleSidebarCollapsed => {
                 self.fret.sidebar_collapsed = !self.fret.sidebar_collapsed;
@@ -5250,9 +5256,7 @@ impl Shell {
                 cx.notify();
             }
             ChromeAction::ToggleCompact => {
-                self.fret.compact = !self.fret.compact;
-                self.sync_views(window);
-                cx.notify();
+                self.toggle_tab_bar_visibility(window, cx);
             }
             ChromeAction::NewTab => self.new_tab(window, cx),
             ChromeAction::SelectTab(view) => {
@@ -6080,8 +6084,8 @@ impl Shell {
             let mut app = self.fret.app.borrow_mut();
             let cfg = &app.config;
             let theme = cfg.theme();
-            let tab_show = if self.fret.is_switching_tabs && cfg.tab_show() == TabShow::Switching {
-                TabShow::Switching
+            let tab_show = if self.fret.tab_bar_force_visible {
+                TabShow::Always
             } else {
                 cfg.tab_show()
             };
@@ -6143,8 +6147,8 @@ impl Shell {
                 statusbar_padding,
                 sidebar_width: cfg.tab_width() as f32,
                 sidebar_collapsed: self.fret.sidebar_collapsed,
-                tab_autoshow: cfg.get_bool("tabs.autoshow"),
-                tab_autoshow_edge_px: cfg.get_int("tabs.autoshow_edge_px").clamp(2, 100) as f32,
+                tab_show_edge_px: cfg.get_int("tabs.show_edge_px").clamp(2, 100) as f32,
+                tab_island: cfg.get_bool("tabs.island"),
                 tab_bar_revealed: self.fret.tab_bar_focus.active || self.fret.tab_bar_hover_revealed,
                 is_app_mode: self.is_app_mode,
                 compact: self.fret.compact,
@@ -6556,7 +6560,27 @@ impl Shell {
         }
     }
 
-    /// Reveals or schedules hiding the tab bar when `tabs.autoshow` is enabled and the pointer nears its edge.
+    /// Toggles the tab bar between pinned-visible and the configured `tabs.show` behavior.
+    ///
+    /// When `tabs.show` is `always`, toggles between visible and hidden.
+    pub(super) fn toggle_tab_bar_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let configured = self.fret.app.borrow().config.tab_show();
+        if configured == TabShow::Always {
+            self.fret.tab_bar_force_visible = false;
+            self.fret.compact = !self.fret.compact;
+        } else {
+            self.fret.compact = false;
+            self.fret.tab_bar_force_visible = !self.fret.tab_bar_force_visible;
+            if self.fret.tab_bar_force_visible {
+                self.fret.tab_bar_hover_revealed = false;
+                self.fret.tab_bar_hide_at = None;
+            }
+        }
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    /// Reveals or schedules hiding the tab bar when `tabs.show` is `switching` and the pointer nears its edge.
     pub(super) fn update_tab_bar_hover(
         &mut self,
         position: Point<Pixels>,
@@ -6566,20 +6590,16 @@ impl Shell {
         if self.is_app_mode || self.is_fullscreen() {
             return;
         }
-        let (autoshow, edge_px, tab_position, tab_show, sidebar_width) = {
+        let (edge_px, tab_position, tab_show, sidebar_width) = {
             let cfg = &self.fret.app.borrow().config;
             (
-                cfg.get_bool("tabs.autoshow"),
-                cfg.get_int("tabs.autoshow_edge_px").clamp(2, 100) as f32,
+                cfg.get_int("tabs.show_edge_px").clamp(2, 100) as f32,
                 cfg.tab_position(),
                 cfg.tab_show(),
                 cfg.tab_width() as f32,
             )
         };
-        let is_normally_hidden = self.fret.compact
-            || tab_show == TabShow::Never
-            || (tab_show == TabShow::Multiple && self.panes.len() <= 1);
-        if !autoshow || !is_normally_hidden {
+        if tab_show != TabShow::Switching || self.fret.tab_bar_force_visible {
             if self.fret.tab_bar_hover_revealed {
                 self.fret.tab_bar_hover_revealed = false;
                 self.fret.tab_bar_hide_at = None;
@@ -6626,7 +6646,7 @@ impl Shell {
                 .app
                 .borrow()
                 .config
-                .get_int("tabs.autoshow_hide_delay_ms")
+                .get_int("tabs.show_switching_delay")
                 .max(0) as u64;
             self.fret.tab_bar_hide_at = Some(Instant::now() + Duration::from_millis(delay_ms));
         }
@@ -7284,6 +7304,14 @@ impl Shell {
         if !self.fret.tab_bar_focus.active || self.overlay_has_keyboard() || self.omnibox_has_keyboard() {
             return;
         }
+        // Let an in-progress main-window key chord (such as `w...` or `t...`) finish before
+        // tab-bar bindings intercept its following key.
+        if !self.fret.modal.pending_keypress_display().is_empty() {
+            if !self.handle_modal_key_down(self.active, event, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
         let is_shift = mods.shift || (key.len() == 1 && key.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
@@ -7303,17 +7331,33 @@ impl Shell {
                     let step = half_page_step(items.len()) as isize;
                     self.move_tab_bar_cursor(step, false, cx);
                     cx.stop_propagation();
+                    return;
                 }
                 "u" => {
                     let step = half_page_step(items.len()) as isize;
                     self.move_tab_bar_cursor(-step, false, cx);
                     cx.stop_propagation();
+                    return;
                 }
                 "e" if is_shift => {
                     self.leave_tab_bar_focus(true, window, cx);
                     cx.stop_propagation();
+                    return;
                 }
                 _ => {}
+            }
+            if !self.handle_modal_key_down(self.active, event, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if mods.alt || mods.platform {
+            self.fret.tab_bar_focus.pending_g = false;
+            self.fret.tab_bar_focus.pending_z = false;
+            self.fret.tab_bar_focus.pending_count = None;
+            if !self.handle_modal_key_down(self.active, event, window, cx) {
+                cx.stop_propagation();
             }
             return;
         }
@@ -7583,7 +7627,11 @@ impl Shell {
                 self.open_command_overlay(":", "", false, false, window, cx);
                 cx.stop_propagation();
             }
-            _ => {}
+            _ => {
+                if !self.handle_modal_key_down(self.active, event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }
         }
     }
 }

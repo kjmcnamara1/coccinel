@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
+### Added
+- Overlay rendering for hidden tab bars when revealed via `tabs.show = "switching"` (hover, tab switching, or focus) so page content does not shift.
+- `tabs.island` option to render the `tabs.show = "switching"` overlay tab bar as a compact bubble sized to its contents with concave S-curve outer fillets and rounded inner corners.
+- Inline focused tab preview card placement beside the tab bar island across all four tab positions.
+
+### Changed
+- Consolidated tab bar autoshow into `tabs.show = "switching"` (triggered by mouse hover within `tabs.show_edge_px`, tab switching with `J`/`K`/`TabNext`/`TabPrev`/`TabFocus`, and tab bar focus) using `tabs.show_switching_delay`.
+- Removed `tabs.autoshow` and `tabs.autoshow_hide_delay_ms`, renamed `tabs.autoshow_edge_px` to `tabs.show_edge_px`, and renamed `tabs.autoshow_island` to `tabs.island`.
+- Updated `tb` (`tab-bar-toggle`) to toggle between docked-visible and the configured `tabs.show` behavior (or visible/hidden when `tabs.show = "always"`).
+- Updated tab bar focus key handling to fall back to main-window keymaps (including `Ctrl-*`, `Alt-*`, `Super/Cmd-*`, and multi-key chords like `w*`/`t*`) whenever a key is not explicitly overridden for tab bar focus.
+- Scoped `about:settings` fuzzy search and match highlighting strictly to setting names.
+
+### Fixed
+- Fixed focused tab preview card positioning when `tabs.island` is enabled.
+- Fixed switching tabs with `J`/`K` failing to reveal the hidden overlay tab bar for `tabs.show_switching_delay`.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
@@ -36,5 +54,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clamped workspace, tab group, and tab context menus and pickers within the window viewport.
 - Preserved splits when closing tabs and kept every workspace populated with at least one tab following `tabs.last_close`.
 
-[Unreleased]: https://github.com/kjmcnamara1/fret/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kjmcnamara1/fret/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kjmcnamara1/fret/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kjmcnamara1/fret/releases/tag/v0.1.0

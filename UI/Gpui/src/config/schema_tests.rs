@@ -1588,15 +1588,6 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "Some(0)",
         "Some(10080)",
     ),
-    ("tabs.autoshow", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
-    ("tabs.autoshow_edge_px", r#"Int"#, r#"Int(12)"#, "Some(2)", "Some(100)"),
-    (
-        "tabs.autoshow_hide_delay_ms",
-        r#"Int"#,
-        r#"Int(1000)"#,
-        "Some(0)",
-        "Some(30000)",
-    ),
     (
         "tabs.close_mouse_button",
         r#"Enum(["right", "middle", "none"])"#,
@@ -1621,6 +1612,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     ),
     ("tabs.focus_stack_size", r#"Int"#, r#"Int(10)"#, "Some(-1)", "None"),
     ("tabs.indicator.width", r#"Int"#, r#"Int(3)"#, "Some(0)", "None"),
+    ("tabs.island", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
     (
         "tabs.last_close",
         r#"Enum(["ignore", "blank", "startpage", "default-page", "close"])"#,
@@ -1684,6 +1676,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
         "None",
     ),
+    ("tabs.show_edge_px", r#"Int"#, r#"Int(12)"#, "Some(2)", "Some(100)"),
     ("tabs.show_switching_delay", r#"Int"#, r#"Int(800)"#, "Some(0)", "None"),
     ("tabs.tabs_are_windows", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
     (

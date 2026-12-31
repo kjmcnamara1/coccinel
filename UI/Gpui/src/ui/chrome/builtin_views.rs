@@ -976,6 +976,7 @@ const sections = [...document.querySelectorAll("section")].map((section) => ({
     return {
       row,
       search: row.dataset.search,
+      isSetting: row.hasAttribute("data-setting"),
       shown: true,
       highlighted: false,
       titleEl,
@@ -1092,21 +1093,26 @@ const refilter = () => {
   for (const group of sections) {
     let any = false;
     for (const item of group.rows) {
-      const matches = (!onlyChanged || item.row.hasAttribute("data-modified")) && words.every((word) => fuzzyMatch(item.search, word) !== null);
+      const target = item.isSetting ? item.titleText.toLowerCase() : item.search;
+      const matches = (!onlyChanged || item.row.hasAttribute("data-modified")) && words.every((word) => fuzzyMatch(target, word) !== null);
       if (matches !== item.shown) { item.row.hidden = !matches; item.shown = matches; }
       if (matches) {
         if (words.length > 0 || item.highlighted) {
           setHighlight(item.titleEl, item.titleText, words);
-          setHighlight(item.detailEl, item.detailText, words);
-          setHighlight(item.valueEl, item.valueText, words);
+          if (!item.isSetting) {
+            setHighlight(item.detailEl, item.detailText, words);
+            setHighlight(item.valueEl, item.valueText, words);
+          }
           item.highlighted = words.length > 0;
         }
         any = true;
         shown++;
       } else if (item.highlighted) {
         setHighlight(item.titleEl, item.titleText, []);
-        setHighlight(item.detailEl, item.detailText, []);
-        setHighlight(item.valueEl, item.valueText, []);
+        if (!item.isSetting) {
+          setHighlight(item.detailEl, item.detailText, []);
+          setHighlight(item.valueEl, item.valueText, []);
+        }
         item.highlighted = false;
       }
     }

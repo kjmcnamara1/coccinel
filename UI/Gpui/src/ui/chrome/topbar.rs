@@ -11,7 +11,8 @@ use gpui::{AnyElement, AnyView, App, Context, FontWeight, MouseButton, MouseDown
 
 use super::favicon::render_favicon_badge;
 use super::sidebar::{
-    active_workspace_info, extract_host, filter_workspace_tabs, format_tab_title, render_icon_button, tab_tooltip_card,
+    FilletCorner, active_workspace_info, extract_host, filter_workspace_tabs, format_tab_title, render_icon_button,
+    render_island_fillet, tab_tooltip_card,
 };
 use super::{ActionHandler, ChromeAction, ChromeModel};
 use crate::contract::{TabPosition, TabSummary};
@@ -24,6 +25,17 @@ pub fn render_horizontal_chrome<S: 'static>(
     cx: &Context<S>,
     on_action: &ActionHandler<S>,
 ) -> AnyElement {
+    render_horizontal_chrome_with_mode(model, position, false, cx, on_action)
+}
+
+/// Renders the horizontal tab bar, optionally as a compact rounded bubble island sized to its contents.
+pub fn render_horizontal_chrome_with_mode<S: 'static>(
+    model: &ChromeModel,
+    position: TabPosition,
+    is_island: bool,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
     let theme = &model.config.theme;
     let ws = active_workspace_info(model);
     let accent = effective_accent(theme, ws.map(|w| w.accent), model.is_private);
@@ -31,18 +43,34 @@ pub fn render_horizontal_chrome<S: 'static>(
     let total_tabs = model.tabs.len().max(1);
     let is_bottom = position == TabPosition::Bottom;
 
-    let tab_strip = render_horizontal_tab_strip(model, &pinned, &regular, total_tabs, accent, cx, on_action);
+    let tab_strip = render_horizontal_tab_strip(model, is_island, &pinned, &regular, total_tabs, accent, cx, on_action);
 
+    let surface = blend_colors(
+        theme.tab_bar_bg,
+        accent,
+        if model.is_private { 0.08 } else { 0.03 },
+    );
     let focus_tab_bar = on_action.clone();
     let border_col = color(theme.frame_border);
-    div()
+    let bar = div()
         .id("chrome-horizontal")
         .flex()
         .flex_none()
         .flex_col()
-        .w_full()
-        .when(is_bottom, |el| el.border_t_1().border_color(border_col))
-        .when(!is_bottom, |el| el.border_b_1().border_color(border_col))
+        .when(!is_island, |el| {
+            el.w_full()
+                .when(is_bottom, |el| el.border_t_1().border_color(border_col))
+                .when(!is_bottom, |el| el.border_b_1().border_color(border_col))
+        })
+        .when(is_island, |el| {
+            el.max_w_full()
+                .overflow_hidden()
+                .shadow_lg()
+                .border_1()
+                .border_color(border_col)
+                .when(is_bottom, |el| el.border_b_0().rounded_t(px(14.0)))
+                .when(!is_bottom, |el| el.border_t_0().rounded_b(px(14.0)))
+        })
         .when_some(model.tab_bar_focus_handle.clone(), |el, handle| el.track_focus(&handle))
         .on_mouse_down(
             MouseButton::Left,
@@ -54,11 +82,44 @@ pub fn render_horizontal_chrome<S: 'static>(
             }),
         )
         .child(tab_strip)
+        .into_any_element();
+
+    if !is_island {
+        return bar;
+    }
+
+    const FILLET: f32 = 14.0;
+    let (left_corner, right_corner) = if is_bottom {
+        (FilletCorner::BottomLeft, FilletCorner::BottomRight)
+    } else {
+        (FilletCorner::TopLeft, FilletCorner::TopRight)
+    };
+    div()
+        .flex()
+        .flex_row()
+        .max_w_full()
+        .when(is_bottom, |el| el.items_end())
+        .when(!is_bottom, |el| el.items_start())
+        .child(
+            div()
+                .flex_none()
+                .mr(px(-1.0))
+                .child(render_island_fillet(left_corner, FILLET, surface, border_col)),
+        )
+        .child(div().flex_none().max_w_full().overflow_hidden().child(bar))
+        .child(
+            div()
+                .flex_none()
+                .ml(px(-1.0))
+                .child(render_island_fillet(right_corner, FILLET, surface, border_col)),
+        )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_horizontal_tab_strip<S: 'static>(
     model: &ChromeModel,
+    is_island: bool,
     pinned: &[&TabSummary],
     regular: &[&TabSummary],
     total: usize,
@@ -130,12 +191,12 @@ fn render_horizontal_tab_strip<S: 'static>(
         .children(
             pinned
                 .iter()
-                .map(|tab| render_horizontal_tab(tab, total, model, accent, true, cx, on_action)),
+                .map(|tab| render_horizontal_tab(tab, total, model, is_island, accent, true, cx, on_action)),
         )
         .children(
             regular
                 .iter()
-                .map(|tab| render_horizontal_tab(tab, total, model, accent, false, cx, on_action)),
+                .map(|tab| render_horizontal_tab(tab, total, model, is_island, accent, false, cx, on_action)),
         )
         .child(
             div()
@@ -157,10 +218,12 @@ fn render_horizontal_tab_strip<S: 'static>(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_horizontal_tab<S: 'static>(
     tab: &TabSummary,
     total: usize,
     model: &ChromeModel,
+    is_island: bool,
     accent: u32,
     is_pinned: bool,
     cx: &Context<S>,
@@ -258,7 +321,8 @@ fn render_horizontal_tab<S: 'static>(
             if is_pinned {
                 el.flex_none().min_w(px(36.0)).justify_center().px(px(pad.1))
             } else {
-                el.flex_1()
+                el.when(!is_island, |el| el.flex_1())
+                    .when(is_island, |el| el.flex_none())
                     .min_w(px(min_w))
                     .max_w(px(max_w))
                     .pt(px(pad.0))

@@ -96,8 +96,8 @@ pub struct ChromeConfig {
     pub statusbar_padding: (f32, f32, f32, f32),
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
-    pub tab_autoshow: bool,
-    pub tab_autoshow_edge_px: f32,
+    pub tab_show_edge_px: f32,
+    pub tab_island: bool,
     pub tab_bar_revealed: bool,
     pub is_app_mode: bool,
     pub compact: bool,
@@ -137,8 +137,8 @@ impl Default for ChromeConfig {
             statusbar_padding: (2.0, 6.0, 2.0, 6.0),
             sidebar_width: 220.0,
             sidebar_collapsed: false,
-            tab_autoshow: false,
-            tab_autoshow_edge_px: 12.0,
+            tab_show_edge_px: 12.0,
+            tab_island: false,
             tab_bar_revealed: false,
             is_app_mode: false,
             compact: false,
@@ -359,15 +359,23 @@ pub fn render_chrome_shell_with_state<S: 'static>(
     let theme = &model.config.theme;
     let action_handler: ActionHandler<S> = Rc::new(on_action);
 
-    let show_tabs = model.config.tab_bar_revealed
-        || (!model.config.is_app_mode
-            && should_show_tabs(
-                model.config.tab_show,
-                model.tabs.len(),
-                model.config.compact,
-                model.config.is_switching_tabs,
-                model.config.is_fullscreen,
-            ));
+    let docked_tabs = !model.config.is_app_mode
+        && model.config.tab_show != TabShow::Switching
+        && should_show_tabs(
+            model.config.tab_show,
+            model.tabs.len(),
+            model.config.compact,
+            model.config.is_switching_tabs,
+            model.config.is_fullscreen,
+        );
+    let overlay_tabs = !docked_tabs
+        && (model.config.tab_bar_revealed
+            || (model.config.tab_show == TabShow::Switching
+                && model.config.is_switching_tabs
+                && !model.config.is_app_mode
+                && !model.config.is_fullscreen));
+    let show_tabs = docked_tabs || overlay_tabs;
+    let is_island = overlay_tabs && model.config.tab_show == TabShow::Switching && model.config.tab_island;
     // The address is edited in the status bar, so it shows while that happens.
     let statusbar_mode = if model.config.is_app_mode && model.config.statusbar_show == StatusbarShow::Always {
         StatusbarShow::InMode
@@ -383,7 +391,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         );
     let inset = effective_page_inset(
         theme,
-        model.config.compact || !show_tabs || model.config.is_app_mode,
+        model.config.compact || !docked_tabs || model.config.is_app_mode,
         model.config.is_fullscreen,
     );
 
@@ -465,12 +473,107 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         )
         .children(bottom_panels);
 
-    let show_left_sidebar = show_tabs && model.config.tab_position == TabPosition::Left;
-    let show_right_sidebar = show_tabs && model.config.tab_position == TabPosition::Right;
-    let show_top_chrome = show_tabs && model.config.tab_position == TabPosition::Top;
-    let show_bottom_chrome = show_tabs && model.config.tab_position == TabPosition::Bottom;
+    let show_left_sidebar = docked_tabs && model.config.tab_position == TabPosition::Left;
+    let show_right_sidebar = docked_tabs && model.config.tab_position == TabPosition::Right;
+    let show_top_chrome = docked_tabs && model.config.tab_position == TabPosition::Top;
+    let show_bottom_chrome = docked_tabs && model.config.tab_position == TabPosition::Bottom;
+
+    let inline_preview = is_island.then(|| sidebar::render_focused_tab_preview_inline(model)).flatten();
+    let overlay_tab_bar = overlay_tabs.then(|| match model.config.tab_position {
+        TabPosition::Left => div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .flex()
+            .flex_col()
+            .when(is_island, |el| el.justify_center().py(px(8.0)))
+            .child(
+                div()
+                    .when(!is_island, |el| el.h_full().shadow_lg())
+                    .when(is_island, |el| el.max_h_full())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(sidebar::render_sidebar_with_mode(model, is_island, cx, &action_handler))
+                    .children(inline_preview),
+            )
+            .into_any_element(),
+        TabPosition::Right => div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .flex()
+            .flex_col()
+            .when(is_island, |el| el.justify_center().py(px(8.0)))
+            .child(
+                div()
+                    .when(!is_island, |el| el.h_full().shadow_lg())
+                    .when(is_island, |el| el.max_h_full())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .children(inline_preview)
+                    .child(sidebar::render_sidebar_with_mode(model, is_island, cx, &action_handler)),
+            )
+            .into_any_element(),
+        TabPosition::Top => div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .when(is_island, |el| el.justify_center().px(px(8.0)))
+            .child(
+                div()
+                    .when(!is_island, |el| el.w_full().shadow_lg())
+                    .when(is_island, |el| el.max_w_full())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(topbar::render_horizontal_chrome_with_mode(
+                        model,
+                        TabPosition::Top,
+                        is_island,
+                        cx,
+                        &action_handler,
+                    ))
+                    .children(inline_preview),
+            )
+            .into_any_element(),
+        TabPosition::Bottom => div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .when(is_island, |el| el.justify_center().px(px(8.0)))
+            .child(
+                div()
+                    .when(!is_island, |el| el.w_full().shadow_lg())
+                    .when(is_island, |el| el.max_w_full())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .children(inline_preview)
+                    .child(topbar::render_horizontal_chrome_with_mode(
+                        model,
+                        TabPosition::Bottom,
+                        is_island,
+                        cx,
+                        &action_handler,
+                    )),
+            )
+            .into_any_element(),
+    });
 
     let body = div()
+        .relative()
         .flex()
         .flex_1()
         .flex_row()
@@ -485,7 +588,8 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .children(right_panels)
         .when(show_right_sidebar, |el| {
             el.child(sidebar::render_sidebar(model, cx, &action_handler))
-        });
+        })
+        .children(overlay_tab_bar);
 
     let top_status = (show_status && model.config.statusbar_position == StatusbarPosition::Top).then(|| {
         statusbar::render_statusbar(
@@ -531,7 +635,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
     let compact_indicator = (!show_tabs && !model.config.is_fullscreen && !model.config.is_app_mode)
         .then(|| topbar::render_compact_edge_indicator(model, cx, &action_handler));
 
-    let focused_preview_card = show_tabs
+    let focused_preview_card = (show_tabs && !is_island)
         .then(|| sidebar::render_focused_tab_preview(model, show_status))
         .flatten();
 
