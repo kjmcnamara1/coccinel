@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-31
+
+### Added
+- GPUI browser frontend in `UI/Gpui` connected to Ladybird's Hub IPC.
+- Vim-style modal input engine, remappable per-mode keymaps, counts, marks, macros, and `:` command bar with fzf-style fuzzy completion.
+- Split panes, vertical/horizontal tab bars with edge-hover autoshow, pinned tabs with retained indices, workspaces, collapsible tab groups, and tab unloading (manual and idle auto-unload).
+- Workspace and tab group customization with icon/color pickers, rename prompts, drag-and-drop reordering with insertion indicators, and clamped context menus.
+- Built-in `about:settings` (with color swatches/pickers, section icons, scroll-spy TOC, and fuzzy match highlighting), `about:keymaps` (inline add/remove), `about:history`, `about:bookmarks`, `about:downloads`, `about:plugins`, and `about:messages`.
+- Embedded Lua 5.4 runtime (`fret.*` API), sandboxed plugin system loading `plugin.toml` manifests, and TOML configuration with per-domain overrides.
+- Default `fret` and `fret-light` themes derived from the soundhole F-chord icon, plus monochrome glyph asset.
+- `WebContent` `"blur"` accessibility action so leaving Insert mode clears page input focus.
+- Developer `mise.toml` tasks (`deps:check`, `gpui:*`, `upstream:sync`), AUR packaging PKGBUILDs/workflows, and nightly upstream sync workflow.
+- Project `TODO.md` checklist.
+
+### Changed
+- Renamed project from Coccinel to Fret and rewrote `README.md` for Fret.
+- Renamed Lua global API from `rt.*` (and removed `hb`) to `fret.*`, switched plugin manifests to `plugin.toml` only, renamed lockfile to `fret-pack-lock.json`, and renamed internal `riptide` modules/symbols to `fret`.
+- Changed default dark mode toggle keymaps from `gd`/`gD` to `td`/`tD`.
+- Changed tab bar focus keymaps to unload on `u`, ungroup on `U`, rename tab groups on `R`, and apply actions (reload, close, pin, mute, unload, move) across all tabs when a tab group header is focused.
+- Scoped tab numbering and navigation to the active workspace so new workspaces start at tab index 1.
+- Updated `wr` to open the workspace rename prompt; blank workspace rename resets to the default name (`Default`, `Workspace <n>`).
+- Updated tab bar clicks so empty bar clicks enter tab bar focus mode without locking up keybinds, and Shift+left-click selects a contiguous range of tabs for batch operations.
+
+### Fixed
+- Resolved CSS generic font families (such as `sans-serif`) via `fc-match` so GPUI applies italic and weight styles on Linux (including italicized unloaded tab titles).
+- Synced `UI/Gpui` Hub IPC codecs and senders with upstream Ladybird.
+- Clamped workspace, tab group, and tab context menus and pickers within the window viewport.
+- Preserved splits when closing tabs and kept every workspace populated with at least one tab following `tabs.last_close`.
+
+[Unreleased]: https://github.com/kjmcnamara1/fret/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/kjmcnamara1/fret/releases/tag/v0.1.0

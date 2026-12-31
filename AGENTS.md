@@ -86,11 +86,15 @@ Multi-process; read `Documentation/ProcessArchitecture.md` before touching proce
   `Documentation/UI/QuietDesign.md` is the design spec (metrics, typography, color, motion) for chrome changes.
   UI tests are in `Tests/UI/Qt` (`TestUIQt`, runs on the Qt offscreen platform).
 
-## Conventions (from upstream)
+## Conventions
 
 - C++23 in project style (`Documentation/CodingStyle.md`, `Documentation/Patterns.md`, `Documentation/SmartPointers.md`);
   format with clang-format.
-- Commit subject `Category: Imperative description` where Category is a library, service or app (`UI/Qt`,
-  `LibWebView`, `LibWeb`); no trailing period; wrap at 72 columns. `Meta/lint-commit.sh` enforces this.
+- Commits use [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): description`
+  (for example `feat(gpui): add tab group rename command`, `fix(ui): clamp workspace menu`, `docs: update changelog`).
+  Types: `feat`, `fix`, `docs`, `refactor`, `chore`, `test`, `build`, `ci`, `perf`, `style`. No trailing period.
+  (Upstream Ladybird uses `Category: Imperative description` enforced on upstream PRs by `Meta/lint-commit.sh`.)
+- Maintain `CHANGELOG.md` in [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format under `[Unreleased]` for
+  notable changes, and roll entries into a dated version section when cutting a `vX.Y.Z` tag/release.
 - User-facing strings, comments and logs: American English, technical tone, no contractions or humor.
 - New LibWeb behavior gets a test in `Tests/LibWeb`.
