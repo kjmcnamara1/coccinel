@@ -82,10 +82,14 @@ pub fn run() -> anyhow::Result<()> {
         .map(|raw| tabs::webapp_app_id(startup_urls.first().map_or(raw, String::as_str)));
     let profile = if cli.has_profile_option {
         HubProfile::FromArguments
+    } else if let Some(dir) = cli.basedir.as_ref() {
+        let path = dir.join("profile");
+        let _ = std::fs::create_dir_all(&path);
+        HubProfile::Path(path)
     } else {
-        cli.basedir
-            .as_ref()
-            .map_or(HubProfile::Temporary, |dir| HubProfile::Path(dir.join("profile")))
+        let path = app.borrow().config.paths().data_dir.join("profile");
+        let _ = std::fs::create_dir_all(&path);
+        HubProfile::Path(path)
     };
     let (extra_arguments, ublock_download, lists_download) = {
         let app = app.borrow();

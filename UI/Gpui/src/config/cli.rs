@@ -29,7 +29,7 @@ Fret options:
   :command             Run a command after startup
   --                   Pass the rest to the Hub unchanged
 
-Without a profile option, the browser uses a temporary profile, or DIR/profile with --basedir.
+Without a profile option, the browser uses the profile in the data directory (or DIR/profile with --basedir).
 Every Ladybird option below works too:
 
 ";

@@ -49,7 +49,6 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum HubProfile {
-    Temporary,
     Path(PathBuf),
     /// A Ladybird option in `extra_arguments` chooses it.
     FromArguments,
@@ -131,9 +130,6 @@ impl Hub {
                 let mut argument = OsString::from("--profile-path=");
                 argument.push(std::path::absolute(profile)?);
                 command.arg(argument);
-            }
-            HubProfile::Temporary => {
-                command.arg("--temporary-profile");
             }
             HubProfile::FromArguments => {}
         }
