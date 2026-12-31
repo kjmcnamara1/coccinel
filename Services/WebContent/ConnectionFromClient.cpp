@@ -2453,6 +2453,11 @@ void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64
             }
         } else if (action == "scroll_into_view"sv) {
             show_accessibility_focus_ring();
+        } else if (action == "blur"sv) {
+            auto& document = element.document();
+            document.set_accessibility_focus_target(nullptr);
+            document.run_focusing_steps(document, Web::HTML::FocusTrigger::Other);
+            update_input_method_state(page_id);
         }
 
         // Push a fresh tree after the action — what it moved (the focus, a scroll position) isn't a DOM mutation, so no
