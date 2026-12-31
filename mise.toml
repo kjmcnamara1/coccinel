@@ -17,7 +17,8 @@ ninja = "latest"
 # toolchain and stable for UI/Gpui without hitting mise shim fallback recursion.
 _.path = ["{{ env.HOME }}/.cargo/bin"]
 # The engine build that provides the Hub and the llvm-libc headers the GPUI bindings need.
-FRET_BUILD = "{{ env.FRET_BUILD | default(value=config_root ~ '/Build/release') }}"
+# In a git worktree, default to the main checkout's Build/release so GPUI tasks work without rebuilding the engine.
+FRET_BUILD = "{{ env.FRET_BUILD | default(value=exec(command='dirname \"$(git -C \"' ~ config_root ~ '\" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || printf %s \"' ~ config_root ~ '/.git\")\"') ~ '/Build/release') }}"
 # Four jobs keep the link steps within 14 GB of memory.
 CARGO_BUILD_JOBS = "4"
 
