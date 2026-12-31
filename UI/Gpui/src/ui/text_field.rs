@@ -46,6 +46,11 @@ pub(super) struct TextField {
     pub(super) is_masked: bool,
     /// Fills its parent with no background, for fields inside bars.
     pub(super) is_bare: bool,
+    pub(super) bg_color: Option<u32>,
+    pub(super) text_color: Option<u32>,
+    pub(super) muted_color: Option<u32>,
+    pub(super) selection_color: Option<u32>,
+    pub(super) caret_color: Option<u32>,
     selection: Range<usize>,
     marked: Option<Range<usize>>,
     /// The line as it was painted last, and where.
@@ -62,9 +67,23 @@ impl TextField {
             placeholder: "Search, enter an address or run a command",
             is_masked: false,
             is_bare: false,
+            bg_color: None,
+            text_color: None,
+            muted_color: None,
+            selection_color: None,
+            caret_color: None,
             marked: None,
             layout: None,
         }
+    }
+
+    /// Applies the active resolved theme colors (0xRRGGBBAA) to the field.
+    pub(super) fn set_theme_colors(&mut self, theme: &crate::contract::ResolvedTheme) {
+        self.bg_color = Some(theme.field_bg);
+        self.text_color = Some(theme.text);
+        self.muted_color = Some(theme.muted);
+        self.selection_color = Some(theme.completion_selected_bg);
+        self.caret_color = Some(theme.accent);
     }
 
     fn previous_offset(&self) -> usize {
@@ -163,21 +182,23 @@ impl TextField {
     /// The line to paint, and where it starts, so that the caret is inside the bounds.
     fn shape(&self, bounds: Bounds<Pixels>, window: &Window) -> (ShapedLine, Point<Pixels>) {
         let style = window.text_style();
-        let run = |len: usize, color: u32, is_marked: bool| TextRun {
+        let text_rgba = self.text_color.map_or_else(|| rgb(TEXT).into(), |c| gpui::Hsla::from(rgba(c)));
+        let muted_rgba = self.muted_color.map_or_else(|| rgb(MUTED).into(), |c| gpui::Hsla::from(rgba(c)));
+        let run = |len: usize, color: gpui::Hsla, is_marked: bool| TextRun {
             len,
             font: style.font(),
-            color: rgb(color).into(),
+            color,
             background_color: None,
             underline: is_marked.then(|| UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(rgb(color).into()),
+                color: Some(color),
                 wavy: false,
             }),
             strikethrough: None,
         };
         let (text, runs) = if self.text.is_empty() {
             let placeholder = self.placeholder;
-            (placeholder.to_owned(), vec![run(placeholder.len(), MUTED, false)])
+            (placeholder.to_owned(), vec![run(placeholder.len(), muted_rgba, false)])
         } else {
             let marked = self.marked.clone().unwrap_or(0..0);
             let (start, end, len) = (
@@ -186,9 +207,9 @@ impl TextField {
                 self.shown_offset(self.text.len()),
             );
             let mut runs = vec![
-                run(start, TEXT, false),
-                run(end - start, TEXT, true),
-                run(len - end, TEXT, false),
+                run(start, text_rgba, false),
+                run(end - start, text_rgba, true),
+                run(len - end, text_rgba, false),
             ];
             runs.retain(|run| run.len > 0);
             let text = if self.is_masked {
@@ -209,12 +230,15 @@ impl TextField {
 impl Render for TextField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = cx.entity();
+        let field_bg = self.bg_color.map_or(rgba(FIELD), rgba);
+        let selection_bg = self.selection_color.map_or_else(|| rgb(SELECTED_ROW).into(), rgba);
+        let caret_bg = self.caret_color.map_or_else(|| rgb(TEXT).into(), rgba);
         div()
             .track_focus(&self.focus)
             .flex_none()
             .when(self.is_bare, |field| field.h_full())
             .when(!self.is_bare, |field| {
-                field.h(px(28.0)).px(px(8.0)).rounded(px(4.0)).bg(rgba(FIELD))
+                field.h(px(28.0)).px(px(8.0)).rounded(px(4.0)).bg(field_bg)
             })
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
@@ -255,14 +279,14 @@ impl Render for TextField {
                         let right = origin.x + line.x_for_index(selection.end);
                         if !selection.is_empty() {
                             let bounds = Bounds::new(point(left, top), size(right - left, height));
-                            window.paint_quad(fill(bounds, rgb(SELECTED_ROW)));
+                            window.paint_quad(fill(bounds, selection_bg));
                         }
                         // A glyph that cannot be painted leaves a hole, which is all there is to do about it.
                         line.paint(origin, bounds.size.height, TextAlign::Left, None, window, cx)
                             .ok();
                         if selection.is_empty() && focus.is_focused(window) {
                             let bounds = Bounds::new(point(right, top), size(px(1.0), height));
-                            window.paint_quad(fill(bounds, rgb(TEXT)));
+                            window.paint_quad(fill(bounds, caret_bg));
                         }
                         field.update(cx, |field, _| field.layout = Some((line, origin)));
                     },

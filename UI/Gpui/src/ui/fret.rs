@@ -1772,9 +1772,11 @@ impl Shell {
         self.finish_composition();
         let initial_text = initial.to_owned();
         let cursor_end = initial_text.len();
+        let theme = self.fret.app.borrow().config.theme();
         let field = cx.new(|cx| {
             let mut field = TextField::new(initial_text.clone(), cx);
             field.placeholder = if is_search { "Search in page" } else { "Enter command" };
+            field.set_theme_colors(&theme);
             field.set_text(initial_text, cursor_end..cursor_end, cx);
             field
         });
@@ -4394,10 +4396,12 @@ impl Shell {
                     default,
                     secret,
                 } => {
+                    let theme = self.fret.app.borrow().config.theme();
                     let field = cx.new(|cx| {
                         let mut f = TextField::new(default.clone(), cx);
                         f.is_masked = secret;
                         f.placeholder = "";
+                        f.set_theme_colors(&theme);
                         f
                     });
                     let focus = field.read(cx).focus.clone();
@@ -7057,7 +7061,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let field = cx.new(|cx| TextField::new(initial.clone(), cx));
+        let theme = self.fret.app.borrow().config.theme();
+        let field = cx.new(|cx| {
+            let mut f = TextField::new(initial.clone(), cx);
+            f.set_theme_colors(&theme);
+            f
+        });
         let focus = field.read(cx).focus.clone();
         window.focus(&focus, cx);
         self.fret.input_field = Some(field);
@@ -7172,7 +7181,12 @@ impl Shell {
             return;
         }
         self.fret.pending_group_views = Some(views);
-        let field = cx.new(|cx| TextField::new(String::new(), cx));
+        let theme = self.fret.app.borrow().config.theme();
+        let field = cx.new(|cx| {
+            let mut f = TextField::new(String::new(), cx);
+            f.set_theme_colors(&theme);
+            f
+        });
         let focus = field.read(cx).focus.clone();
         window.focus(&focus, cx);
         self.fret.input_field = Some(field);
