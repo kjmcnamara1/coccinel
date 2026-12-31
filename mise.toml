@@ -118,7 +118,7 @@ env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-
 run = "nice cargo build --release"
 
 [tasks."gpui:run"]
-description = "Run the GPUI browser with a temporary profile; extra arguments are URLs or options"
+description = "Run the GPUI browser with the persistent profile; extra arguments are URLs or options"
 dir = "{{ config_root }}/UI/Gpui"
 env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", FRET_HUB = "{{ env.FRET_HUB | default(value=env.FRET_BUILD ~ '/libexec/ladybird-hub') }}" }
 run = 'nice cargo build && cargo run -- --hub "$FRET_HUB"'
@@ -130,14 +130,31 @@ env = { FRET_TRACE = "1", LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_in
 run = 'nice cargo build && cargo run -- --hub "$FRET_HUB"'
 
 [tasks."gpui:install"]
-description = "Install fret_gpui into ~/.local/bin; it needs FRET_HUB set to run"
+description = "Install fret_gpui, desktop entry, and icons into ~/.local"
 dir = "{{ config_root }}/UI/Gpui"
-env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
-run = "nice cargo install --path . --locked --root ~/.local"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", FRET_HUB = "{{ env.FRET_HUB | default(value=env.FRET_BUILD ~ '/libexec/ladybird-hub') }}" }
+run = '''
+set -euo pipefail
+nice cargo install --path . --locked --root ~/.local
+install -dm755 ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps ~/.local/share/icons/hicolor/256x256/apps
+sed -e "s|@FRET_BIN@|${HOME}/.local/bin/fret_gpui|g" -e "s|@FRET_HUB@|${FRET_HUB}|g" fret-gpui.desktop > ~/.local/share/applications/fret-gpui.desktop
+install -m644 ../Icons/fret.svg ~/.local/share/icons/hicolor/scalable/apps/fret-gpui.svg
+install -m644 ../Icons/fret.png ~/.local/share/icons/hicolor/256x256/apps/fret-gpui.png
+if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database ~/.local/share/applications || true; fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor || true; fi
+'''
 
 [tasks."gpui:uninstall"]
-description = "Remove fret_gpui from ~/.local/bin"
-run = "cargo uninstall fret_gpui --root ~/.local"
+description = "Remove fret_gpui, desktop entry, and icons from ~/.local"
+run = '''
+set -euo pipefail
+cargo uninstall fret_gpui --root ~/.local
+rm -f ~/.local/share/applications/fret-gpui.desktop \
+  ~/.local/share/icons/hicolor/scalable/apps/fret-gpui.svg \
+  ~/.local/share/icons/hicolor/256x256/apps/fret-gpui.png
+if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database ~/.local/share/applications || true; fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor || true; fi
+'''
 
 [tasks."gpui:clean"]
 description = "Remove the GPUI UI build output"

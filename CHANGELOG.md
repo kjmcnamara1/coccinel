@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Desktop entry (`UI/Gpui/fret-gpui.desktop`) and icon installation/removal in `gpui:install` and `gpui:uninstall`.
+
+### Fixed
+- Persisted the default Hub profile in `<data_dir>/profile` (`~/.local/share/fret/profile`) instead of passing `--temporary-profile`, preserving cookies and logins across restarts.
+- Applied active theme colors (`field_bg`, `text`, `muted`, `completion_selected_bg`, `accent`) to `TextField` inputs in the command palette and prompt overlays.
+- Used the full `~/.local/bin/fret_gpui` path and `StartupNotify=false` in `fret-gpui.desktop` so GUI launchers start Fret reliably.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added
