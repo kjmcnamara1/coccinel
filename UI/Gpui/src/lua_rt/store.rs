@@ -27,17 +27,37 @@ fn store_path(data_dir: &Path, plugin: Option<&str>, name: &str) -> PathBuf {
     }
 }
 
-fn load_store_map(path: &Path) -> JsonMap<String, JsonValue> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return JsonMap::new();
+fn load_store_map(path: &Path) -> (JsonMap<String, JsonValue>, bool) {
+    if !path.exists() {
+        return (JsonMap::new(), false);
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            eprintln!("Could not read store '{}': {err}", path.display());
+            return (JsonMap::new(), true);
+        }
     };
     match serde_json::from_str::<JsonValue>(&raw) {
-        Ok(JsonValue::Object(map)) => map,
-        _ => JsonMap::new(),
+        Ok(JsonValue::Object(map)) => (map, false),
+        Ok(_) => {
+            eprintln!("Could not parse store '{}': expected JSON object", path.display());
+            (JsonMap::new(), true)
+        }
+        Err(err) => {
+            eprintln!("Could not parse store '{}': {err}", path.display());
+            (JsonMap::new(), true)
+        }
     }
 }
 
-fn save_store_map(path: &Path, map: &JsonMap<String, JsonValue>) -> mlua::Result<()> {
+fn save_store_map(path: &Path, map: &JsonMap<String, JsonValue>, read_only: bool) -> mlua::Result<()> {
+    if read_only {
+        return Err(lua_err(format!(
+            "refusing to overwrite unreadable store '{}'",
+            path.display()
+        )));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
             lua_err(format!(
@@ -80,11 +100,21 @@ pub fn create_store_table(
     };
     validate_identifier(&store_name, "store name")?;
 
+    if let Some(plugin_name) = plugin.as_deref()
+        && (plugin_name.is_empty()
+            || plugin_name == "."
+            || plugin_name == ".."
+            || plugin_name.contains(['/', '\\', '\0']))
+    {
+        return Err(lua_err(format!("invalid plugin name '{plugin_name}' for store")));
+    }
+
     let path = {
         let state_ref = state.borrow();
         store_path(&state_ref.config.data_dir, plugin.as_deref(), &store_name)
     };
-    let backing = Rc::new(RefCell::new(load_store_map(&path)));
+    let (initial_map, read_only) = load_store_map(&path);
+    let backing = Rc::new(RefCell::new(initial_map));
     let table = lua.create_table()?;
 
     {
@@ -126,7 +156,7 @@ pub fn create_store_table(
                 } else {
                     map.insert(key_str, lua_to_json(value, 0)?);
                 }
-                save_store_map(&path_set, &map)?;
+                save_store_map(&path_set, &map, read_only)?;
                 Ok(())
             })?,
         )?;
@@ -151,7 +181,7 @@ pub fn create_store_table(
             lua.create_function(move |_lua, ()| {
                 let mut map = backing_clear.borrow_mut();
                 map.clear();
-                save_store_map(&path_clear, &map)?;
+                save_store_map(&path_clear, &map, read_only)?;
                 Ok(())
             })?,
         )?;

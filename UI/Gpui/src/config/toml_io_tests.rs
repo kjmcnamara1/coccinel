@@ -39,7 +39,7 @@ fn from_dirs_places_config_files_in_config_dir_and_state_in_data_dir() {
     assert_eq!(paths.config_toml, Path::new("/c/config.toml"));
     assert_eq!(paths.config_lua, Path::new("/c/config.lua"));
     assert_eq!(paths.plugins_toml, Path::new("/c/plugins.toml"));
-    assert_eq!(paths.pack_lock_json, Path::new("/c/pack-lock.json"));
+    assert_eq!(paths.pack_lock_json, Path::new("/d/fret-pack-lock.json"));
     assert_eq!(paths.themes_dir, Path::new("/c/themes"));
     assert_eq!(paths.quickmarks_file, Path::new("/c/quickmarks"));
     assert_eq!(paths.bookmarks_urls_file, Path::new("/c/bookmarks/urls"));
@@ -120,11 +120,7 @@ fn basedir_wins_over_xdg_variables() {
 fn unset_empty_or_relative_xdg_variables_fall_back_to_home() {
     for value in [None, Some(""), Some("relative/dir")] {
         let (config_dir, data_dir) = resolve_in_child("/home/test", value, value);
-        assert_eq!(
-            config_dir,
-            Path::new("/home/test/.config/fret"),
-            "XDG value {value:?}"
-        );
+        assert_eq!(config_dir, Path::new("/home/test/.config/fret"), "XDG value {value:?}");
         assert_eq!(
             data_dir,
             Path::new("/home/test/.local/share/fret"),

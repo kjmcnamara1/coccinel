@@ -63,7 +63,7 @@ impl ConfigPaths {
             config_toml: config_dir.join("config.toml"),
             config_lua: config_dir.join("config.lua"),
             plugins_toml: config_dir.join("plugins.toml"),
-            pack_lock_json: config_dir.join("pack-lock.json"),
+            pack_lock_json: data_dir.join("fret-pack-lock.json"),
             themes_dir: config_dir.join("themes"),
             quickmarks_file: config_dir.join("quickmarks"),
             searchengines_file: config_dir.join("searchengines"),
@@ -126,7 +126,7 @@ impl ConfigPaths {
              config.toml: {}\n\
              config.lua: {}\n\
              plugins.toml: {}\n\
-             pack-lock.json: {}\n\
+             fret-pack-lock.json: {}\n\
              themes_dir: {}\n\
              quickmarks: {}\n\
              bookmarks: {}\n\

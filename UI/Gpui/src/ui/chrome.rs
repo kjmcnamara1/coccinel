@@ -668,6 +668,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         overlay::render_command_overlay(
             cmd,
             &model.tabs,
+            model.active_workspace_id,
             &model.favicon_cache,
             accent,
             model.config.overlay_position,

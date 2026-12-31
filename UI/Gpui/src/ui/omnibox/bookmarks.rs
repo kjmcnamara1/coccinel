@@ -27,6 +27,7 @@ pub(super) struct Item {
 pub(super) struct Bookmarks {
     path: PathBuf,
     items: Vec<Value>,
+    read_only: bool,
 }
 
 fn now_ms() -> i64 {
@@ -133,19 +134,29 @@ fn remove_ids(items: &mut Vec<Value>, ids: &[String]) {
 }
 
 impl Bookmarks {
-    /// A file that does not read leaves the bookmarks empty, and is only replaced once the user changes them.
+    /// A file that fails to parse leaves the bookmarks empty and refuses to overwrite the file on disk.
     pub(super) fn open(path: PathBuf) -> Self {
-        let items = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|root| root.get("items")?.as_array().cloned())
-                .unwrap_or_else(|| {
-                    eprintln!("Unable to read the bookmarks in {}", path.display());
-                    Vec::new()
-                }),
-            Err(_) => Vec::new(),
+        let (items, read_only) = if !path.exists() {
+            (Vec::new(), false)
+        } else {
+            match std::fs::read(&path) {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|root| root.get("items")?.as_array().cloned())
+                {
+                    Some(items) => (items, false),
+                    None => {
+                        eprintln!("Unable to read the bookmarks in {}", path.display());
+                        (Vec::new(), true)
+                    }
+                },
+                Err(error) => {
+                    eprintln!("Unable to read the bookmarks in {}: {error}", path.display());
+                    (Vec::new(), true)
+                }
+            }
         };
-        Self { path, items }
+        Self { path, items, read_only }
     }
 
     pub(super) fn items(&self) -> Vec<Item> {
@@ -213,6 +224,10 @@ impl Bookmarks {
 
     /// Replaces the file whole, so that a crash leaves either the old bookmarks or the new ones.
     fn save(&self) {
+        if self.read_only {
+            eprintln!("Refusing to overwrite unreadable bookmarks in {}", self.path.display());
+            return;
+        }
         let root = json!({ "version": VERSION, "items": self.items });
         let temporary = self.path.with_extension("json.tmp");
         let result = serde_json::to_vec_pretty(&root)
@@ -281,5 +296,12 @@ mod tests {
         assert!(bookmarks.items().is_empty());
         bookmarks.add("https://example.com/", "", None);
         assert_eq!(Bookmarks::open(bookmarks.path.clone()).items().len(), 1);
+    }
+
+    #[test]
+    fn a_corrupt_file_is_not_overwritten() {
+        let mut bookmarks = store("corrupt", Some("{not valid json"));
+        bookmarks.add("https://example.com/", "Example", None);
+        assert_eq!(std::fs::read_to_string(&bookmarks.path).unwrap(), "{not valid json");
     }
 }
