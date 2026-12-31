@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- MPRIS v2.2 D-Bus media controls (`org.mpris.MediaPlayer2` / `org.mpris.MediaPlayer2.Player`) backed by Hub media session updates and actions (`media_session_update` / `media_session_action`), including metadata, extrapolated position, seek/jump signals, playback rate, artwork (`mpris:artUrl`), and `Raise`/`Quit`.
 - Favicons (cached images, `about:` SVG icons, unloaded grayscale, and monogram fallbacks) on completion rows in the tab-select menu (`T`).
 - Session favicon persistence (`<sessions_dir>/favicons/<hash>.bgra`, downscaled to at most 64x64) and startup restoration of tab titles, URLs, pinned state, active tab, and favicons before pages load.
 - Wired `session.lazy_restore` so inactive restored tabs stay unloaded (italic, muted, grayscale favicon) and defer loading until selected or reloaded.

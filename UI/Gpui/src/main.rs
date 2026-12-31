@@ -11,6 +11,7 @@ mod hub;
 mod input;
 mod lua_rt;
 mod modal;
+mod mpris;
 mod page_bridge;
 mod page_surface;
 mod types;

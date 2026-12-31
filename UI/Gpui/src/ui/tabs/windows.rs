@@ -10,7 +10,8 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{App, AppContext as _, AsyncApp, Task, WindowBackgroundAppearance, WindowHandle, WindowOptions};
 
-use crate::hub::{ExtensionsEvent, Hub, HubEvent, Opening, RoutedEvent};
+use crate::hub::{ExtensionsEvent, Hub, HubEvent, MediaSessionEvent, Opening, RoutedEvent};
+use crate::mpris::MprisHandle;
 use crate::types::{ViewId, ViewState};
 use crate::ui::Shell;
 use crate::ui::extension_popup::ExtensionPopupWindow;
@@ -146,8 +147,16 @@ pub(in crate::ui) fn open_window_with_views(
 }
 
 /// Hands each event to the window with the view that it is about, and the others to the active window.
-pub(in crate::ui) async fn route_events(mut events: UnboundedReceiver<RoutedEvent>, cx: &mut AsyncApp) {
+pub(in crate::ui) async fn route_events(
+    mut events: UnboundedReceiver<RoutedEvent>,
+    mpris: MprisHandle,
+    cx: &mut AsyncApp,
+) {
     while let Some((view, event)) = events.next().await {
+        if let HubEvent::MediaSession(MediaSessionEvent::Updated(state)) = event {
+            mpris.update(state);
+            continue;
+        }
         cx.update(|cx| route(view, event, cx));
     }
 }

@@ -13,6 +13,7 @@ mod caret_overlay;
 #[cfg(test)]
 mod chrome_tests;
 mod favicon;
+pub(crate) use favicon::encode_bgra_as_png;
 mod hints_overlay;
 mod keyhint;
 mod overlay;

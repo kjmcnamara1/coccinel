@@ -108,7 +108,7 @@ pub fn convert_favicon_to_render_image(favicon: &FaviconBitmap) -> Option<Arc<Re
     image.to_image_data(svg_renderer).ok()
 }
 
-fn encode_bgra_as_png(favicon: &FaviconBitmap) -> Option<Vec<u8>> {
+pub(crate) fn encode_bgra_as_png(favicon: &FaviconBitmap) -> Option<Vec<u8>> {
     if favicon.width == 0
         || favicon.height == 0
         || favicon.width > MAX_FAVICON_DIMENSION
