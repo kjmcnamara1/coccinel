@@ -884,10 +884,7 @@ impl Config {
     }
 
     pub fn set_search_rules_text(&mut self, text: &str) -> anyhow::Result<()> {
-        if let Some(parent) = self.paths.searchengines_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.paths.searchengines_file, text)?;
+        toml_io::write_atomic(&self.paths.searchengines_file, text)?;
         self.search_rules = search_rules::parse_rules(text);
         Ok(())
     }

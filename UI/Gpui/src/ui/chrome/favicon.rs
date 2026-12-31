@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gpui::prelude::*;
 use gpui::{AnyElement, FontWeight, Image, ImageFormat, ObjectFit, RenderImage, SvgRenderer, div, img, px};
@@ -19,6 +19,29 @@ use crate::ui::theme::{blend_colors, color, color_with_alpha, with_alpha_u32};
 
 thread_local! {
     static BUILTIN_ICON_CACHE: RefCell<HashMap<(u8, u32), Arc<RenderImage>>> = RefCell::new(HashMap::new());
+    static GRAYSCALE_FAVICON_CACHE: RefCell<HashMap<usize, (Weak<RenderImage>, Arc<RenderImage>)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Caches the grayscale render image for an unloaded tab, keyed by the live color `Arc<RenderImage>`.
+fn cached_grayscale_image(color_img: &Arc<RenderImage>, favicon: &FaviconBitmap) -> Option<Arc<RenderImage>> {
+    let key = Arc::as_ptr(color_img) as usize;
+    let weak = Arc::downgrade(color_img);
+    if let Some(gray) = GRAYSCALE_FAVICON_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|_, (entry_weak, _)| entry_weak.strong_count() > 0);
+        cache
+            .get(&key)
+            .filter(|(entry_weak, _)| entry_weak.ptr_eq(&weak))
+            .map(|(_, gray)| gray.clone())
+    }) {
+        return Some(gray);
+    }
+    let gray = convert_favicon_to_render_image(&grayscale_favicon(favicon))?;
+    GRAYSCALE_FAVICON_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, (weak, gray.clone()));
+    });
+    Some(gray)
 }
 
 /// Converts a BGRA8888 favicon bitmap to grayscale in place while preserving alpha.
@@ -235,10 +258,12 @@ pub fn render_favicon_badge(
         }
     }
     let owned_image = if is_unloaded {
-        favicon
-            .map(grayscale_favicon)
-            .and_then(|gray| convert_favicon_to_render_image(&gray))
-            .or_else(|| cached.cloned())
+        match (cached, favicon) {
+            (Some(color_img), Some(bitmap)) => cached_grayscale_image(color_img, bitmap),
+            (None, Some(bitmap)) => convert_favicon_to_render_image(&grayscale_favicon(bitmap)),
+            _ => None,
+        }
+        .or_else(|| cached.cloned())
     } else {
         cached
             .cloned()
@@ -399,5 +424,18 @@ mod tests {
         assert_eq!(gray.bgra[1], gray.bgra[2]);
         assert_eq!(gray.bgra[3], 128);
         assert!(gray.bgra[0] > 60 && gray.bgra[0] < 90);
+    }
+
+    #[test]
+    fn cached_grayscale_image_reuses_arc_for_same_color_image() {
+        let bitmap = FaviconBitmap {
+            width: 1,
+            height: 1,
+            bgra: vec![0, 0, 255, 255],
+        };
+        let color = convert_favicon_to_render_image(&bitmap).unwrap();
+        let first = cached_grayscale_image(&color, &bitmap).unwrap();
+        let second = cached_grayscale_image(&color, &bitmap).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

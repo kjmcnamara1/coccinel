@@ -10,6 +10,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Favicons (cached images, `about:` SVG icons, unloaded grayscale, and monogram fallbacks) on completion rows in the tab-select menu (`T`).
 
+### Changed
+- Extracted built-in `about:` page rendering and request handling from `UI/Gpui/src/ui/fret.rs` into `UI/Gpui/src/ui/fret/builtin_pages.rs`.
+- Removed unused `UI/Gpui/src/ui/toolbar.rs` and `_unused_json_helper` in `UI/Gpui/src/lua_rt/pack.rs`.
+- Updated `fret_gpui --help` to print usage without requiring `--hub` or `FRET_HUB`.
+- Surfaced warning status messages for unimplemented Lua actions (`fret.answer_fileselect`, `fret.ui.page`, `fret.ui.css`, `fret.page.css`).
+- Replaced `/tmp` fallback loading for `quickmarks` and `bookmarks/urls` with explicit startup errors.
+
+### Fixed
+- Scoped `:tab-select` (`T`), `TabSelect`, and tab-select favicon lookup to the active workspace's tab numbering.
+- Prevented `fret.spawn` deadlocks on large stdin by writing stdin and reading stderr concurrently, with a 16 MiB output cap.
+- Prevented silent overwrite of corrupt `Bookmarks.json`, `plugin-permissions.json`, `fret.store`, and `fret-pack-lock.json` files.
+- Switched `searchengines` writes to `write_atomic`.
+- Guarded `Ctrl-9` (`SelectTab(9)`) against empty tab lists.
+- Corrected `ConfigPaths.pack_lock_json` / `--paths` to report `<data_dir>/fret-pack-lock.json`.
+- Fixed `History::remove_site` to run in a single transaction and delete matching `OmniboxEngagements` rows, and fixed IPv6 port stripping in `history::host()`.
+- Cached grayscale `RenderImage`s for unloaded tab favicons and checked only file prefixes when validating filter-list and uBlock Origin downloads.
+
+### Security
+- Prevented `git` option injection in plugin install/update and `curl` option injection / HTTPS downgrade in adblock and uBlock Origin downloads.
+- Validated plugin `name`, repository name, `subdir`, and store plugin name to prevent path traversal.
+- Hid the shared Lua string metatable from untrusted plugins to block access to global `string` / `string.dump`.
+- Blocked `file:`, `data:`, and `javascript:` schemes in `is_internal_url` for plugin `pages` permissions.
+- Pinned `aur.archlinux.org`'s Ed25519 SSH host key fingerprint and validated `inputs.version` in AUR publish workflows.
+
 ## [0.2.1] - 2026-12-31
 
 ### Added

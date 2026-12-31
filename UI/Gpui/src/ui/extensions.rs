@@ -366,6 +366,14 @@ pub(super) fn download_filter_lists_if_stale(config: &Config) -> Option<std::thr
     (!stale_urls.is_empty()).then(|| download_filter_lists(cache_dir, stale_urls))
 }
 
+fn read_prefix(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 /// Downloads the given filter lists into `cache_dir` and returns how many succeeded.
 pub(super) fn download_filter_lists(cache_dir: PathBuf, urls: Vec<String>) -> std::thread::JoinHandle<usize> {
     std::thread::spawn(move || {
@@ -381,6 +389,10 @@ pub(super) fn download_filter_lists(cache_dir: PathBuf, urls: Vec<String>) -> st
                     "--fail",
                     "--silent",
                     "--location",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
                     "--connect-timeout",
                     "10",
                     "--max-time",
@@ -388,10 +400,11 @@ pub(super) fn download_filter_lists(cache_dir: PathBuf, urls: Vec<String>) -> st
                     "-o",
                 ])
                 .arg(&partial)
+                .arg("--")
                 .arg(&url)
                 .status()
                 .is_ok_and(|status| status.success());
-            let valid = std::fs::read(&partial).is_ok_and(|bytes| {
+            let valid = read_prefix(&partial, 1024).is_some_and(|bytes| {
                 if bytes.is_empty() {
                     return false;
                 }
@@ -434,6 +447,10 @@ pub(super) fn download_ublock_origin(file: PathBuf) -> std::thread::JoinHandle<b
                 "--fail",
                 "--silent",
                 "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "--connect-timeout",
                 "10",
                 "--max-time",
@@ -441,11 +458,12 @@ pub(super) fn download_ublock_origin(file: PathBuf) -> std::thread::JoinHandle<b
                 "-o",
             ])
             .arg(&partial)
+            .arg("--")
             .arg(UBLOCK_ORIGIN_URL)
             .status()
             .is_ok_and(|status| status.success());
         // An extension is a zip file; anything else is an error page.
-        let is_zip = std::fs::read(&partial).is_ok_and(|bytes| bytes.starts_with(b"PK\x03\x04"));
+        let is_zip = read_prefix(&partial, 4).is_some_and(|bytes| bytes.starts_with(b"PK\x03\x04"));
         if downloaded && is_zip && std::fs::rename(&partial, &file).is_ok() {
             return true;
         }

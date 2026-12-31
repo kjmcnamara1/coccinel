@@ -123,6 +123,7 @@ pub fn highlight_match_spans(text: &str, query: &str) -> Vec<(String, bool)> {
 pub fn render_command_overlay<S: 'static>(
     overlay: &CommandOverlayState,
     tabs: &[TabSummary],
+    active_workspace_id: Option<u64>,
     favicon_cache: &BTreeMap<ViewId, Arc<RenderImage>>,
     accent: u32,
     position: OverlayPosition,
@@ -248,7 +249,9 @@ pub fn render_command_overlay<S: 'static>(
         let favicon_el = (item.category == "Tabs")
             .then(|| {
                 let idx = item.value.parse::<usize>().ok()?.checked_sub(1)?;
-                let tab = tabs.get(idx)?;
+                let tab = tabs
+                    .iter()
+                    .find(|tab| active_workspace_id.is_none_or(|ws| tab.workspace_id == ws) && tab.index == idx)?;
                 let fallback = if tab.title.is_empty() {
                     extract_host(&tab.url)
                 } else {

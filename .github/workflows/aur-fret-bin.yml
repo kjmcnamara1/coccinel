@@ -44,6 +44,10 @@ jobs:
       - name: Fetch AppImage checksums and update PKGBUILD
         run: |
           version="${RELEASE_TAG#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "::error::Invalid version format: ${version}"
+            exit 1
+          fi
           base_url="https://github.com/kjmcnamara1/fret/releases/download/${RELEASE_TAG}"
           x86_asset="fret-${version}-Linux-x86_64.AppImage"
           arm_asset="fret-${version}-Linux-aarch64.AppImage"
@@ -95,7 +99,14 @@ jobs:
           install -d -m 700 ~/.ssh
           printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
           chmod 600 ~/.ssh/id_aur
-          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          ssh-keyscan -t ed25519 aur.archlinux.org > /tmp/aur_host_key 2>/dev/null
+          if ! ssh-keygen -lf /tmp/aur_host_key | grep -q 'SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4'; then
+            echo "::error::Unexpected SSH host key fingerprint for aur.archlinux.org"
+            rm -f /tmp/aur_host_key
+            exit 1
+          fi
+          cat /tmp/aur_host_key >> ~/.ssh/known_hosts
+          rm -f /tmp/aur_host_key
           export GIT_SSH_COMMAND='ssh -i ~/.ssh/id_aur -o IdentitiesOnly=yes'
 
           git clone "ssh://aur@aur.archlinux.org/${AUR_PACKAGE}.git" /tmp/aur-repo

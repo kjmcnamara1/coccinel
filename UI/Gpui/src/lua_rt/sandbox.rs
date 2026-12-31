@@ -63,12 +63,17 @@ pub enum PermissionKind {
 pub struct PermissionStore {
     path: PathBuf,
     approved: BTreeMap<String, PluginPermissions>,
+    read_only: bool,
 }
 
 impl PermissionStore {
     pub fn load_or_default(path: PathBuf) -> Self {
-        let approved = load_permissions_file(&path);
-        Self { path, approved }
+        let (approved, read_only) = load_permissions_file(&path);
+        Self {
+            path,
+            approved,
+            read_only,
+        }
     }
 
     pub fn approved_for(&self, plugin: &str) -> PluginPermissions {
@@ -86,6 +91,11 @@ impl PermissionStore {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.read_only,
+            "refusing to overwrite unreadable permissions file {}",
+            self.path.display()
+        );
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -121,11 +131,24 @@ impl PermissionStore {
     }
 }
 
-fn load_permissions_file(path: &Path) -> BTreeMap<String, PluginPermissions> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return BTreeMap::new();
+fn load_permissions_file(path: &Path) -> (BTreeMap<String, PluginPermissions>, bool) {
+    if !path.exists() {
+        return (BTreeMap::new(), false);
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            eprintln!("Could not read plugin permissions {}: {err}", path.display());
+            return (BTreeMap::new(), true);
+        }
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    match serde_json::from_str(&raw) {
+        Ok(parsed) => (parsed, false),
+        Err(err) => {
+            eprintln!("Could not parse plugin permissions {}: {err}", path.display());
+            (BTreeMap::new(), true)
+        }
+    }
 }
 
 fn copy_table_shallow(lua: &Lua, src: &Table, omit: &[&str]) -> mlua::Result<Table> {
@@ -181,7 +204,6 @@ pub fn create_plugin_env(
             "rawset",
             "rawequal",
             "rawlen",
-            "getmetatable",
             "setmetatable",
             "print",
             "_VERSION",
@@ -190,6 +212,17 @@ pub fn create_plugin_env(
             let value: Value = globals.raw_get(*name)?;
             env.raw_set(*name, value)?;
         }
+        // Hide the shared Lua string metatable so untrusted plugins cannot reach the global `string` table or `string.dump`.
+        let real_getmetatable: Function = globals.raw_get("getmetatable")?;
+        env.raw_set(
+            "getmetatable",
+            lua.create_function(move |_lua, value: Value| {
+                if matches!(value, Value::String(_)) {
+                    return Ok(Value::Nil);
+                }
+                real_getmetatable.call::<Value>(value)
+            })?,
+        )?;
 
         if let Value::Table(math_tbl) = globals.raw_get::<Value>("math")? {
             env.raw_set("math", copy_table_shallow(lua, &math_tbl, &[])?)?;

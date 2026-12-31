@@ -7,7 +7,7 @@
 //! Asynchronous process execution (`fret.spawn`), `PATH` lookup (`fret.which`), and keyring secret lookup.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -147,6 +147,14 @@ pub fn spawn_background(
     });
 }
 
+const MAX_SPAWN_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_capped(mut reader: impl Read) -> String {
+    let mut buf = Vec::new();
+    let _ = reader.by_ref().take(MAX_SPAWN_OUTPUT_BYTES).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn run_process(
     argv: Vec<String>,
     stdin_data: Option<String>,
@@ -188,23 +196,33 @@ fn run_process(
         }
     };
 
-    if let Some(data) = stdin_data
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let _ = stdin.write_all(data.as_bytes());
+    let stdin_writer = stdin_data.and_then(|data| {
+        let mut stdin = child.stdin.take()?;
+        Some(thread::spawn(move || {
+            let _ = stdin.write_all(data.as_bytes());
+        }))
+    });
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|stderr| thread::spawn(move || read_capped(stderr)));
+    let stdout = child.stdout.take().map(read_capped).unwrap_or_default();
+    if let Some(writer) = stdin_writer {
+        let _ = writer.join();
     }
+    let stderr = stderr_reader.and_then(|reader| reader.join().ok()).unwrap_or_default();
 
-    match child.wait_with_output() {
-        Ok(output) => SpawnResult {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    match child.wait() {
+        Ok(status) => SpawnResult {
+            code: status.code(),
+            stdout,
+            stderr,
             error: None,
         },
         Err(err) => SpawnResult {
             code: None,
-            stdout: String::new(),
-            stderr: String::new(),
+            stdout,
+            stderr,
             error: Some(err.to_string()),
         },
     }

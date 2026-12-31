@@ -21,8 +21,6 @@ mod fret;
 mod tabs;
 mod text_field;
 mod theme;
-#[allow(dead_code)]
-mod toolbar;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -61,16 +59,18 @@ pub fn run() -> anyhow::Result<()> {
         println!("fret {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if cli.show_help {
+        print!("{}", crate::config::USAGE);
+        // The engine options are Ladybird's, so its own help lists them when a Hub is known.
+        if let Some(hub_path) = &cli.hub_path {
+            std::process::Command::new(hub_path).arg("--help").status()?;
+        }
+        return Ok(());
+    }
     let hub_path = cli
         .hub_path
         .clone()
         .context("pass --hub or set FRET_HUB to the path of the Hub")?;
-    if cli.show_help {
-        print!("{}", crate::config::USAGE);
-        // The engine options are Ladybird's, so its own help lists them.
-        std::process::Command::new(&hub_path).arg("--help").status()?;
-        return Ok(());
-    }
 
     let app = fret::init_app_runtime(&cli)?;
     let startup_urls = fret::resolve_startup_urls(&app, &cli);

@@ -18,7 +18,7 @@ use crate::contract::{
 
 use super::{
     LuaRuntime, LuaRuntimeConfig, PackLock, PackLockEntry, PluginPermissions, PluginStatus, generate_lua_types,
-    parse_plugin_manifest, parse_plugins_toml,
+    git_install_plugin, git_update_plugin, parse_plugin_manifest, parse_plugins_toml,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -1195,7 +1195,7 @@ fn lua_types_generator_contains_all_namespaces_and_nested_classes() {
         "---@alias fret.Event",
         "---@alias fret.SettingName",
         "fret = {}",
-                "fret.keymap = {}",
+        "fret.keymap = {}",
         "fret.statusbar = {}",
         "fret.pack = {}",
         "fret.ui = {}",
@@ -1210,4 +1210,84 @@ fn lua_types_generator_contains_all_namespaces_and_nested_classes() {
     ] {
         assert!(out.contains(needle), "missing '{needle}' in generated lua types");
     }
+}
+
+#[test]
+fn plugin_security_and_spawn_guards() {
+    let tmp = TempDirGuard::new("security-guards");
+    let config_dir = tmp.path.join("config");
+    let data_dir = tmp.path.join("data");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // Git option injection rejected.
+    assert!(git_install_plugin("--upload-pack=/bin/sh", &tmp.path.join("dest"), None).is_err());
+    assert!(git_update_plugin(&tmp.path, Some("--upload-pack=/bin/sh")).is_err());
+
+    // Internal URL guard blocks file:, data:, javascript:.
+    for url in [
+        "file:///tmp/x.html",
+        "data:text/html,hi",
+        "javascript:alert(1)",
+        "about:settings",
+        "fret://settings",
+    ] {
+        assert!(super::state::is_internal_url(url), "expected internal: {url}");
+    }
+    assert!(!super::state::is_internal_url("https://example.com/"));
+
+    // Untrusted plugin cannot escape via getmetatable("").
+    let plugin_dir = tmp.path.join("escape-plugin");
+    fs::create_dir_all(plugin_dir.join("plugin")).unwrap();
+    fs::write(
+        plugin_dir.join("plugin/init.lua"),
+        r#"
+            assert(getmetatable("") == nil, "string metatable must be hidden")
+            assert(string.dump == nil, "string.dump must stay hidden")
+        "#,
+    )
+    .unwrap();
+    let mut rt = LuaRuntime::new(LuaRuntimeConfig::new(config_dir, data_dir.clone())).unwrap();
+    rt.eval_chunk(
+        "config",
+        &format!(
+            "fret.pack.add({{ dir = {:?}, name = 'escape-plugin' }})",
+            plugin_dir.display()
+        ),
+    )
+    .unwrap();
+    rt.load_eager_plugins().unwrap();
+
+    // Path traversal in subdir / name / src rejected.
+    assert!(
+        rt.eval_chunk("t1", "fret.pack.add({ dir = '/tmp', subdir = '../etc' })")
+            .is_err()
+    );
+    assert!(
+        rt.eval_chunk("t2", "fret.pack.add({ dir = '/tmp', name = '../evil' })")
+            .is_err()
+    );
+    assert!(
+        rt.eval_chunk("t3", "fret.pack.add({ src = 'https://example.com/..' })")
+            .is_err()
+    );
+
+    // Corrupt permissions and store files are not overwritten.
+    let perm_path = data_dir.join("bad-perms.json");
+    fs::write(&perm_path, "{broken").unwrap();
+    let mut perms = super::sandbox::PermissionStore::load_or_default(perm_path.clone());
+    assert!(perms.set_approved("demo", PluginPermissions::default()).is_err());
+    assert_eq!(fs::read_to_string(&perm_path).unwrap(), "{broken");
+
+    // Large stdin (>128 KiB) piped through `cat` does not deadlock.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let big = "a".repeat(128 * 1024);
+    super::spawn::spawn_background(1, vec!["cat".to_owned()], Some(big.clone()), None, BTreeMap::new(), tx);
+    let super::spawn::AsyncCompletion::Spawn { result, .. } =
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected Spawn completion");
+    };
+    assert_eq!(result.code, Some(0));
+    assert_eq!(result.stdout.len(), big.len());
 }

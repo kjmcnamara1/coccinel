@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
@@ -22,7 +22,7 @@ use crate::contract::{LuaEvent, Mode};
 use super::api::build_fret_table;
 use super::config_proxy::ConfigProxy;
 use super::sandbox::{PermissionStore, PluginPermissions, create_plugin_env};
-use super::state::{SharedState, expand_tilde, json_to_lua, lua_err, lua_to_json, parse_mode, parse_string_list};
+use super::state::{SharedState, expand_tilde, json_to_lua, lua_err, parse_mode, parse_string_list};
 
 /// Lazy key trigger declared in a plugin spec.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +141,28 @@ impl PackLock {
     }
 }
 
+fn validate_plugin_segment(value: &str, label: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\\', '\0']),
+        "invalid {label} '{value}'"
+    );
+    Ok(())
+}
+
+fn validate_plugin_subdir(subdir: &str) -> anyhow::Result<()> {
+    let path = Path::new(subdir);
+    anyhow::ensure!(
+        !subdir.is_empty()
+            && !subdir.contains('\0')
+            && !path.is_absolute()
+            && path
+                .components()
+                .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
+        "invalid plugin subdir '{subdir}'"
+    );
+    Ok(())
+}
+
 /// Lifecycle state of a registered plugin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginStatus {
@@ -190,6 +212,7 @@ impl RegisteredPlugin {
 pub struct PluginManager {
     lock_path: PathBuf,
     lock: PackLock,
+    lock_read_only: bool,
     plugins: BTreeMap<String, RegisteredPlugin>,
     order: Vec<String>,
     plugin_envs: BTreeMap<String, RegistryKey>,
@@ -198,10 +221,17 @@ pub struct PluginManager {
 
 impl PluginManager {
     pub fn new(lock_path: PathBuf) -> Self {
-        let lock = PackLock::load(&lock_path).unwrap_or_default();
+        let (lock, lock_read_only) = match PackLock::load(&lock_path) {
+            Ok(lock) => (lock, false),
+            Err(err) => {
+                eprintln!("Could not read plugin lockfile {}: {err}", lock_path.display());
+                (PackLock::default(), true)
+            }
+        };
         Self {
             lock_path,
             lock,
+            lock_read_only,
             plugins: BTreeMap::new(),
             order: Vec::new(),
             plugin_envs: BTreeMap::new(),
@@ -217,6 +247,16 @@ impl PluginManager {
         &self.lock_path
     }
 
+    #[allow(dead_code)]
+    pub fn save_lock(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.lock_read_only,
+            "refusing to overwrite unreadable plugin lockfile {}",
+            self.lock_path.display()
+        );
+        self.lock.save(&self.lock_path)
+    }
+
     pub fn permission_context(&self, plugin_name: &str) -> (bool, PluginPermissions) {
         match self.plugins.get(plugin_name) {
             Some(plugin) => (plugin.trusted, plugin.manifest.permissions.clone()),
@@ -229,12 +269,14 @@ impl PluginManager {
             (dir.clone(), dir.to_string_lossy().into_owned())
         } else if let Some(src) = &spec.src {
             let repo_name = derive_name_from_source(src);
+            validate_plugin_segment(&repo_name, "plugin repository name")?;
             (data_dir.join("plugins").join(repo_name), src.clone())
         } else {
             anyhow::bail!("plugin spec must specify 'src' or 'dir'");
         };
 
         let effective_dir = if let Some(subdir) = &spec.subdir {
+            validate_plugin_subdir(subdir)?;
             base_dir.join(subdir)
         } else {
             base_dir
@@ -261,6 +303,7 @@ impl PluginManager {
             })
             .or_else(|| spec.src.as_deref().map(derive_name_from_source))
             .ok_or_else(|| anyhow::anyhow!("unable to determine plugin name"))?;
+        validate_plugin_segment(&name, "plugin name")?;
 
         let status = if !spec.event.is_empty() || !spec.cmd.is_empty() || !spec.keys.is_empty() {
             PluginStatus::Lazy
@@ -944,20 +987,28 @@ fn load_single_plugin(lua: &Lua, state: Rc<RefCell<SharedState>>, name: &str) ->
 
 /// Clones a git plugin repository with `--depth 1` and optionally checks out `version`.
 pub fn git_install_plugin(src: &str, dest_dir: &Path, version: Option<&str>) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !src.is_empty() && !src.starts_with('-'),
+        "invalid plugin git source '{src}'"
+    );
     if let Some(parent) = dest_dir.parent() {
         fs::create_dir_all(parent)?;
     }
     let status = Command::new("git")
-        .args(["clone", "--depth", "1", src])
+        .args(["clone", "--depth", "1", "--", src])
         .arg(dest_dir)
         .status()?;
     if !status.success() {
         anyhow::bail!("git clone failed for '{src}' with status {status}");
     }
     if let Some(ver) = version {
+        anyhow::ensure!(
+            !ver.is_empty() && !ver.starts_with('-'),
+            "invalid plugin git ref '{ver}'"
+        );
         let fetch = Command::new("git")
             .current_dir(dest_dir)
-            .args(["fetch", "--depth", "1", "origin", ver])
+            .args(["fetch", "--depth", "1", "origin", "--", ver])
             .status()?;
         if !fetch.success() {
             anyhow::bail!("git fetch failed for '{src}' ref '{ver}'");
@@ -976,9 +1027,13 @@ pub fn git_install_plugin(src: &str, dest_dir: &Path, version: Option<&str>) -> 
 /// Updates an existing git plugin checkout via `git fetch` and `git checkout`.
 pub fn git_update_plugin(repo_dir: &Path, version: Option<&str>) -> anyhow::Result<String> {
     let target = version.unwrap_or("HEAD");
+    anyhow::ensure!(
+        !target.is_empty() && !target.starts_with('-'),
+        "invalid plugin git ref '{target}'"
+    );
     let fetch = Command::new("git")
         .current_dir(repo_dir)
-        .args(["fetch", "--depth", "1", "origin", target])
+        .args(["fetch", "--depth", "1", "origin", "--", target])
         .status()?;
     if !fetch.success() {
         anyhow::bail!("git fetch failed in '{}' for '{target}'", repo_dir.display());
@@ -1003,10 +1058,4 @@ pub fn git_head_commit(repo_dir: &Path) -> anyhow::Result<String> {
         anyhow::bail!("git rev-parse HEAD failed in '{}'", repo_dir.display());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-// Keep unused helper quiet if lua_to_json is needed later by pack serialization.
-#[allow(dead_code)]
-fn _unused_json_helper(value: Value) -> mlua::Result<JsonValue> {
-    lua_to_json(value, 0)
 }

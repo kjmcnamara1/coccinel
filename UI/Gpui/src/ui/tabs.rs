@@ -201,6 +201,9 @@ impl Shell {
             .on_action(cx.listener(|shell, _: &TogglePinned, window, cx| shell.toggle_pinned(window, cx)))
             .on_action(cx.listener(|shell, _: &ToggleMuted, window, cx| shell.toggle_muted(window, cx)))
             .on_action(cx.listener(|shell, SelectTab(number): &SelectTab, window, cx| {
+                if shell.panes.is_empty() {
+                    return;
+                }
                 let index = if *number == 9 {
                     shell.panes.len() - 1
                 } else {

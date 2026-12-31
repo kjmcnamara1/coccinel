@@ -136,7 +136,8 @@ pub(super) fn host(url: &str) -> Option<&str> {
     let authority = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     let host = if host.starts_with('[') {
-        host
+        let end = host.find(']')?;
+        &host[..=end]
     } else {
         host.split(':').next()?
     };
@@ -396,23 +397,40 @@ impl History {
 
     /// Removes the entries of the host of the URL and of its subdomains, and answers their URLs.
     pub(super) fn remove_site(&self, url: &str) -> rusqlite::Result<Vec<String>> {
+        if !self.is_writable {
+            return Ok(Vec::new());
+        }
         let Some(site) = host(url).map(|host| address_without_scheme(host).to_lowercase()) else {
             return Ok(Vec::new());
         };
-        let urls: Vec<String> = self
-            .list("", 0, usize::MAX)
-            .into_iter()
-            .map(|entry| entry.url)
-            .filter(|url| {
-                host(url).is_some_and(|host| {
-                    let host = host.to_lowercase();
-                    host == site || host.ends_with(&format!(".{site}"))
-                })
+        let matches_site = |candidate: &str| {
+            host(candidate).is_some_and(|host| {
+                let host = host.to_lowercase();
+                host == site || host.ends_with(&format!(".{site}"))
             })
+        };
+        let transaction = self.database.unchecked_transaction()?;
+        let urls: Vec<String> = transaction
+            .prepare("SELECT url FROM History;")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+            .into_iter()
+            .filter(|candidate| matches_site(candidate))
             .collect();
-        for url in &urls {
-            self.remove(url)?;
+        for candidate in &urls {
+            transaction.execute("DELETE FROM History WHERE url = ?1;", [candidate])?;
         }
+        let destinations: Vec<String> = transaction
+            .prepare("SELECT DISTINCT destination FROM OmniboxEngagements;")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+            .into_iter()
+            .filter(|candidate| matches_site(candidate))
+            .collect();
+        for destination in &destinations {
+            transaction.execute("DELETE FROM OmniboxEngagements WHERE destination = ?1;", [destination])?;
+        }
+        transaction.commit()?;
         Ok(urls)
     }
 
@@ -543,9 +561,31 @@ mod tests {
     #[test]
     fn hosts_and_addresses() {
         assert_eq!(host("https://user@Example.com:8080/a"), Some("Example.com"));
+        assert_eq!(host("http://[::1]:8080/a"), Some("[::1]"));
         assert_eq!(host("file:///tmp/a"), None);
         assert_eq!(address_without_scheme("https://www.example.com/"), "example.com/");
         assert_eq!(address_without_scheme("file:///tmp/a"), "/tmp/a");
         assert_eq!(address_without_scheme("exa"), "exa");
+    }
+
+    #[test]
+    fn remove_site_also_clears_engagements() {
+        let history = History::in_memory().unwrap();
+        history.record_visit("https://sub.example.com/", None, 1, 1).unwrap();
+        history.record_visit("https://other.org/", None, 2, 1).unwrap();
+        history
+            .database
+            .execute(
+                "INSERT INTO OmniboxEngagements VALUES ('ex', 1, 'k1', 'https://sub.example.com/', 1, 0, 1),
+                    ('ot', 1, 'k2', 'https://other.org/', 1, 0, 2);",
+                [],
+            )
+            .unwrap();
+        history.remove_site("https://example.com/").unwrap();
+        let remaining: i64 = history
+            .database
+            .query_row("SELECT COUNT(*) FROM OmniboxEngagements;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
     }
 }
