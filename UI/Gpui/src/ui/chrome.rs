@@ -29,7 +29,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, Div, Entity, FocusHandle, Pixels, RenderImage, ScrollHandle, Window, div, px};
+use gpui::{
+    AnyElement, Bounds, Context, Div, Entity, FocusHandle, MouseButton, Pixels, Point, RenderImage, ScrollHandle,
+    Window, div, px,
+};
 
 use crate::contract::{
     CaretOverlay, FilePickerOverlay, FloatOverlay, HintBadge, InputOverlay, KeyhintEntry, Mode, OverlayPosition,
@@ -38,7 +41,7 @@ use crate::contract::{
 };
 use crate::types::ViewId;
 use crate::ui::text_field::TextField;
-use crate::ui::theme::{color, effective_page_inset, ui_font_size};
+use crate::ui::theme::{color, color_with_alpha, effective_page_inset, ui_font_size};
 
 pub use builtin_views::{
     BuiltinView, HelpCommandEntry, KeyBindingEntry, LinkEntry, LogMessageEntry, PAGE_PROMPT, PageData, PluginEntry,
@@ -57,12 +60,12 @@ pub use splits::{
     leaf_count, replace_view, resize_pane, split_pane,
 };
 pub use statusbar::{
-    RenderedWidget, StatusbarData, WidgetTone, format_local_timestamp, format_unix_timestamp, local_utc_offset_secs,
-    mode_pill_label, resolve_statusbar_widgets, should_show_statusbar,
+    RenderedWidget, StatusbarData, WidgetTone, format_local_timestamp, format_relative_timestamp,
+    format_unix_timestamp, local_utc_offset_secs, mode_pill_label, resolve_statusbar_widgets, should_show_statusbar,
 };
 pub use tab_bar_focus::{
-    TabBarFocusSnapshot, TabBarFocusState, half_page_step, is_pointer_in_tab_bar_zone, is_pointer_near_tab_edge,
-    move_cursor_index, selected_range,
+    TabBarFocusSnapshot, TabBarFocusState, TabBarItem, half_page_step, is_pointer_in_tab_bar_zone,
+    is_pointer_near_tab_edge, move_cursor_index, selected_range,
 };
 
 /// Shared callback wrapper invoked by interactive chrome controls.
@@ -214,6 +217,55 @@ pub struct ChromeModel {
     pub input_overlay: Option<InputOverlay>,
     pub input_field: Option<Entity<TextField>>,
     pub file_picker: Option<FilePickerOverlay>,
+    pub context_menu: Option<ChromeContextMenu>,
+    pub picker_overlay: Option<ChromePickerOverlay>,
+}
+
+/// Target for the floating icon or color picker popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickerTarget {
+    WorkspaceIcon(u64),
+    WorkspaceColor(u64),
+    GroupIcon(u64),
+    GroupColor(u64),
+}
+
+/// Floating icon or color picker popover anchored near the triggering element.
+#[derive(Clone, Debug)]
+pub struct ChromePickerOverlay {
+    pub target: PickerTarget,
+    pub title: String,
+    pub position: Point<Pixels>,
+    pub current_color: u32,
+    pub colors: Vec<(&'static str, u32)>,
+    pub icons: Vec<&'static str>,
+}
+
+/// One action item inside a right-click chrome context menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChromeMenuEntry {
+    pub label: String,
+    pub action: ChromeAction,
+    pub is_danger: bool,
+    pub is_separator_before: bool,
+}
+
+/// Floating context menu anchored at a window coordinate for tabs, tab groups, and workspaces.
+#[derive(Clone, Debug)]
+pub struct ChromeContextMenu {
+    pub position: Point<Pixels>,
+    pub entries: Vec<ChromeMenuEntry>,
+}
+
+/// Batch operation invoked from the tab context menu when multiple tabs are selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabBatchOp {
+    Reload,
+    Duplicate,
+    Pin,
+    Mute,
+    Unload,
+    Close,
 }
 
 /// User interactions emitted by chrome widgets and overlays.
@@ -230,12 +282,40 @@ pub enum ChromeAction {
     ToggleCompact,
     NewTab,
     SelectTab(ViewId),
+    SelectTabRange(ViewId),
     CloseTab(ViewId),
+    ApplyTabOp { op: TabBatchOp, views: Vec<ViewId> },
     MoveTab { from: ViewId, to_index: usize },
+    MoveTabToView { from: ViewId, target: ViewId },
+    MoveTabGroupToView { group_id: u64, target: ViewId },
+    MoveTabGroupToGroup { group_id: u64, target_group_id: u64 },
+    MoveWorkspace { from: u64, to: u64 },
+    FocusTabBar,
+    RestorePaneFocus,
+    ApplyPickerValue { target: PickerTarget, value: String },
+    OpenPickerCustomPrompt(PickerTarget),
+    ClosePickerOverlay,
     ToggleMute(ViewId),
+    TogglePinTab(ViewId),
+    ReloadTab(ViewId),
+    DuplicateTab(ViewId),
+    UnloadTab(ViewId),
+    CloseOtherTabs(ViewId),
     SwitchWorkspace(u64),
     NewWorkspace,
+    RenameWorkspace(u64),
+    SetWorkspaceIcon(u64),
+    SetWorkspaceColor(u64),
+    DeleteWorkspace(u64),
     ToggleTabGroup(u64),
+    RenameTabGroup(u64),
+    SetTabGroupIcon(u64),
+    SetTabGroupColor(u64),
+    UngroupTabGroup(u64),
+    OpenTabMenu { view: ViewId, position: Point<Pixels> },
+    OpenGroupMenu { group_id: u64, position: Point<Pixels> },
+    OpenWorkspaceMenu { workspace_id: u64, position: Point<Pixels> },
+    CloseContextMenu,
     ClickExtensionAction { extension_id: String, is_sidebar: bool },
     FocusPane(ViewId),
     SelectCompletion(usize),
@@ -270,7 +350,7 @@ pub fn render_chrome_shell<S: 'static>(
 /// Renders the full chrome shell with a stateful action callback (`&mut S`).
 pub fn render_chrome_shell_with_state<S: 'static>(
     model: &ChromeModel,
-    _window: &Window,
+    window: &Window,
     cx: &Context<S>,
     side_panel: Option<AnyElement>,
     render_pane: impl Fn(ViewId, &Context<S>) -> AnyElement,
@@ -490,6 +570,285 @@ pub fn render_chrome_shell_with_state<S: 'static>(
             &action_handler,
         )
     });
+    let viewport = window.viewport_size();
+    let vw = f32::from(viewport.width).max(320.0);
+    let vh = f32::from(viewport.height).max(240.0);
+    let context_menu = model.context_menu.as_ref().map(|menu| {
+        let dismiss = action_handler.clone();
+        let menu_w = 200.0f32;
+        let sep_count = menu.entries.iter().filter(|e| e.is_separator_before).count() as f32;
+        let menu_h = menu.entries.len() as f32 * 29.0 + sep_count * 7.0 + 10.0;
+        let raw_x = menu.position.x.as_f32();
+        let raw_y = menu.position.y.as_f32();
+        let x = if raw_x + menu_w > vw - 6.0 {
+            (vw - menu_w - 6.0).max(6.0)
+        } else {
+            raw_x.max(6.0)
+        };
+        let y = if raw_y + menu_h > vh - 6.0 {
+            (raw_y - menu_h).clamp(6.0, (vh - menu_h - 6.0).max(6.0))
+        } else {
+            raw_y.max(6.0)
+        };
+        let items: Vec<AnyElement> = menu
+            .entries
+            .iter()
+            .enumerate()
+            .flat_map(|(idx, entry)| {
+                let mut out = Vec::new();
+                if entry.is_separator_before {
+                    out.push(
+                        div()
+                            .h(px(1.0))
+                            .my(px(3.0))
+                            .mx(px(6.0))
+                            .bg(color_with_alpha(theme.frame_border, 0.8))
+                            .into_any_element(),
+                    );
+                }
+                let handler = action_handler.clone();
+                let action = entry.action.clone();
+                let fg = if entry.is_danger {
+                    theme.palette.red
+                } else {
+                    theme.text
+                };
+                out.push(
+                    div()
+                        .id(("chrome-ctx-item", idx))
+                        .flex()
+                        .items_center()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(5.0))
+                        .text_size(px(ui_font_size(theme) - 1.0))
+                        .text_color(color(fg))
+                        .hover(|style| style.bg(color(theme.hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            handler(state, ChromeAction::CloseContextMenu, window, cx);
+                            handler(state, action.clone(), window, cx);
+                        }))
+                        .child(entry.label.clone())
+                        .into_any_element(),
+                );
+                out
+            })
+            .collect();
+        div()
+            .id("chrome-context-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |state, _, window, cx| {
+                    dismiss(state, ChromeAction::CloseContextMenu, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let dismiss = action_handler.clone();
+                    move |state, _, window, cx| {
+                        dismiss(state, ChromeAction::CloseContextMenu, window, cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .id("chrome-context-menu")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .min_w(px(180.0))
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .rounded(px(theme.overlay_radius.max(8.0)))
+                    .bg(color(theme.overlay_bg))
+                    .border_1()
+                    .border_color(color(theme.overlay_border))
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .children(items),
+            )
+            .into_any_element()
+    });
+
+    let picker_overlay = model.picker_overlay.as_ref().map(|picker| {
+        let dismiss = action_handler.clone();
+        let custom_handler = action_handler.clone();
+        let clear_handler = action_handler.clone();
+        let is_icon = !picker.icons.is_empty();
+        let pw = if is_icon { 236.0f32 } else { 228.0f32 };
+        let ph = if is_icon { 224.0f32 } else { 180.0f32 };
+        let raw_x = picker.position.x.as_f32();
+        let raw_y = picker.position.y.as_f32();
+        let x = raw_x.clamp(8.0, (vw - pw - 8.0).max(8.0));
+        let y = if raw_y + ph > vh - 8.0 {
+            (raw_y - ph).clamp(8.0, (vh - ph - 8.0).max(8.0))
+        } else {
+            raw_y.max(8.0)
+        };
+        let target_custom = picker.target.clone();
+        let target_clear = picker.target.clone();
+        let body: AnyElement = if is_icon {
+            let tiles = picker.icons.iter().enumerate().map(|(idx, &icon)| {
+                let handler = action_handler.clone();
+                let target = picker.target.clone();
+                let value = icon.to_owned();
+                div()
+                    .id(("picker-icon", idx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(32.0))
+                    .rounded(px(6.0))
+                    .text_size(px(16.0))
+                    .hover(|s| s.bg(color(theme.hover)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        handler(
+                            state,
+                            ChromeAction::ApplyPickerValue {
+                                target: target.clone(),
+                                value: value.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(icon)
+            });
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .children(tiles)
+                .into_any_element()
+        } else {
+            let swatches = picker.colors.iter().enumerate().map(|(idx, &(name, rgba))| {
+                let handler = action_handler.clone();
+                let target = picker.target.clone();
+                let hex = format!("#{:06x}", rgba >> 8);
+                let is_current = (rgba >> 8) == (picker.current_color >> 8);
+                div()
+                    .id(("picker-color", idx))
+                    .aria_label(name)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.0))
+                    .rounded(px(6.0))
+                    .bg(color(rgba))
+                    .border_2()
+                    .border_color(color(if is_current {
+                        theme.text
+                    } else {
+                        theme.frame_border
+                    }))
+                    .hover(|s| s.border_color(color(theme.text)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        handler(
+                            state,
+                            ChromeAction::ApplyPickerValue {
+                                target: target.clone(),
+                                value: hex.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+            });
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(swatches)
+                .into_any_element()
+        };
+        let footer_btn = |id: &'static str, label: &'static str, action: ChromeAction| {
+            let handler = action_handler.clone();
+            div()
+                .id(id)
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .text_size(px(ui_font_size(theme) - 2.0))
+                .text_color(color(theme.text))
+                .border_1()
+                .border_color(color(theme.frame_border))
+                .hover(|s| s.bg(color(theme.hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |state, _, window, cx| {
+                    handler(state, action.clone(), window, cx);
+                }))
+                .child(label)
+        };
+        let _ = (custom_handler, clear_handler);
+        div()
+            .id("chrome-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |state, _, window, cx| {
+                    dismiss(state, ChromeAction::ClosePickerOverlay, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("chrome-picker-popover")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(pw))
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .rounded(px(theme.overlay_radius.max(8.0)))
+                    .bg(color(theme.overlay_bg))
+                    .border_1()
+                    .border_color(color(theme.overlay_border))
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(ui_font_size(theme) - 1.5))
+                            .text_color(color(theme.muted))
+                            .child(picker.title.clone()),
+                    )
+                    .child(body)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .when(is_icon, |el| {
+                                el.child(footer_btn(
+                                    "picker-clear",
+                                    "Reset",
+                                    ChromeAction::ApplyPickerValue {
+                                        target: target_clear,
+                                        value: String::new(),
+                                    },
+                                ))
+                            })
+                            .child(footer_btn(
+                                "picker-custom",
+                                if is_icon { "Custom…" } else { "Custom #hex…" },
+                                ChromeAction::OpenPickerCustomPrompt(target_custom),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    });
 
     div()
         .relative()
@@ -497,7 +856,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .flex_col()
         .size_full()
         .overflow_hidden()
-        .font_family(theme.font_family.clone())
+        .font_family(crate::ui::theme::resolve_font_family(&theme.font_family))
         .text_size(px(ui_font_size(theme)))
         .text_color(color(theme.text))
         .children(top_status)
@@ -513,4 +872,6 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .children(input_overlay)
         .children(file_picker_overlay)
         .children(cmd_overlay)
+        .children(context_menu)
+        .children(picker_overlay)
 }

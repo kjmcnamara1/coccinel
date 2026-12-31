@@ -158,9 +158,50 @@ pub fn effective_page_inset(theme: &crate::contract::ResolvedTheme, compact: boo
     }
 }
 
+/// Resolves CSS generic font family names (for example `"sans-serif"`) to a concrete installed
+/// family name on Linux so GPUI's `fontdb` lookup matches all weights and italic faces instead of
+/// dropping `font_style`/`font_weight` onto the default fallback stack.
+pub fn resolve_font_family(family: &str) -> String {
+    use std::sync::OnceLock;
+
+    let trimmed = family.trim();
+    match trimmed {
+        "sans-serif" | "ui-sans-serif" | "system-ui" => {
+            static CACHE: OnceLock<String> = OnceLock::new();
+            CACHE.get_or_init(|| match_generic_font("sans-serif")).clone()
+        }
+        "serif" | "ui-serif" => {
+            static CACHE: OnceLock<String> = OnceLock::new();
+            CACHE.get_or_init(|| match_generic_font("serif")).clone()
+        }
+        "monospace" | "ui-monospace" => {
+            static CACHE: OnceLock<String> = OnceLock::new();
+            CACHE.get_or_init(|| match_generic_font("monospace")).clone()
+        }
+        _ => trimmed.to_owned(),
+    }
+}
+
+fn match_generic_font(generic: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(output) = std::process::Command::new("fc-match")
+        .args([generic, "--format=%{family}"])
+        .output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(first) = text.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_owned();
+        }
+    }
+    generic.to_owned()
+}
+
 /// Gives an element the family, size and style of a font of `fonts.*`.
 pub fn with_font<E: gpui::Styled>(element: E, font: &crate::contract::FontSpec) -> E {
-    let element = element.font_family(font.family.clone()).text_size(gpui::px(font.size));
+    let element = element
+        .font_family(resolve_font_family(&font.family))
+        .text_size(gpui::px(font.size));
     let element = if font.is_bold {
         element.font_weight(gpui::FontWeight::BOLD)
     } else {
@@ -294,5 +335,14 @@ mod tests {
         assert_eq!(effective_page_inset(&theme, false, false), theme.page_inset);
         assert_eq!(effective_page_inset(&theme, true, false), 0.0);
         assert_eq!(effective_page_inset(&theme, false, true), 0.0);
+    }
+
+    #[test]
+    fn resolve_font_family_preserves_concrete_names_and_resolves_generics() {
+        assert_eq!(resolve_font_family("Inter"), "Inter");
+        assert_eq!(resolve_font_family("  JetBrainsMono Nerd Font  "), "JetBrainsMono Nerd Font");
+        let resolved = resolve_font_family("sans-serif");
+        assert!(!resolved.is_empty());
+        assert!(!resolved.contains(','));
     }
 }

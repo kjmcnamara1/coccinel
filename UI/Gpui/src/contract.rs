@@ -447,6 +447,7 @@ pub struct WorkspaceInfo {
 pub struct TabGroupInfo {
     pub id: u64,
     pub name: String,
+    pub icon: Option<String>,
     pub accent: u32,
     pub collapsed: bool,
 }
@@ -461,6 +462,7 @@ pub struct TabSummary {
     pub is_active: bool,
     pub is_pinned: bool,
     pub is_loading: bool,
+    pub is_unloaded: bool,
     pub is_muted: bool,
     pub is_playing_audio: bool,
     pub is_private: bool,

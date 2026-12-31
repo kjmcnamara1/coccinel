@@ -101,6 +101,14 @@ pub(super) struct Pane {
     pub(super) group_id: Option<u64>,
     /// When the tab was last current, as a count of tab switches, for listing tabs by recent use.
     pub(super) last_used: u64,
+    /// Set when this pane is an independent split view showing another tab's URL without adding a tab entry.
+    pub(super) split_clone_of: Option<ViewId>,
+    /// Original tab index saved while pinned, used when `tabs.pinned.retain_index` is enabled.
+    pub(super) unpinned_index: Option<usize>,
+    /// Whether this tab has been unloaded/discarded to free memory.
+    pub(super) is_unloaded: bool,
+    /// When this tab was last active, used by `tabs.auto_unload_minutes`.
+    pub(super) last_active_at: Instant,
 }
 
 impl Shell {
@@ -192,6 +200,10 @@ impl Shell {
                 workspace_id: self.riptide.active_workspace_id,
                 group_id: None,
                 last_used: 0,
+                split_clone_of: None,
+                unpinned_index: None,
+                is_unloaded: false,
+                last_active_at: Instant::now(),
             },
         );
         if let Some((size, scale)) = viewport {
@@ -211,6 +223,27 @@ impl Shell {
         }
     }
 
+    /// Removes a hidden split clone pane without recording a closed tab.
+    pub(super) fn discard_split_clone(&mut self, view: ViewId) {
+        let Some(index) = self.pane_of(view) else {
+            return;
+        };
+        if self.panes[index].split_clone_of.is_none() {
+            return;
+        }
+        let pane = self.panes.remove(index);
+        self.hub.close_view(pane.view);
+        self.riptide.page_bridge.remove_view(pane.view);
+        self.riptide.favicon_cache.remove(&pane.view);
+        self.riptide.preview_cache.remove(&pane.view);
+        self.riptide.pane_rects.remove(&pane.view);
+        if index < self.active && self.active > 0 {
+            self.active -= 1;
+        } else if self.active >= self.panes.len() && !self.panes.is_empty() {
+            self.active = self.panes.len() - 1;
+        }
+    }
+
     /// Takes the tab at `index` out of the window, and closes the window with its last tab. The page is not asked.
     pub(super) fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.panes.len() {
@@ -220,7 +253,9 @@ impl Shell {
             self.finish_composition();
         }
         self.grab = None;
+        let previous_root = self.riptide.split_root.clone();
         let pane = self.panes.remove(index);
+        let was_clone = pane.split_clone_of.is_some();
         if let Opening::Navigation(navigation_id) = &pane.opening {
             self.hub.release_held_navigation(navigation_id);
         }
@@ -229,23 +264,116 @@ impl Shell {
         self.riptide.favicon_cache.remove(&pane.view);
         self.riptide.preview_cache.remove(&pane.view);
         self.riptide.pane_rects.remove(&pane.view);
+        for history in self.riptide.split_mru.values_mut() {
+            history.retain(|&v| v != pane.view);
+        }
+        self.prune_empty_tab_groups();
+        if !was_clone {
+            let undo_stack_size = self.riptide.app.borrow().config.get_int("tabs.undo_stack_size");
+            self.tabs.did_close(&pane, undo_stack_size);
+            let mut closed_fields = std::collections::BTreeMap::new();
+            closed_fields.insert("url".to_owned(), pane.state.url.clone());
+            self.emit_lua_event(crate::contract::LuaEvent::TabClosed, closed_fields, window, cx);
+        }
+        if self.panes.is_empty() {
+            self.riptide.split_root = None;
+            self.close_window(window, cx);
+            return;
+        }
+        // Keep every workspace populated with at least one tab when its last tab is removed.
+        if !was_clone {
+            let ws_id = pane.workspace_id;
+            let has_real_tab = self
+                .panes
+                .iter()
+                .any(|p| p.workspace_id == ws_id && p.split_clone_of.is_none());
+            if !has_real_tab {
+                let last_close = self.riptide.app.borrow().config.get_str("tabs.last_close").to_owned();
+                if last_close == "close" && self.riptide.workspaces.len() > 1 {
+                    if let Some(pos) = self.riptide.workspaces.iter().position(|w| w.id == ws_id) {
+                        self.riptide.workspaces.remove(pos);
+                        let next_ws = self.riptide.workspaces[pos.saturating_sub(1)].id;
+                        if self.riptide.active_workspace_id == ws_id {
+                            self.riptide.active_workspace_id = next_ws;
+                        }
+                    }
+                } else {
+                    let url = if last_close == "startpage" || last_close == "default-page" {
+                        let page = self.riptide.app.borrow().config.default_page().to_owned();
+                        if page.is_empty() {
+                            BLANK_PAGE.to_owned()
+                        } else {
+                            page
+                        }
+                    } else {
+                        BLANK_PAGE.to_owned()
+                    };
+                    if let Ok(new_idx) = self.create_tab(Opening::Url(url), index.min(self.panes.len()), window, cx) {
+                        self.panes[new_idx].workspace_id = ws_id;
+                        if index == self.active {
+                            self.active = new_idx;
+                        }
+                    }
+                }
+            }
+        }
+
+        let was_active = index == self.active;
+        // Keep the split open when closing a tab inside a multi-pane split by focusing the MRU tab for that slot.
+        if let Some(mut root) = previous_root
+            && super::chrome::leaf_count(&root) > 1
+            && let Some(slot) = super::chrome::all_views(&root).iter().position(|&v| v == pane.view)
+        {
+            let shown_elsewhere: Vec<ViewId> = super::chrome::all_views(&root)
+                .into_iter()
+                .filter(|&v| v != pane.view)
+                .collect();
+            let live_unshown = |v: ViewId| {
+                !shown_elsewhere.contains(&v)
+                    && self.panes.iter().any(|p| p.view == v && p.split_clone_of.is_none())
+            };
+            let replacement = self
+                .riptide
+                .split_mru
+                .get(&slot)
+                .and_then(|history| history.iter().rev().copied().find(|&v| live_unshown(v)))
+                .or_else(|| {
+                    self.panes
+                        .iter()
+                        .filter(|p| p.split_clone_of.is_none() && !shown_elsewhere.contains(&p.view))
+                        .max_by_key(|p| p.last_used)
+                        .map(|p| p.view)
+                })
+                .or_else(|| {
+                    self.panes
+                        .iter()
+                        .filter(|p| !shown_elsewhere.contains(&p.view))
+                        .max_by_key(|p| p.last_used)
+                        .map(|p| p.view)
+                });
+            if let Some(rep_view) = replacement {
+                super::chrome::replace_view(&mut root, pane.view, rep_view);
+                self.riptide.split_root = Some(root);
+                self.is_split = true;
+                if self.tabs.split.contains(&pane.view) {
+                    let s = usize::from(self.tabs.split[1] == pane.view);
+                    self.tabs.split[s] = rep_view;
+                }
+                if was_active {
+                    self.active = self.pane_of(rep_view).unwrap_or(0);
+                } else if index < self.active {
+                    self.active -= 1;
+                }
+                self.focus_pane(self.active, window, cx);
+                return;
+            }
+        }
+
         self.riptide.split_root = self
             .riptide
             .split_root
             .take()
             .and_then(|root| super::chrome::close_pane(root, pane.view));
-        self.prune_empty_tab_groups();
-        let undo_stack_size = self.riptide.app.borrow().config.get_int("tabs.undo_stack_size");
-        self.tabs.did_close(&pane, undo_stack_size);
-        let mut closed_fields = std::collections::BTreeMap::new();
-        closed_fields.insert("url".to_owned(), pane.state.url.clone());
-        self.emit_lua_event(crate::contract::LuaEvent::TabClosed, closed_fields, window, cx);
-        if self.panes.is_empty() {
-            self.close_window(window, cx);
-            return;
-        }
-
-        let was_active = index == self.active;
         if was_active {
             // tabs.select_on_remove: "next" takes the tab that moves into the closed one's place.
             let choice = self
@@ -258,9 +386,13 @@ impl Shell {
             self.active = match choice.as_str() {
                 "prev" => index.saturating_sub(1),
                 "last-used" => (0..self.panes.len())
+                    .filter(|&i| self.panes[i].split_clone_of.is_none())
                     .max_by_key(|&i| self.panes[i].last_used)
                     .unwrap_or(0),
-                _ => index.min(self.panes.len() - 1),
+                _ => (index..self.panes.len())
+                    .find(|&i| self.panes[i].split_clone_of.is_none())
+                    .or_else(|| (0..self.panes.len()).rev().find(|&i| self.panes[i].split_clone_of.is_none()))
+                    .unwrap_or_else(|| index.min(self.panes.len() - 1)),
             };
         } else if index < self.active {
             self.active -= 1;
@@ -534,6 +666,23 @@ impl Shell {
             }
             self.tab_switches += 1;
             self.active = index;
+        }
+        if let Some(pane) = self.panes.get(index)
+            && pane.split_clone_of.is_none()
+            && let Some(root) = self.riptide.split_root.as_ref()
+            && let Some(slot) = super::chrome::all_views(root).iter().position(|&v| v == pane.view)
+        {
+            let history = self.riptide.split_mru.entry(slot).or_default();
+            history.retain(|&v| v != pane.view);
+            history.push(pane.view);
+        }
+        if let Some(pane) = self.panes.get_mut(index) {
+            pane.last_active_at = Instant::now();
+            if pane.is_unloaded {
+                pane.is_unloaded = false;
+                let view = pane.view;
+                self.hub.reload(view);
+            }
         }
         if self.palette.is_none()
             && !self.riptide.tab_bar_focus.active

@@ -7,7 +7,7 @@
 //! Floating, centered, and docked command & completion overlay.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, FontWeight, MouseButton, div, px};
+use gpui::{AnyElement, Context, Entity, FontWeight, MouseButton, ScrollHandle, div, px};
 
 use super::{ActionHandler, ChromeAction};
 use crate::contract::{CompletionItem, OverlayPosition, ResolvedTheme, StatusbarPosition};
@@ -24,6 +24,8 @@ pub struct CommandOverlayState {
     pub selected: usize,
     pub multi_select: bool,
     pub max_visible_rows: usize,
+    pub scroll_handle: ScrollHandle,
+    pub scroll_to_selected: bool,
 }
 
 /// Splits `text` into `(segment, is_match)` pairs using case-insensitive substring/token matching.
@@ -55,8 +57,10 @@ pub fn highlight_match_spans(text: &str, query: &str) -> Vec<(String, bool)> {
     let lower_text: String = lower_chars.iter().collect();
 
     for token in &tokens {
+        let mut found_substring = false;
         let mut search_from = 0usize;
         while let Some(rel) = lower_text[search_from..].find(token.as_str()) {
+            found_substring = true;
             let start_byte = search_from + rel;
             let end_byte = start_byte + token.len();
             let start_char = lower_text[..start_byte].chars().count();
@@ -69,6 +73,25 @@ pub fn highlight_match_spans(text: &str, query: &str) -> Vec<(String, bool)> {
             search_from = start_byte + token.chars().next().map_or(1, char::len_utf8);
             if search_from >= lower_text.len() {
                 break;
+            }
+        }
+        if !found_substring {
+            // Fall back to highlighting fzf-style subsequence character matches.
+            let token_chars: Vec<char> = token.chars().collect();
+            let mut positions = Vec::with_capacity(token_chars.len());
+            let mut ti = 0usize;
+            for (lower_idx, &ch) in lower_chars.iter().enumerate() {
+                if ti < token_chars.len() && ch == token_chars[ti] {
+                    positions.push(lower_idx);
+                    ti += 1;
+                }
+            }
+            if ti == token_chars.len() {
+                for lower_idx in positions {
+                    if let Some(&orig_idx) = lower_to_orig.get(lower_idx) {
+                        matched[orig_idx] = true;
+                    }
+                }
             }
         }
     }
@@ -149,6 +172,7 @@ pub fn render_command_overlay<S: 'static>(
     let window_end = (window_start + max_rows).min(overlay.items.len());
     let mut rows: Vec<AnyElement> = Vec::new();
     let mut last_category: Option<&str> = None;
+    let mut selected_visual_row = 0usize;
 
     for (index, item) in overlay.items.iter().enumerate().take(window_end).skip(window_start) {
         if !item.category.is_empty() && last_category != Some(item.category.as_str()) {
@@ -172,6 +196,9 @@ pub fn render_command_overlay<S: 'static>(
         }
 
         let is_selected = index == overlay.selected;
+        if is_selected {
+            selected_visual_row = if index == window_start { 0 } else { rows.len() };
+        }
         let row_bg = if is_selected {
             color(theme.completion_selected_bg)
         } else if index % 2 == 1 {
@@ -303,6 +330,10 @@ pub fn render_command_overlay<S: 'static>(
             .child(div().flex_none().child("Enter to confirm, Esc to close"))
     });
 
+    if overlay.scroll_to_selected && !rows.is_empty() {
+        overlay.scroll_handle.scroll_to_item(selected_visual_row);
+    }
+
     let card = div()
         .id("command-overlay-card")
         .key_context("CommandOverlay")
@@ -333,6 +364,7 @@ pub fn render_command_overlay<S: 'static>(
                     .p(px(6.0))
                     .max_h(px(360.0))
                     .overflow_y_scroll()
+                    .track_scroll(&overlay.scroll_handle)
                     .children(rows),
             )
         })
@@ -399,5 +431,18 @@ mod tests {
 
         let empty_query = highlight_match_spans("Plain Text", "   ");
         assert_eq!(empty_query, vec![("Plain Text".to_owned(), false)]);
+
+        let fuzzy = highlight_match_spans("github.com", "ghb");
+        assert_eq!(
+            fuzzy,
+            vec![
+                ("g".to_owned(), true),
+                ("it".to_owned(), false),
+                ("h".to_owned(), true),
+                ("u".to_owned(), false),
+                ("b".to_owned(), true),
+                (".com".to_owned(), false),
+            ]
+        );
     }
 }

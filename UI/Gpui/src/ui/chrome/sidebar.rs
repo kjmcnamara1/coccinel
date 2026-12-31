@@ -28,6 +28,59 @@ pub const SIDEBAR_RAIL_THRESHOLD: f32 = 100.0;
 pub const SIDEBAR_EXPANDED_THRESHOLD: f32 = 140.0;
 
 #[derive(Clone)]
+struct DraggedChromeTabGroup {
+    group_id: u64,
+    label: String,
+    accent: u32,
+    bg: u32,
+    fg: u32,
+}
+
+impl Render for DraggedChromeTabGroup {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .max_w(px(210.0))
+            .truncate()
+            .rounded(px(8.0))
+            .bg(color(self.bg))
+            .border_1()
+            .border_l_2()
+            .border_color(color(self.accent))
+            .text_size(px(12.0))
+            .text_color(color(self.fg))
+            .shadow_md()
+            .child(self.label.clone())
+    }
+}
+
+#[derive(Clone)]
+struct DraggedChromeWorkspace {
+    id: u64,
+    label: String,
+    bg: u32,
+    border: u32,
+    fg: u32,
+}
+
+impl Render for DraggedChromeWorkspace {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .bg(color(self.bg))
+            .border_1()
+            .border_color(color(self.border))
+            .text_size(px(12.0))
+            .text_color(color(self.fg))
+            .shadow_md()
+            .child(self.label.clone())
+    }
+}
+
+#[derive(Clone)]
 struct DraggedChromeTab {
     view: ViewId,
     title: String,
@@ -498,6 +551,7 @@ pub fn render_sidebar<S: 'static>(model: &ChromeModel, cx: &Context<S>, on_actio
         width.max(SIDEBAR_EXPANDED_THRESHOLD)
     };
 
+    let focus_tab_bar = on_action.clone();
     let container = div()
         .id("chrome-sidebar")
         .flex()
@@ -508,7 +562,16 @@ pub fn render_sidebar<S: 'static>(model: &ChromeModel, cx: &Context<S>, on_actio
         .bg(surface)
         .when(is_right, |el| el.border_l_1().border_color(border_col))
         .when(!is_right, |el| el.border_r_1().border_color(border_col))
-        .when_some(model.tab_bar_focus_handle.clone(), |el, handle| el.track_focus(&handle));
+        .when_some(model.tab_bar_focus_handle.clone(), |el, handle| el.track_focus(&handle))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |state, _: &MouseDownEvent, window, cx| {
+                if !window.default_prevented() {
+                    window.prevent_default();
+                    focus_tab_bar(state, ChromeAction::FocusTabBar, window, cx);
+                }
+            }),
+        );
 
     if is_rail {
         render_icon_rail(container, model, &pinned, &regular, accent, cx, on_action)
@@ -588,8 +651,35 @@ fn render_expanded_sidebar<S: 'static>(
             if seen_groups.insert(group_id) {
                 let count = regular.iter().filter(|t| t.group_id == Some(group_id)).count();
                 let handler = on_action.clone();
+                let menu_handler = on_action.clone();
+                let drop_group_handler = on_action.clone();
+                let drop_tab_handler = on_action.clone();
                 let glyph = if group.collapsed { "▸" } else { "▾" };
                 let g_accent = group.accent;
+                let is_group_focused = model
+                    .tab_bar_focus
+                    .as_ref()
+                    .is_some_and(|f| f.focused_group_id == Some(group_id));
+                let header_bg = if is_group_focused {
+                    color_with_alpha(g_accent, 0.28)
+                } else {
+                    color_with_alpha(g_accent, 0.12)
+                };
+                let label_text = match group.icon.as_deref().filter(|s| !s.is_empty()) {
+                    Some(icon) => format!("{icon} {}", group.name),
+                    None => group.name.clone(),
+                };
+                let dragged_group = DraggedChromeTabGroup {
+                    group_id,
+                    label: label_text.clone(),
+                    accent: g_accent,
+                    bg: theme.tab_selected_bg,
+                    fg: theme.tab_selected_fg,
+                };
+                let first_view = regular
+                    .iter()
+                    .find(|t| t.group_id == Some(group_id))
+                    .map(|t| t.view);
                 tab_rows.push(
                     div()
                         .id(("tab-group-hdr", group_id))
@@ -601,21 +691,73 @@ fn render_expanded_sidebar<S: 'static>(
                         .px(px(6.0))
                         .mt(px(4.0))
                         .rounded(px(5.0))
-                        .bg(color_with_alpha(g_accent, 0.12))
+                        .bg(header_bg)
                         .border_l_2()
                         .border_color(color(g_accent))
+                        .when(is_group_focused, |el| {
+                            el.border_1().border_l_2().border_color(color(accent))
+                        })
                         .text_size(px(font_meta))
                         .text_color(color(theme.text))
                         .hover(|s| s.bg(color_with_alpha(g_accent, 0.22)))
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
                         .on_click(cx.listener(move |state, _, window, cx| {
                             handler(state, ChromeAction::ToggleTabGroup(group_id), window, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                menu_handler(
+                                    state,
+                                    ChromeAction::OpenGroupMenu {
+                                        group_id,
+                                        position: event.position,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_drag(dragged_group, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                        .drag_over::<DraggedChromeTabGroup>(move |style, _, _, _| {
+                            style.border_t_2().border_color(color(accent))
+                        })
+                        .drag_over::<DraggedChromeTab>(move |style, _, _, _| {
+                            style.border_t_2().border_color(color(accent))
+                        })
+                        .on_drop(cx.listener(move |state, dragged: &DraggedChromeTabGroup, window, cx| {
+                            drop_group_handler(
+                                state,
+                                ChromeAction::MoveTabGroupToGroup {
+                                    group_id: dragged.group_id,
+                                    target_group_id: group_id,
+                                },
+                                window,
+                                cx,
+                            );
+                        }))
+                        .on_drop(cx.listener(move |state, dragged: &DraggedChromeTab, window, cx| {
+                            if let Some(target) = first_view {
+                                drop_tab_handler(
+                                    state,
+                                    ChromeAction::MoveTabToView {
+                                        from: dragged.view,
+                                        target,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
                         }))
                         .child(
                             div().flex().items_center().gap(px(5.0)).min_w_0().child(glyph).child(
                                 div()
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(group.name.clone()),
+                                    .child(label_text),
                             ),
                         )
                         .child(div().text_color(color(theme.muted)).child(format!("{count}")))
@@ -644,9 +786,9 @@ fn render_expanded_sidebar<S: 'static>(
 
     let focus_hint = model.tab_bar_focus.as_ref().map(|focus| {
         let label = if focus.is_caret {
-            format!("SEL {} · d r W f u p M Esc", focus.selection_count)
+            format!("SEL {} · d r u U p M f W Esc", focus.selection_count)
         } else {
-            "TABS · j/k J/K v d r W f ⏎".to_owned()
+            "TABS · j/k J/K v d r u R p f ⏎".to_owned()
         };
         div()
             .flex_none()
@@ -692,12 +834,37 @@ fn render_essential_tile<S: 'static>(
     let view = tab.view;
     let select_handler = on_action.clone();
     let close_handler = on_action.clone();
-    let bg = if tab.is_active {
+    let menu_handler = on_action.clone();
+    let drop_handler = on_action.clone();
+    let dragged = DraggedChromeTab {
+        view,
+        title: label.to_owned(),
+        bg: theme.tab_selected_bg,
+        border: accent,
+        fg: theme.tab_selected_fg,
+    };
+    let is_focused = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.cursor_view == Some(view));
+    let is_selected = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.selected_views.contains(&view));
+    let bg = if is_selected {
+        blend_colors(theme.tab_selected_bg, accent, 0.28)
+    } else if tab.is_active {
         blend_colors(theme.tab_selected_bg, accent, 0.16)
+    } else if is_focused {
+        color(theme.tab_hover_bg)
     } else {
         color(theme.tab_pinned_bg)
     };
-    let border = if tab.is_active {
+    let border = if is_focused {
+        accent
+    } else if is_selected {
+        with_alpha_u32(accent, 0xb0)
+    } else if tab.is_active {
         with_alpha_u32(accent, 0xb8)
     } else {
         theme.frame_border
@@ -718,8 +885,13 @@ fn render_essential_tile<S: 'static>(
         .hover(|style| style.bg(color(theme.tab_hover_bg)))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |state, _: &MouseDownEvent, window, cx| {
-                select_handler(state, ChromeAction::SelectTab(view), window, cx);
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                if event.modifiers.shift {
+                    select_handler(state, ChromeAction::SelectTabRange(view), window, cx);
+                } else {
+                    select_handler(state, ChromeAction::SelectTab(view), window, cx);
+                }
             }),
         )
         .on_mouse_down(
@@ -728,14 +900,60 @@ fn render_essential_tile<S: 'static>(
                 close_handler(state, ChromeAction::CloseTab(view), window, cx);
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                menu_handler(
+                    state,
+                    ChromeAction::OpenTabMenu {
+                        view,
+                        position: event.position,
+                    },
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        .drag_over::<DraggedChromeTab>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
+        .drag_over::<DraggedChromeTabGroup>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
+        .on_drop(cx.listener(move |state, dragged: &DraggedChromeTab, window, cx| {
+            drop_handler(
+                state,
+                ChromeAction::MoveTabToView {
+                    from: dragged.view,
+                    target: view,
+                },
+                window,
+                cx,
+            );
+        }))
+        .on_drop(cx.listener({
+            let drop_group = on_action.clone();
+            move |state, dragged: &DraggedChromeTabGroup, window, cx| {
+                drop_group(
+                    state,
+                    ChromeAction::MoveTabGroupToView {
+                        group_id: dragged.group_id,
+                        target: view,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }))
         .when(model.config.tab_favicons_show != "never", |el| {
+            let builtin = super::BuiltinView::for_url(&tab.url).map(|(view, _)| view);
             el.child(render_favicon_badge(
                 tab.favicon.as_ref(),
                 cached,
+                builtin,
                 label,
                 18.0,
                 theme,
                 tab.is_active,
+                tab.is_unloaded,
                 accent,
             ))
         })
@@ -744,7 +962,8 @@ fn render_essential_tile<S: 'static>(
                 div()
                     .truncate()
                     .text_size(px(ui_font_size(theme) - 1.0))
-                    .text_color(color(theme.tab_fg))
+                    .when(tab.is_unloaded, |el| el.italic().opacity(0.6))
+                    .text_color(color(if tab.is_unloaded { theme.muted } else { theme.tab_fg }))
                     .child(format_tab_title(
                         &model.config.tab_title_format_pinned,
                         tab,
@@ -808,11 +1027,11 @@ fn render_sidebar_tab_row<S: 'static>(
     };
 
     let view = tab.view;
-    let tab_index = tab.index;
     let select_handler = on_action.clone();
     let close_middle_handler = on_action.clone();
     let close_btn_handler = on_action.clone();
     let mute_handler = on_action.clone();
+    let menu_handler = on_action.clone();
     let drop_handler = on_action.clone();
 
     let is_focused = model
@@ -914,13 +1133,16 @@ fn render_sidebar_tab_row<S: 'static>(
             )
         })
         .when(show_favicon, |row| {
+            let builtin = super::BuiltinView::for_url(&tab.url).map(|(view, _)| view);
             row.child(render_favicon_badge(
                 tab.favicon.as_ref(),
                 cached,
+                builtin,
                 fallback,
                 16.0,
                 theme,
                 tab.is_active,
+                tab.is_unloaded,
                 accent,
             ))
         })
@@ -938,7 +1160,8 @@ fn render_sidebar_tab_row<S: 'static>(
                     FontWeight::NORMAL
                 })
                 .map(|el| crate::ui::theme::tab_font(el, theme, tab.is_active))
-                .text_color(color(fg))
+                .when(tab.is_unloaded, |el| el.italic().opacity(0.6))
+                .text_color(color(if tab.is_unloaded { theme.muted } else { fg }))
                 .child(title),
         )
         .when(tab.is_asking, |row| {
@@ -1010,8 +1233,13 @@ fn render_sidebar_tab_row<S: 'static>(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |state, _: &MouseDownEvent, window, cx| {
-                select_handler(state, ChromeAction::SelectTab(view), window, cx);
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                if event.modifiers.shift {
+                    select_handler(state, ChromeAction::SelectTabRange(view), window, cx);
+                } else {
+                    select_handler(state, ChromeAction::SelectTab(view), window, cx);
+                }
             }),
         )
         .on_mouse_down(
@@ -1020,18 +1248,48 @@ fn render_sidebar_tab_row<S: 'static>(
                 close_middle_handler(state, ChromeAction::CloseTab(view), window, cx);
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                menu_handler(
+                    state,
+                    ChromeAction::OpenTabMenu {
+                        view,
+                        position: event.position,
+                    },
+                    window,
+                    cx,
+                );
+            }),
+        )
         .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-        .drag_over::<DraggedChromeTab>(|style, _, _, _| style)
+        .drag_over::<DraggedChromeTab>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
+        .drag_over::<DraggedChromeTabGroup>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
         .on_drop(cx.listener(move |state, dragged: &DraggedChromeTab, window, cx| {
             drop_handler(
                 state,
-                ChromeAction::MoveTab {
+                ChromeAction::MoveTabToView {
                     from: dragged.view,
-                    to_index: tab_index,
+                    target: view,
                 },
                 window,
                 cx,
             );
+        }))
+        .on_drop(cx.listener({
+            let drop_group = on_action.clone();
+            move |state, dragged: &DraggedChromeTabGroup, window, cx| {
+                drop_group(
+                    state,
+                    ChromeAction::MoveTabGroupToView {
+                        group_id: dragged.group_id,
+                        target: view,
+                    },
+                    window,
+                    cx,
+                );
+            }
         }))
         .into_any_element()
 }
@@ -1051,6 +1309,15 @@ fn render_workspace_bar<S: 'static>(
         let is_active = model.active_workspace_id == Some(ws_id);
         let ws_accent = effective_accent(theme, Some(ws.accent), model.is_private);
         let handler = on_action.clone();
+        let menu_handler = on_action.clone();
+        let drop_handler = on_action.clone();
+        let dragged = DraggedChromeWorkspace {
+            id: ws_id,
+            label: format!("{} {}", ws.icon, ws.name),
+            bg: theme.tab_selected_bg,
+            border: ws_accent,
+            fg: theme.tab_selected_fg,
+        };
         div()
             .id(("ws-pill", ws_id))
             .flex()
@@ -1071,6 +1338,34 @@ fn render_workspace_bar<S: 'static>(
             })
             .on_click(cx.listener(move |state, _, window, cx| {
                 handler(state, ChromeAction::SwitchWorkspace(ws_id), window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    menu_handler(
+                        state,
+                        ChromeAction::OpenWorkspaceMenu {
+                            workspace_id: ws_id,
+                            position: event.position,
+                        },
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .drag_over::<DraggedChromeWorkspace>(move |style, _, _, _| style.border_l_2().border_color(color(accent)))
+            .on_drop(cx.listener(move |state, dragged: &DraggedChromeWorkspace, window, cx| {
+                drop_handler(
+                    state,
+                    ChromeAction::MoveWorkspace {
+                        from: dragged.id,
+                        to: ws_id,
+                    },
+                    window,
+                    cx,
+                );
             }))
             .child(div().text_size(px(12.0)).child(ws.icon.clone()))
             .when(is_active, |el| {
@@ -1137,10 +1432,33 @@ fn render_icon_rail<S: 'static>(
     let theme = &model.config.theme;
     let new_tab_handler = on_action.clone();
 
-    let tiles = pinned
+    let pinned_tiles = pinned
         .iter()
-        .chain(regular.iter())
         .map(|tab| render_rail_tile(tab, model, accent, cx, on_action));
+    let mut regular_tiles: Vec<AnyElement> = Vec::new();
+    let mut seen_groups: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for tab in regular {
+        if let Some(group_id) = tab.group_id
+            && let Some(group) = model.groups.iter().find(|g| g.id == group_id)
+            && group.collapsed
+        {
+            if seen_groups.insert(group_id) {
+                let count = regular.iter().filter(|t| t.group_id == Some(group_id)).count();
+                regular_tiles.push(render_rail_group_tile(group, count, model, accent, cx, on_action));
+            }
+            continue;
+        }
+        regular_tiles.push(render_rail_tile(tab, model, accent, cx, on_action));
+    }
+    let pinned_separator = (!pinned.is_empty() && !regular.is_empty()).then(|| {
+        div()
+            .id("rail-pinned-separator")
+            .flex_none()
+            .w(px(28.0))
+            .h(px(1.0))
+            .my(px(2.0))
+            .bg(color_with_alpha(theme.overlay_border, 0.9))
+    });
 
     let tab_scroll = div()
         .id("rail-tabs-scroll")
@@ -1152,7 +1470,9 @@ fn render_icon_rail<S: 'static>(
         .gap(px(6.0))
         .min_h_0()
         .overflow_y_scroll()
-        .children(tiles)
+        .children(pinned_tiles)
+        .children(pinned_separator)
+        .children(regular_tiles)
         .child(
             div()
                 .id("rail-new-tab")
@@ -1186,6 +1506,15 @@ fn render_icon_rail<S: 'static>(
                 let is_active = model.active_workspace_id == Some(ws_id);
                 let ws_accent = effective_accent(theme, Some(ws.accent), model.is_private);
                 let handler = on_action.clone();
+                let menu_handler = on_action.clone();
+                let drop_handler = on_action.clone();
+                let dragged = DraggedChromeWorkspace {
+                    id: ws_id,
+                    label: format!("{} {}", ws.icon, ws.name),
+                    bg: theme.tab_selected_bg,
+                    border: ws_accent,
+                    fg: theme.tab_selected_fg,
+                };
                 div()
                     .id(("rail-ws", ws_id))
                     .flex()
@@ -1204,6 +1533,34 @@ fn render_icon_rail<S: 'static>(
                     .on_click(cx.listener(move |state, _, window, cx| {
                         handler(state, ChromeAction::SwitchWorkspace(ws_id), window, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            menu_handler(
+                                state,
+                                ChromeAction::OpenWorkspaceMenu {
+                                    workspace_id: ws_id,
+                                    position: event.position,
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    .drag_over::<DraggedChromeWorkspace>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
+                    .on_drop(cx.listener(move |state, dragged: &DraggedChromeWorkspace, window, cx| {
+                        drop_handler(
+                            state,
+                            ChromeAction::MoveWorkspace {
+                                from: dragged.id,
+                                to: ws_id,
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
             }))
     });
 
@@ -1214,6 +1571,125 @@ fn render_icon_rail<S: 'static>(
         .gap(px(8.0))
         .child(tab_scroll)
         .children(ws_dots)
+        .into_any_element()
+}
+
+fn render_rail_group_tile<S: 'static>(
+    group: &crate::contract::TabGroupInfo,
+    count: usize,
+    model: &ChromeModel,
+    accent: u32,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
+    let theme = &model.config.theme;
+    let group_id = group.id;
+    let g_accent = group.accent;
+    let handler = on_action.clone();
+    let menu_handler = on_action.clone();
+    let is_focused = model
+        .tab_bar_focus
+        .as_ref()
+        .is_some_and(|f| f.focused_group_id == Some(group_id));
+    let icon_text = group
+        .icon
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            group
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_else(|| "G".to_owned())
+        });
+    let dragged_group = DraggedChromeTabGroup {
+        group_id,
+        label: group.name.clone(),
+        accent: g_accent,
+        bg: theme.tab_selected_bg,
+        fg: theme.tab_selected_fg,
+    };
+    let drop_group = on_action.clone();
+    div()
+        .id(("rail-group", group_id))
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(40.0))
+        .rounded(px(theme.tab_radius))
+        .bg(color_with_alpha(g_accent, if is_focused { 0.30 } else { 0.16 }))
+        .border_1()
+        .border_color(color(if is_focused {
+            accent
+        } else {
+            with_alpha_u32(g_accent, 0x80)
+        }))
+        .hover(|style| style.bg(color_with_alpha(g_accent, 0.26)))
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(6.0))
+                .bottom(px(6.0))
+                .w(px(3.0))
+                .rounded_full()
+                .bg(color(g_accent)),
+        )
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(theme.text))
+                .child(icon_text),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(2.0))
+                .right(px(4.0))
+                .text_size(px(8.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(theme.muted))
+                .child(format!("{count}")),
+        )
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
+        .on_click(cx.listener(move |state, _, window, cx| {
+            handler(state, ChromeAction::ToggleTabGroup(group_id), window, cx);
+        }))
+        .on_drag(dragged_group, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        .drag_over::<DraggedChromeTabGroup>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
+        .on_drop(cx.listener(move |state, dragged: &DraggedChromeTabGroup, window, cx| {
+            drop_group(
+                state,
+                ChromeAction::MoveTabGroupToGroup {
+                    group_id: dragged.group_id,
+                    target_group_id: group_id,
+                },
+                window,
+                cx,
+            );
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                menu_handler(
+                    state,
+                    ChromeAction::OpenGroupMenu {
+                        group_id,
+                        position: event.position,
+                    },
+                    window,
+                    cx,
+                );
+            }),
+        )
         .into_any_element()
 }
 
@@ -1234,6 +1710,15 @@ fn render_rail_tile<S: 'static>(
     let view = tab.view;
     let select_handler = on_action.clone();
     let close_handler = on_action.clone();
+    let menu_handler = on_action.clone();
+    let drop_handler = on_action.clone();
+    let dragged = DraggedChromeTab {
+        view,
+        title: label.to_owned(),
+        bg: theme.tab_selected_bg,
+        border: accent,
+        fg: theme.tab_selected_fg,
+    };
 
     let is_focused = model
         .tab_bar_focus
@@ -1266,6 +1751,10 @@ fn render_rail_tile<S: 'static>(
         with_alpha_u32(theme.frame_border, 0x10)
     };
 
+    let group_accent = tab
+        .group_id
+        .and_then(|gid| model.groups.iter().find(|g| g.id == gid))
+        .map(|g| g.accent);
     let tooltip = tab_tooltip_card(tab, model, accent);
     div()
         .id(("rail-tab", view))
@@ -1286,6 +1775,42 @@ fn render_rail_tile<S: 'static>(
         .border_1()
         .border_color(color(border))
         .hover(|style| style.bg(color(theme.tab_hover_bg)))
+        .when_some(group_accent, |el, g_accent| {
+            let group_id = tab.group_id.unwrap_or(0);
+            let group_name = model
+                .groups
+                .iter()
+                .find(|g| g.id == group_id)
+                .map(|g| g.name.clone())
+                .unwrap_or_default();
+            let dragged_group = DraggedChromeTabGroup {
+                group_id,
+                label: group_name,
+                accent: g_accent,
+                bg: theme.tab_selected_bg,
+                fg: theme.tab_selected_fg,
+            };
+            el.child(
+                div()
+                    .id(("rail-group-bar", view))
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(4.0))
+                    .bottom(px(4.0))
+                    .w(px(7.0))
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_drag(dragged_group, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h_full()
+                            .rounded_full()
+                            .bg(color(g_accent)),
+                    ),
+            )
+        })
         .child(
             div()
                 .absolute()
@@ -1297,13 +1822,16 @@ fn render_rail_tile<S: 'static>(
                 .child(format!("{}", tab.index + 1)),
         )
         .when(model.config.tab_favicons_show != "never", |el| {
+            let builtin = super::BuiltinView::for_url(&tab.url).map(|(view, _)| view);
             el.child(render_favicon_badge(
                 tab.favicon.as_ref(),
                 cached,
+                builtin,
                 label,
                 18.0,
                 theme,
                 tab.is_active,
+                tab.is_unloaded,
                 accent,
             ))
         })
@@ -1312,7 +1840,8 @@ fn render_rail_tile<S: 'static>(
                 div()
                     .truncate()
                     .text_size(px(ui_font_size(theme) - 1.0))
-                    .text_color(color(theme.tab_fg))
+                    .when(tab.is_unloaded, |el| el.italic().opacity(0.6))
+                    .text_color(color(if tab.is_unloaded { theme.muted } else { theme.tab_fg }))
                     .child(format_tab_title(
                         &model.config.tab_title_format_pinned,
                         tab,
@@ -1356,8 +1885,13 @@ fn render_rail_tile<S: 'static>(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |state, _: &MouseDownEvent, window, cx| {
-                select_handler(state, ChromeAction::SelectTab(view), window, cx);
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                if event.modifiers.shift {
+                    select_handler(state, ChromeAction::SelectTabRange(view), window, cx);
+                } else {
+                    select_handler(state, ChromeAction::SelectTab(view), window, cx);
+                }
             }),
         )
         .on_mouse_down(
@@ -1366,6 +1900,49 @@ fn render_rail_tile<S: 'static>(
                 close_handler(state, ChromeAction::CloseTab(view), window, cx);
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                menu_handler(
+                    state,
+                    ChromeAction::OpenTabMenu {
+                        view,
+                        position: event.position,
+                    },
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        .drag_over::<DraggedChromeTab>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
+        .drag_over::<DraggedChromeTabGroup>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
+        .on_drop(cx.listener(move |state, dragged: &DraggedChromeTab, window, cx| {
+            drop_handler(
+                state,
+                ChromeAction::MoveTabToView {
+                    from: dragged.view,
+                    target: view,
+                },
+                window,
+                cx,
+            );
+        }))
+        .on_drop(cx.listener({
+            let drop_group = on_action.clone();
+            move |state, dragged: &DraggedChromeTabGroup, window, cx| {
+                drop_group(
+                    state,
+                    ChromeAction::MoveTabGroupToView {
+                        group_id: dragged.group_id,
+                        target: view,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }))
         .into_any_element()
 }
 
@@ -1383,6 +1960,7 @@ mod tests {
             is_active: index == 0,
             is_pinned: false,
             is_loading: false,
+            is_unloaded: false,
             is_muted: false,
             is_playing_audio: false,
             is_private: false,

@@ -11,10 +11,18 @@ use std::collections::HashSet;
 use crate::contract::TabPosition;
 use crate::types::ViewId;
 
+/// One focusable entry in the tab bar (either a tab group header/tile or a tab).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabBarItem {
+    Group(u64),
+    Tab(ViewId),
+}
+
 /// Snapshot of keyboard tab-bar focus state passed to the chrome renderer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TabBarFocusSnapshot {
     pub cursor_view: Option<ViewId>,
+    pub focused_group_id: Option<u64>,
     pub selected_views: HashSet<ViewId>,
     pub is_caret: bool,
     pub selection_count: usize,
@@ -25,25 +33,89 @@ pub struct TabBarFocusSnapshot {
 pub struct TabBarFocusState {
     pub active: bool,
     pub cursor_view: Option<ViewId>,
+    pub focused_group_id: Option<u64>,
     pub selection_anchor: Option<ViewId>,
     pub is_line_mode: bool,
     pub pending_g: bool,
+    pub pending_z: bool,
+    pub pending_count: Option<usize>,
 }
 
 impl TabBarFocusState {
     pub fn enter(&mut self, active_view: Option<ViewId>) {
         self.active = true;
         self.cursor_view = active_view;
+        self.focused_group_id = None;
         self.selection_anchor = None;
         self.is_line_mode = false;
         self.pending_g = false;
+        self.pending_z = false;
+        self.pending_count = None;
     }
 
     pub fn leave(&mut self) {
         self.active = false;
+        self.focused_group_id = None;
         self.selection_anchor = None;
         self.is_line_mode = false;
         self.pending_g = false;
+        self.pending_z = false;
+        self.pending_count = None;
+    }
+
+    /// Returns the currently focused item in the tab bar.
+    pub fn focused_item(&self) -> Option<TabBarItem> {
+        if let Some(group_id) = self.focused_group_id {
+            Some(TabBarItem::Group(group_id))
+        } else {
+            self.cursor_view.map(TabBarItem::Tab)
+        }
+    }
+
+    /// Moves focus to a `TabBarItem` (group header or tab).
+    pub fn focus_item(&mut self, item: TabBarItem) {
+        match item {
+            TabBarItem::Group(group_id) => {
+                self.focused_group_id = Some(group_id);
+                self.selection_anchor = None;
+                self.is_line_mode = false;
+            }
+            TabBarItem::Tab(view) => {
+                self.focused_group_id = None;
+                self.cursor_view = Some(view);
+            }
+        }
+    }
+
+    /// Ensures the focused group or tab still exists in `items`.
+    pub fn sync_with_items(&mut self, items: &[TabBarItem], fallback_view: Option<ViewId>) {
+        if items.is_empty() {
+            self.cursor_view = None;
+            self.focused_group_id = None;
+            self.selection_anchor = None;
+            return;
+        }
+        if let Some(group_id) = self.focused_group_id {
+            if items.contains(&TabBarItem::Group(group_id)) {
+                return;
+            }
+            self.focused_group_id = None;
+        }
+        if !self
+            .cursor_view
+            .is_some_and(|v| items.contains(&TabBarItem::Tab(v)))
+        {
+            if let Some(view) = fallback_view.filter(|&v| items.contains(&TabBarItem::Tab(v))) {
+                self.cursor_view = Some(view);
+            } else {
+                self.focus_item(items[0]);
+            }
+        }
+        if let Some(anchor) = self.selection_anchor
+            && !items.contains(&TabBarItem::Tab(anchor))
+        {
+            self.selection_anchor = self.cursor_view;
+        }
     }
 
     /// Ensures `cursor_view` (and `selection_anchor`, if set) still refer to a visible tab.
@@ -76,6 +148,18 @@ impl TabBarFocusState {
             }
             self.is_line_mode = line_mode;
         }
+    }
+
+    /// Selects the contiguous range between `anchor` and `target` in tab-bar focus mode.
+    pub fn select_range(&mut self, anchor: ViewId, target: ViewId) {
+        self.active = true;
+        self.focused_group_id = None;
+        self.selection_anchor = Some(anchor);
+        self.cursor_view = Some(target);
+        self.is_line_mode = false;
+        self.pending_g = false;
+        self.pending_z = false;
+        self.pending_count = None;
     }
 
     /// Cancels caret selection if active; returns `true` when selection was cancelled.
@@ -115,7 +199,12 @@ impl TabBarFocusState {
         };
         let selection_count = selected.len();
         Some(TabBarFocusSnapshot {
-            cursor_view: self.cursor_view.filter(|v| ordered_views.contains(v)),
+            cursor_view: if self.focused_group_id.is_some() {
+                None
+            } else {
+                self.cursor_view.filter(|v| ordered_views.contains(v))
+            },
+            focused_group_id: self.focused_group_id,
             selected_views: selected.into_iter().collect(),
             is_caret: self.selection_anchor.is_some(),
             selection_count,
@@ -246,6 +335,25 @@ mod tests {
     }
 
     #[test]
+    fn select_range_enters_focus_and_selects_between_anchor_and_target() {
+        let views = [10, 20, 30, 40, 50];
+        let mut state = TabBarFocusState::default();
+        state.focused_group_id = Some(9);
+        state.select_range(20, 40);
+        assert!(state.active);
+        assert_eq!(state.focused_group_id, None);
+        assert_eq!(state.selected_views(&views), vec![20, 30, 40]);
+        let snap = state.snapshot(&views).unwrap();
+        assert!(snap.is_caret);
+        assert_eq!(snap.selection_count, 3);
+        assert_eq!(snap.cursor_view, Some(40));
+
+        // Reverse selection works identically.
+        state.select_range(40, 10);
+        assert_eq!(state.selected_views(&views), vec![10, 20, 30, 40]);
+    }
+
+    #[test]
     fn sync_with_visible_repairs_closed_cursor_and_anchor() {
         let mut state = TabBarFocusState::default();
         state.enter(Some(3));
@@ -254,6 +362,21 @@ mod tests {
         state.sync_with_visible(&[1, 4], Some(4));
         assert_eq!(state.cursor_view, Some(4));
         assert_eq!(state.selection_anchor, Some(4));
+    }
+
+    #[test]
+    fn focus_item_switches_between_group_and_tab_exclusively() {
+        let mut state = TabBarFocusState::default();
+        state.enter(Some(10));
+        state.focus_item(TabBarItem::Group(7));
+        assert_eq!(state.focused_item(), Some(TabBarItem::Group(7)));
+        let snap = state.snapshot(&[10, 20]).unwrap();
+        assert_eq!(snap.focused_group_id, Some(7));
+        assert_eq!(snap.cursor_view, None);
+
+        // Removing the group falls back cleanly to a live tab.
+        state.sync_with_items(&[TabBarItem::Tab(10), TabBarItem::Tab(20)], Some(20));
+        assert_eq!(state.focused_item(), Some(TabBarItem::Tab(10)));
     }
 
     #[test]

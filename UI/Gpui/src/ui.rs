@@ -381,6 +381,7 @@ impl Render for Shell {
                     is_active: true,
                     is_pinned: active.is_pinned,
                     is_loading: state.is_loading,
+                    is_unloaded: active.is_unloaded,
                     is_muted: active.is_muted,
                     is_playing_audio: active.is_playing_audio,
                     is_private: self.is_private,

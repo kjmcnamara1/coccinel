@@ -665,6 +665,19 @@ impl Config {
         self.custom_themes.insert(name.into(), spec);
     }
 
+    /// Returns the active theme before `colors.*` setting overrides are applied.
+    pub fn base_theme(&self) -> ResolvedTheme {
+        let empty = BTreeMap::new();
+        resolve_theme(
+            self.get_str("ui.theme"),
+            self.get_str("ui.auto_theme.dark"),
+            self.get_str("ui.auto_theme.light"),
+            self.system_prefers_dark,
+            &self.custom_themes,
+            &empty,
+        )
+    }
+
     /// Returns all available theme names (built-ins, `"auto"`, and loaded/runtime custom themes).
     pub fn available_themes(&self) -> Vec<String> {
         let mut names: Vec<String> = BUILTIN_THEME_NAMES.iter().map(|s| (*s).to_owned()).collect();
@@ -839,11 +852,11 @@ impl Config {
     }
 
     pub fn auto_save_session(&self) -> bool {
-        self.get_bool("auto_save.session")
+        self.get_bool("session.auto_save")
     }
 
     pub fn auto_save_interval_ms(&self) -> i64 {
-        self.get_int("auto_save.interval")
+        self.get_int("session.auto_save_interval")
     }
 
     pub fn session_default_name(&self) -> &str {
@@ -1062,8 +1075,8 @@ mod tests {
         // Verify representative settings across every Riptide section
         for name in [
             "aliases",
-            "auto_save.interval",
-            "auto_save.session",
+            "session.auto_save",
+            "session.auto_save_interval",
             "bindings.key_mappings",
             "changelog_after_upgrade",
             "colors.completion.category.bg",
@@ -1337,7 +1350,7 @@ mod tests {
     #[test]
     fn real_riptide_autoconfig_fixture() {
         let fixture = r##"
-"auto_save.session" = true
+"session.auto_save" = true
 "colors.hints.match.fg" = "#bf616a"
 "url.default_page" = "https://search.brave.com"
 
@@ -1391,7 +1404,7 @@ gh = "https://github.com/search?q={}"
             r#"
 "tabs.position" = "right"
 "tabs.width" = 300
-"auto_save.session" = true
+"session.auto_save" = true
 "#,
         )
         .unwrap();

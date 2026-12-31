@@ -80,10 +80,10 @@ fn total(steps: &[ScrollStep]) -> (f64, f64) {
 // --- Configuration ---
 
 #[test]
-fn defaults_are_smooth_forty_pixel_steps() {
+fn defaults_are_smooth_seventy_pixel_steps() {
     let cfg = ScrollConfig::default();
     assert!(cfg.smooth);
-    assert_eq!(cfg.step_px, 40.0);
+    assert_eq!(cfg.step_px, 70.0);
     assert_eq!(cfg.smooth_steps, 24);
     assert_eq!(cfg.step_interval_ms, 8);
     assert_eq!(ScrollConfig::from_config(&mock(&[], &[]), None), cfg);
@@ -210,12 +210,12 @@ fn zero_distance_emits_nothing() {
 fn scroll_directions_scale_the_step_by_the_count() {
     let cfg = instant();
     let cases = [
-        (ScrollDirection::Down, 1, (0.0, 40.0)),
-        (ScrollDirection::Down, 5, (0.0, 200.0)),
-        (ScrollDirection::Up, 3, (0.0, -120.0)),
-        (ScrollDirection::Left, 2, (-80.0, 0.0)),
-        (ScrollDirection::Right, 1, (40.0, 0.0)),
-        (ScrollDirection::Down, 0, (0.0, 40.0)),
+        (ScrollDirection::Down, 1, (0.0, 70.0)),
+        (ScrollDirection::Down, 5, (0.0, 350.0)),
+        (ScrollDirection::Up, 3, (0.0, -210.0)),
+        (ScrollDirection::Left, 2, (-140.0, 0.0)),
+        (ScrollDirection::Right, 1, (70.0, 0.0)),
+        (ScrollDirection::Down, 0, (0.0, 70.0)),
     ];
     for (direction, count, expected) in cases {
         let steps = wheel(scroll_direction(direction, count, ANCHOR, cfg));
@@ -228,7 +228,7 @@ fn scroll_directions_scale_the_step_by_the_count() {
         ScrollConfig::default(),
     ));
     assert_eq!(smooth.len(), 24);
-    assert_eq!(total(&smooth), (0.0, 80.0));
+    assert_eq!(total(&smooth), (0.0, 140.0));
 }
 
 #[test]

@@ -38,6 +38,7 @@ fn tab(index: usize, view: ViewId, title: &str, url: &str) -> TabSummary {
         is_active: false,
         is_pinned: false,
         is_loading: false,
+        is_unloaded: false,
         is_muted: false,
         is_playing_audio: false,
         is_private: false,
@@ -88,6 +89,8 @@ fn model(workspaces: Vec<WorkspaceInfo>, active_workspace_id: Option<u64>) -> Ch
         input_overlay: None,
         input_field: None,
         file_picker: None,
+        context_menu: None,
+        picker_overlay: None,
     }
 }
 

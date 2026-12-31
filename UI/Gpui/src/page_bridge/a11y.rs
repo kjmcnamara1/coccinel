@@ -1354,6 +1354,75 @@ impl A11yTree {
             .collect()
     }
 
+    /// Estimates the rendered document content `(width, height)` in CSS pixels from node bounds.
+    pub fn document_extent(&self) -> (f64, f64) {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for node in self.nodes.values() {
+            let rect = self.bounds_in_viewport_of(node);
+            if rect.width <= 0.0 && rect.height <= 0.0 {
+                continue;
+            }
+            min_x = min_x.min(rect.x);
+            min_y = min_y.min(rect.y);
+            max_x = max_x.max(rect.x + rect.width);
+            max_y = max_y.max(rect.y + rect.height);
+        }
+        if !min_x.is_finite() || !min_y.is_finite() {
+            return (0.0, 0.0);
+        }
+        (
+            f64::from((max_x - min_x).max(0.0)),
+            f64::from((max_y - min_y).max(0.0)),
+        )
+    }
+
+    /// Resolves the enclosing link URL for the `match_index`-th case-insensitive match of `query` in DFS text order.
+    pub fn link_url_for_search_match(&self, query: &str, match_index: usize) -> Option<String> {
+        let needle = query.to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let mut seen = 0usize;
+        for node in self.text_leaves() {
+            let haystack = node.name.to_lowercase();
+            let mut count = 0usize;
+            let mut start = 0usize;
+            while let Some(pos) = haystack[start..].find(&needle) {
+                count += 1;
+                start += pos + needle.len();
+            }
+            if count == 0 {
+                continue;
+            }
+            if match_index < seen + count {
+                let mut current = Some(node.id);
+                let mut steps = 0usize;
+                while let Some(id) = current
+                    && steps <= MAX_TREE_DEPTH
+                {
+                    let ancestor = self.nodes.get(&id)?;
+                    if is_link_node(ancestor)
+                        && let Some(url) = ancestor
+                            .details
+                            .as_ref()
+                            .map(|d| d.url.trim())
+                            .filter(|u| !u.is_empty())
+                    {
+                        return Some(url.to_owned());
+                    }
+                    current = (ancestor.parent_id != -1).then_some(ancestor.parent_id);
+                    steps += 1;
+                }
+                return None;
+            }
+            seen += count;
+        }
+        None
+    }
+
     /// Returns the node's own name if non-empty, or concatenates descendant text leaf names.
     pub fn accessible_text(&self, node_id: i64) -> String {
         let Some(node) = self.nodes.get(&node_id) else {
@@ -1979,5 +2048,76 @@ mod tests {
             tree.apply_delta(AccessibilityTreeDelta::default(), 7, 8),
             DeltaApplyResult::NeedsFullTree
         );
+    }
+
+    #[test]
+    fn document_extent_and_search_match_link_lookup() {
+        let mut link = node(
+            2,
+            1,
+            vec![3],
+            "link",
+            "",
+            Rect {
+                x: 0,
+                y: 1200,
+                width: 200,
+                height: 20,
+            },
+        );
+        link.details = Some(AccessibilityNodeDetails {
+            url: "https://example.com/target".to_owned(),
+            ..AccessibilityNodeDetails::default()
+        });
+        let nodes = vec![
+            node(
+                1,
+                -1,
+                vec![2, 4],
+                "document",
+                "",
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                },
+            ),
+            link,
+            node(
+                3,
+                2,
+                vec![],
+                "text leaf",
+                "Read the fret docs",
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 200,
+                    height: 20,
+                },
+            ),
+            node(
+                4,
+                1,
+                vec![],
+                "text leaf",
+                "Plain fret text",
+                Rect {
+                    x: 0,
+                    y: 2400,
+                    width: 200,
+                    height: 20,
+                },
+            ),
+        ];
+        let mut tree = A11yTree::new();
+        tree.update_tree(nodes, 1);
+        assert_eq!(tree.document_extent(), (800.0, 2420.0));
+        assert_eq!(
+            tree.link_url_for_search_match("FRET", 0).as_deref(),
+            Some("https://example.com/target")
+        );
+        assert_eq!(tree.link_url_for_search_match("FRET", 1), None);
     }
 }

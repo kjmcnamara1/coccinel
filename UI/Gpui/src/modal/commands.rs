@@ -42,6 +42,7 @@ pub enum FocusDirection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabFocusTarget {
     Index(isize),
+    FirstUnpinned,
     Last,
     Next,
     Prev,
@@ -141,6 +142,7 @@ pub enum BrowserCommand {
         all: bool,
         force: bool,
         index: Option<usize>,
+        count: u32,
     },
     TabNext {
         count: u32,
@@ -172,6 +174,9 @@ pub enum BrowserCommand {
     },
     TabDetach,
     TabOnly,
+    TabUnload {
+        index: Option<usize>,
+    },
     Split {
         url: Option<String>,
         direction: SplitDirection,
@@ -193,6 +198,29 @@ pub enum BrowserCommand {
     WorkspaceNew {
         name: Option<String>,
     },
+    WorkspaceDelete {
+        target: Option<String>,
+    },
+    WorkspaceRename {
+        name: Option<String>,
+    },
+    WorkspaceIcon {
+        icon: String,
+    },
+    WorkspaceColor {
+        color: String,
+    },
+    TabGroupRename {
+        name: Option<String>,
+    },
+    TabGroupIcon {
+        icon: Option<String>,
+    },
+    TabGroupColor {
+        color: Option<String>,
+    },
+    TabGroupToggle,
+    TabGroupUngroup,
     ToggleCompact,
     ToggleSidebarCollapsed,
     FocusTabBar,
@@ -1181,6 +1209,7 @@ impl CommandRegistry {
                     all: flags.all,
                     force: flags.force,
                     index,
+                    count: effective_count,
                 }
             }
             "tab-next" => BrowserCommand::TabNext { count: effective_count },
@@ -1190,6 +1219,7 @@ impl CommandRegistry {
                     Some("last") => TabFocusTarget::Last,
                     Some("next") => TabFocusTarget::Next,
                     Some("prev") => TabFocusTarget::Prev,
+                    Some("first-unpinned") => TabFocusTarget::FirstUnpinned,
                     Some(raw) => {
                         let idx = raw
                             .parse::<isize>()
@@ -1260,12 +1290,16 @@ impl CommandRegistry {
             }
             "tab-detach" => BrowserCommand::TabDetach,
             "tab-only" => BrowserCommand::TabOnly,
+            "tab-unload" => {
+                let index = args.first().and_then(|s| s.parse::<usize>().ok());
+                BrowserCommand::TabUnload { index }
+            }
             "split" => {
                 let flags = parse_flags(args)?;
                 let url = (!flags.positional.is_empty()).then(|| flags.positional.join(" "));
                 BrowserCommand::Split {
                     url,
-                    direction: SplitDirection::Horizontal,
+                    direction: SplitDirection::Vertical,
                 }
             }
             "vsplit" => {
@@ -1304,6 +1338,32 @@ impl CommandRegistry {
             "workspace-new" => BrowserCommand::WorkspaceNew {
                 name: (!args.is_empty()).then(|| args.join(" ")),
             },
+            "workspace-delete" | "workspace-del" | "workspace-close" => BrowserCommand::WorkspaceDelete {
+                target: (!args.is_empty())
+                    .then(|| args.join(" "))
+                    .or_else(|| count.map(|c| c.to_string())),
+            },
+            "workspace-rename" => BrowserCommand::WorkspaceRename {
+                name: (!args.is_empty()).then(|| args.join(" ")),
+            },
+            "workspace-icon" => BrowserCommand::WorkspaceIcon { icon: args.join(" ") },
+            "workspace-color" => {
+                let color = args.first().cloned().ok_or_else(|| {
+                    CommandParseError::InvalidArguments("workspace-color requires a color or #hex".to_owned())
+                })?;
+                BrowserCommand::WorkspaceColor { color }
+            }
+            "tab-group-rename" => BrowserCommand::TabGroupRename {
+                name: (!args.is_empty()).then(|| args.join(" ")),
+            },
+            "tab-group-icon" => BrowserCommand::TabGroupIcon {
+                icon: (!args.is_empty()).then(|| args.join(" ")),
+            },
+            "tab-group-color" => BrowserCommand::TabGroupColor {
+                color: args.first().cloned(),
+            },
+            "tab-group-toggle" => BrowserCommand::TabGroupToggle,
+            "tab-group-ungroup" => BrowserCommand::TabGroupUngroup,
             "toggle-compact" | "tab-bar-toggle" => BrowserCommand::ToggleCompact,
             "tab-bar-collapse" => BrowserCommand::ToggleSidebarCollapsed,
             "tab-bar-focus" | "sidebar-focus" => BrowserCommand::FocusTabBar,
@@ -1950,10 +2010,82 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
         CommandMeta::builtin(
             "workspace-switch",
             "Switch active workspace",
-            ":workspace-switch <name|index>",
+            ":workspace-switch <name|index|next|prev>",
             &[],
         ),
         CommandMeta::builtin("workspace-new", "Create a workspace", ":workspace-new [name]", &[]),
+        CommandMeta::builtin(
+            "workspace-delete",
+            "Delete a workspace and move its tabs to a remaining workspace",
+            ":workspace-delete [name|index]",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "workspace-del",
+            "Delete a workspace and move its tabs to a remaining workspace",
+            ":workspace-del [name|index]",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "workspace-close",
+            "Delete a workspace and move its tabs to a remaining workspace",
+            ":workspace-close [name|index]",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "workspace-rename",
+            "Rename the active workspace",
+            ":workspace-rename [name]",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "workspace-icon",
+            "Set the icon of the active workspace",
+            ":workspace-icon [icon]",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "workspace-color",
+            "Set the accent color of the active workspace",
+            ":workspace-color <name|#rrggbb>",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "tab-group-rename",
+            "Rename the focused or active tab group",
+            ":tab-group-rename [name]",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "tab-group-icon",
+            "Set the icon of the focused or active tab group",
+            ":tab-group-icon [icon]",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "tab-group-color",
+            "Set the accent color of the focused or active tab group",
+            ":tab-group-color [name|#rrggbb]",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "tab-group-toggle",
+            "Toggle folding the focused or active tab group",
+            ":tab-group-toggle",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "tab-group-ungroup",
+            "Ungroup tabs in the focused or active tab group",
+            ":tab-group-ungroup",
+            &[],
+        ),
+        CommandMeta::builtin(
+            "tab-unload",
+            "Unload an inactive tab to free memory",
+            ":tab-unload [index]",
+            &[],
+        ),
         CommandMeta::builtin("toggle-compact", "Toggle hiding the tab bar", ":toggle-compact", &[]),
         CommandMeta::builtin("tab-bar-toggle", "Toggle hiding the tab bar", ":tab-bar-toggle", &[]),
         CommandMeta::builtin(

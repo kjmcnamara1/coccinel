@@ -33,6 +33,7 @@ pub fn render_horizontal_chrome<S: 'static>(
 
     let tab_strip = render_horizontal_tab_strip(model, &pinned, &regular, total_tabs, accent, cx, on_action);
 
+    let focus_tab_bar = on_action.clone();
     let border_col = color(theme.frame_border);
     div()
         .id("chrome-horizontal")
@@ -43,6 +44,15 @@ pub fn render_horizontal_chrome<S: 'static>(
         .when(is_bottom, |el| el.border_t_1().border_color(border_col))
         .when(!is_bottom, |el| el.border_b_1().border_color(border_col))
         .when_some(model.tab_bar_focus_handle.clone(), |el, handle| el.track_focus(&handle))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |state, _: &MouseDownEvent, window, cx| {
+                if !window.default_prevented() {
+                    window.prevent_default();
+                    focus_tab_bar(state, ChromeAction::FocusTabBar, window, cx);
+                }
+            }),
+        )
         .child(tab_strip)
         .into_any_element()
 }
@@ -62,6 +72,7 @@ fn render_horizontal_tab_strip<S: 'static>(
     let ws_chip = active_workspace_info(model).map(|ws| {
         let ws_id = ws.id;
         let handler = on_action.clone();
+        let menu_handler = on_action.clone();
         div()
             .id("topbar-ws-chip")
             .flex()
@@ -81,6 +92,21 @@ fn render_horizontal_tab_strip<S: 'static>(
             .on_click(cx.listener(move |state, _, window, cx| {
                 handler(state, ChromeAction::SwitchWorkspace(ws_id), window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    menu_handler(
+                        state,
+                        ChromeAction::OpenWorkspaceMenu {
+                            workspace_id: ws_id,
+                            position: event.position,
+                        },
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .child(ws.icon.clone())
             .child(ws.name.clone())
     });
@@ -242,13 +268,16 @@ fn render_horizontal_tab<S: 'static>(
             }
         })
         .when(show_favicon, |el| {
+            let builtin = super::BuiltinView::for_url(&tab.url).map(|(view, _)| view);
             el.child(render_favicon_badge(
                 tab.favicon.as_ref(),
                 cached,
+                builtin,
                 fallback,
                 15.0,
                 theme,
                 tab.is_active,
+                tab.is_unloaded,
                 accent,
             ))
         })
@@ -267,7 +296,8 @@ fn render_horizontal_tab<S: 'static>(
                         FontWeight::NORMAL
                     })
                     .map(|el| crate::ui::theme::tab_font(el, theme, tab.is_active))
-                    .text_color(color(fg))
+                    .when(tab.is_unloaded, |el| el.italic().opacity(0.6))
+                    .text_color(color(if tab.is_unloaded { theme.muted } else { fg }))
                     .child(title),
             )
         })
@@ -331,14 +361,37 @@ fn render_horizontal_tab<S: 'static>(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |state, _: &MouseDownEvent, window, cx| {
-                select_handler(state, ChromeAction::SelectTab(view), window, cx);
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                if event.modifiers.shift {
+                    select_handler(state, ChromeAction::SelectTabRange(view), window, cx);
+                } else {
+                    select_handler(state, ChromeAction::SelectTab(view), window, cx);
+                }
             }),
         )
         .on_mouse_down(
             MouseButton::Middle,
             cx.listener(move |state, _: &MouseDownEvent, window, cx| {
                 close_middle_handler(state, ChromeAction::CloseTab(view), window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener({
+                let menu_handler = on_action.clone();
+                move |state, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    menu_handler(
+                        state,
+                        ChromeAction::OpenTabMenu {
+                            view,
+                            position: event.position,
+                        },
+                        window,
+                        cx,
+                    );
+                }
             }),
         )
         .into_any_element()

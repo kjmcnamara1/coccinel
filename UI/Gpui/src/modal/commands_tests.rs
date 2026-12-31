@@ -557,7 +557,17 @@ fn tab_close_flags_and_index() {
         BrowserCommand::TabClose {
             all: false,
             force: false,
-            index: None
+            index: None,
+            count: 1,
+        }
+    );
+    assert_eq!(
+        parse_with("tab-close", Some(2)),
+        BrowserCommand::TabClose {
+            all: false,
+            force: false,
+            index: None,
+            count: 2,
         }
     );
     assert_eq!(
@@ -565,7 +575,8 @@ fn tab_close_flags_and_index() {
         BrowserCommand::TabClose {
             all: false,
             force: true,
-            index: Some(3)
+            index: Some(3),
+            count: 1,
         }
     );
     assert_eq!(
@@ -573,7 +584,8 @@ fn tab_close_flags_and_index() {
         BrowserCommand::TabClose {
             all: true,
             force: true,
-            index: None
+            index: None,
+            count: 1,
         }
     );
 }
@@ -693,14 +705,14 @@ fn split_and_vsplit_with_optional_url() {
         parse_one("split"),
         BrowserCommand::Split {
             url: None,
-            direction: SplitDirection::Horizontal
+            direction: SplitDirection::Vertical
         }
     );
     assert_eq!(
         parse_one("split https://x.test"),
         BrowserCommand::Split {
             url: Some("https://x.test".to_owned()),
-            direction: SplitDirection::Horizontal
+            direction: SplitDirection::Vertical
         }
     );
     assert_eq!(parse_one("vsplit"), BrowserCommand::Vsplit { url: None });
@@ -779,6 +791,76 @@ fn workspace_new_and_toggle_compact() {
             name: Some("side project".to_owned())
         }
     );
+    assert_eq!(
+        parse_one("workspace-delete"),
+        BrowserCommand::WorkspaceDelete { target: None }
+    );
+    assert_eq!(
+        parse_one("workspace-del work"),
+        BrowserCommand::WorkspaceDelete {
+            target: Some("work".to_owned())
+        }
+    );
+    assert_eq!(
+        parse_with("workspace-close", Some(2)),
+        BrowserCommand::WorkspaceDelete {
+            target: Some("2".to_owned())
+        }
+    );
+    assert_eq!(
+        parse_one("workspace-rename"),
+        BrowserCommand::WorkspaceRename { name: None }
+    );
+    assert_eq!(
+        parse_one("workspace-rename Main Work"),
+        BrowserCommand::WorkspaceRename {
+            name: Some("Main Work".to_owned())
+        }
+    );
+    assert_eq!(
+        parse_one("tab-group-rename"),
+        BrowserCommand::TabGroupRename { name: None }
+    );
+    assert_eq!(
+        parse_one("tab-group-rename Research"),
+        BrowserCommand::TabGroupRename {
+            name: Some("Research".to_owned())
+        }
+    );
+    assert_eq!(
+        parse_one("tab-group-icon"),
+        BrowserCommand::TabGroupIcon { icon: None }
+    );
+    assert_eq!(
+        parse_one("tab-group-icon W"),
+        BrowserCommand::TabGroupIcon {
+            icon: Some("W".to_owned())
+        }
+    );
+    assert_eq!(
+        parse_one("tab-group-color"),
+        BrowserCommand::TabGroupColor { color: None }
+    );
+    assert_eq!(
+        parse_one("tab-group-color blue"),
+        BrowserCommand::TabGroupColor {
+            color: Some("blue".to_owned())
+        }
+    );
+    assert_eq!(parse_one("tab-group-toggle"), BrowserCommand::TabGroupToggle);
+    assert_eq!(parse_one("tab-group-ungroup"), BrowserCommand::TabGroupUngroup);
+    assert_eq!(
+        parse_one("workspace-icon W"),
+        BrowserCommand::WorkspaceIcon { icon: "W".to_owned() }
+    );
+    assert_eq!(
+        parse_one("workspace-color #7aa2f7"),
+        BrowserCommand::WorkspaceColor {
+            color: "#7aa2f7".to_owned()
+        }
+    );
+    assert_eq!(parse_one("tab-unload"), BrowserCommand::TabUnload { index: None });
+    assert_eq!(parse_one("tab-unload 3"), BrowserCommand::TabUnload { index: Some(3) });
     assert_eq!(parse_one("toggle-compact"), BrowserCommand::ToggleCompact);
     assert_eq!(parse_one("tab-bar-toggle"), BrowserCommand::ToggleCompact);
     assert_eq!(parse_one("tab-bar-focus"), BrowserCommand::FocusTabBar);

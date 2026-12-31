@@ -471,8 +471,8 @@ fn unknown_settings_are_rejected_everywhere() {
 #[test]
 fn notable_riptide_defaults() {
     let get = |name: &str| setting_meta(name).unwrap().default.clone();
-    assert_eq!(get("auto_save.interval"), SettingValue::Int(15000));
-    assert_eq!(get("auto_save.session"), SettingValue::Bool(false));
+    assert_eq!(get("session.auto_save_interval"), SettingValue::Int(15000));
+    assert_eq!(get("session.auto_save"), SettingValue::Bool(false));
     assert_eq!(get("hints.chars"), s("asdfghjkl"));
     assert_eq!(get("tabs.position"), s("left"));
     assert_eq!(get("colors.webpage.preferred_color_scheme"), s("auto"));
@@ -488,8 +488,8 @@ fn lua_types_declare_every_setting_with_its_lua_type() {
         assert!(text.contains(&format!("c[\"{}\"] = nil\n", meta.name)), "{}", meta.name);
     }
     assert_eq!(text.matches("---@type ").count(), all_settings().len());
-    assert!(text.contains("---@type boolean\nc[\"auto_save.session\"]"));
-    assert!(text.contains("---@type integer\nc[\"auto_save.interval\"]"));
+    assert!(text.contains("---@type boolean\nc[\"session.auto_save\"]"));
+    assert!(text.contains("---@type integer\nc[\"session.auto_save_interval\"]"));
     assert!(text.contains("---@type string[]\nc[\"url.start_pages\"]"));
     assert!(text.contains("---@type table<string, string>\nc[\"url.searchengines\"]"));
     assert!(text.contains("---@type 'left'|"), "enums become string literal unions");
@@ -507,8 +507,6 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
         "None",
     ),
-    ("auto_save.interval", r#"Int"#, r#"Int(15000)"#, "Some(0)", "None"),
-    ("auto_save.session", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
     (
         "bindings.key_mappings",
         r#"StringMap"#,
@@ -837,6 +835,13 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         r#"Int"#,
         r#"Int(-1)"#,
         "Some(-1)",
+        "None",
+    ),
+    (
+        "completion.web_history.relative_dates",
+        r#"Bool"#,
+        r#"Bool(true)"#,
+        "None",
         "None",
     ),
     ("config.watch", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
@@ -1525,6 +1530,14 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     ("search.incremental", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
     ("search.wrap", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
     ("search.wrap_messages", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    ("session.auto_save", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
+    (
+        "session.auto_save_interval",
+        r#"Int"#,
+        r#"Int(15000)"#,
+        "Some(0)",
+        "None",
+    ),
     (
         "session.default_name",
         r#"String"#,
@@ -1568,8 +1581,22 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
         "None",
     ),
-    ("tabs.autoshow", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
+    (
+        "tabs.auto_unload_minutes",
+        r#"Int"#,
+        r#"Int(0)"#,
+        "Some(0)",
+        "Some(10080)",
+    ),
+    ("tabs.autoshow", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
     ("tabs.autoshow_edge_px", r#"Int"#, r#"Int(12)"#, "Some(2)", "Some(100)"),
+    (
+        "tabs.autoshow_hide_delay_ms",
+        r#"Int"#,
+        r#"Int(1000)"#,
+        "Some(0)",
+        "Some(30000)",
+    ),
     (
         "tabs.close_mouse_button",
         r#"Enum(["right", "middle", "none"])"#,
@@ -1634,6 +1661,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     ),
     ("tabs.pinned.close", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
     ("tabs.pinned.frozen", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    ("tabs.pinned.retain_index", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
     ("tabs.pinned.shrink", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
     (
         "tabs.position",

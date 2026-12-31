@@ -95,6 +95,39 @@ impl BuiltinView {
         }
     }
 
+    /// Minimal 24×24 stroke SVG icon for the page's favicon. `currentColor` is replaced when rendered.
+    pub fn icon_svg(self) -> &'static str {
+        match self {
+            Self::Settings => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"#
+            }
+            Self::History => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>"#
+            }
+            Self::Bookmarks => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>"#
+            }
+            Self::Downloads => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg>"#
+            }
+            Self::KeyMap => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="9" x2="6" y2="9"/><line x1="10" y1="9" x2="10" y2="9"/><line x1="14" y1="9" x2="14" y2="9"/><line x1="18" y1="9" x2="18" y2="9"/><line x1="8" y1="15" x2="16" y2="15"/></svg>"#
+            }
+            Self::Help => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 2-2.5 3.5"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"#
+            }
+            Self::Plugins => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v10l9 5 9-5V7z"/><polyline points="3 7 12 12 21 7"/><line x1="12" y1="22" x2="12" y2="12"/></svg>"#
+            }
+            Self::Messages => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>"#
+            }
+            Self::Version | Self::About => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>"#
+            }
+        }
+    }
+
     /// The page an address opens, and the filter that its `?q=` gives. The addresses of Ladybird's own pages that
     /// Fret has no page for open the list of pages.
     pub fn for_url(url: &str) -> Option<(Self, Option<String>)> {
@@ -194,7 +227,10 @@ pub enum SettingControl {
         max: Option<i64>,
     },
     Text,
-    Color,
+    Color {
+        /// The active theme's color for this key, formatted as `#rrggbb` or `#rrggbbaa`.
+        theme_color: String,
+    },
     Choice(Vec<String>),
     List,
     Map,
@@ -274,7 +310,7 @@ pub fn theme_css(theme: &ResolvedTheme) -> String {
     let hex = |rgba: u32| format!("#{:06x}", rgba >> 8);
     let palette = &theme.palette;
     format!(
-        "--bg:{};--surface:{};--surface2:{};--surface3:{};--fg:{};--muted:{};--accent:{};--red:{};--green:{};--yellow:{};color-scheme:{}",
+        "--bg:{};--surface:{};--surface2:{};--surface3:{};--fg:{};--muted:{};--accent:{};--red:{};--green:{};--yellow:{};--blue:{};--orange:{};color-scheme:{}",
         hex(palette.base),
         hex(palette.surface),
         hex(palette.surface2),
@@ -285,6 +321,8 @@ pub fn theme_css(theme: &ResolvedTheme) -> String {
         hex(palette.red),
         hex(palette.green),
         hex(palette.yellow),
+        hex(palette.blue),
+        hex(palette.orange),
         if theme.is_dark { "dark" } else { "light" },
     )
 }
@@ -396,13 +434,26 @@ fn setting_control(entry: &SettingEntry) -> (&'static str, String) {
             "text",
             format!("<input type=\"text\" spellcheck=\"false\" value=\"{value}\" aria-label=\"{name}\">"),
         ),
-        SettingControl::Color => (
-            "text",
-            format!(
-                "<span class=\"swatch\" style=\"background:{value}\"></span>\
-                 <input type=\"text\" spellcheck=\"false\" value=\"{value}\" aria-label=\"{name}\">"
-            ),
-        ),
+        SettingControl::Color { theme_color } => {
+            let theme_hex = escape(theme_color);
+            let shown = if entry.value.is_empty() {
+                theme_hex.as_str()
+            } else {
+                value.as_str()
+            };
+            let placeholder = if theme_color.is_empty() {
+                String::new()
+            } else {
+                format!(" placeholder=\"theme: {theme_hex}\"")
+            };
+            (
+                "color",
+                format!(
+                    "<button type=\"button\" class=\"swatch\" data-color-picker data-theme-color=\"{theme_hex}\" aria-label=\"Pick color for {name}\" title=\"Pick color\"><span class=\"swatch-fill\" style=\"background:{shown}\"></span></button>\
+                     <input type=\"text\" spellcheck=\"false\" value=\"{value}\"{placeholder} data-theme-color=\"{theme_hex}\" aria-label=\"{name}\">"
+                ),
+            )
+        }
         SettingControl::Choice(choices) if choices.len() <= 4 => {
             let mut radios = String::from("<div class=\"radios\" role=\"radiogroup\">");
             for choice in choices {
@@ -495,7 +546,13 @@ fn sections_of(view: BuiltinView, data: &PageData) -> Vec<(String, Vec<Row>)> {
             for mode in Mode::ALL {
                 for binding in data.keybindings.iter().filter(|binding| binding.mode == mode) {
                     let desc = binding.desc.clone().unwrap_or_default();
-                    push(mode.as_str(), Row::new(&binding.keys, &desc, &binding.command));
+                    let mut row = Row::new(&binding.keys, &desc, &binding.command);
+                    row.tail = format!(
+                        "<button data-op=\"unbind\" data-mode=\"{}\" data-keys=\"{}\">Remove</button>",
+                        escape(mode.as_str()),
+                        escape(&binding.keys)
+                    );
+                    push(mode.as_str(), row);
                 }
             }
         }
@@ -579,10 +636,13 @@ h1{margin:0;font-size:18px;font-weight:600;flex:none}
 .layout.single{grid-template-columns:minmax(0,1fr)}
 nav{position:sticky;top:calc(var(--header) + 20px);align-self:start;max-height:calc(100vh - var(--header) - 40px);overflow-y:auto}
 nav h3{margin:0 8px 6px;font-size:12px;font-weight:600;color:var(--muted)}
-nav a{display:block;padding:3px 8px;border-radius:4px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-transform:capitalize}
+nav a{display:flex;align-items:center;gap:6px;padding:3px 8px;border-radius:4px;border-left:2px solid transparent;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-transform:capitalize}
+nav a svg,h2 svg{flex:none;width:14px;height:14px;opacity:.85}
 nav a:hover{background:var(--surface2);color:var(--fg)}
+nav a.active{background:var(--surface2);border-left-color:var(--accent);color:var(--fg);font-weight:600}
 section{scroll-margin-top:calc(var(--header) + 12px)}
-h2{margin:28px 0 8px;padding-bottom:6px;font-size:20px;font-weight:600;color:var(--fg);text-transform:capitalize;border-bottom:1px solid var(--surface2)}
+h2{display:flex;align-items:center;gap:8px;margin:28px 0 8px;padding-bottom:6px;font-size:20px;font-weight:600;color:var(--fg);text-transform:capitalize;border-bottom:1px solid var(--surface2)}
+h2 svg{width:18px;height:18px;color:var(--accent)}
 section:first-child h2{margin-top:0}
 @media (max-width:800px){.layout{grid-template-columns:minmax(0,1fr)}nav{display:none}}
 .row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;padding:8px;border-radius:4px;border-bottom:1px solid var(--surface)}
@@ -590,6 +650,8 @@ section:first-child h2{margin-top:0}
 .text{flex:1 1 280px;min-width:0}
 .title{overflow-wrap:anywhere}
 .detail{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+mark.match{background:none;color:var(--accent);font-weight:600}
+.link .title mark.match,.value mark.match{color:var(--yellow)}
 .value{flex:none;max-width:40%;color:var(--accent);font:12px ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .link .title{color:var(--accent)}
 [data-modified] .title::after{content:" modified";color:var(--yellow);font-size:11px}
@@ -611,7 +673,28 @@ button:hover{background:var(--surface2)}
 .switch[aria-checked=true] span{margin-left:16px;background:var(--bg)}
 .radios{display:flex;flex-wrap:wrap;gap:4px 14px}
 .radios label{display:flex;align-items:center;gap:4px;white-space:nowrap}
-.swatch{flex:none;width:18px;height:18px;border-radius:3px;border:1px solid var(--surface3)}
+.swatch{position:relative;flex:none;width:22px;height:22px;padding:0;border-radius:4px;border:1px solid var(--surface3);cursor:pointer;overflow:hidden;background-color:#fff;background-image:linear-gradient(45deg,#ccc 25%,transparent 25%),linear-gradient(-45deg,#ccc 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#ccc 75%),linear-gradient(-45deg,transparent 75%,#ccc 75%);background-size:8px 8px;background-position:0 0,0 4px,4px -4px,-4px 0}
+.swatch:hover{border-color:var(--accent)}
+.swatch-fill{position:absolute;inset:0;display:block}
+.color-picker{position:fixed;z-index:100;width:228px;padding:10px;border:1px solid var(--surface3);border-radius:8px;background:var(--surface);box-shadow:0 8px 24px rgba(0,0,0,.35);display:flex;flex-direction:column;gap:8px}
+.cp-sv{position:relative;width:100%;height:132px;border-radius:4px;border:1px solid var(--surface3);cursor:crosshair;user-select:none}
+.cp-thumb{position:absolute;width:12px;height:12px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 0 1px rgba(0,0,0,.65);transform:translate(-50%,-50%);pointer-events:none}
+.cp-hue{width:100%;height:12px;margin:0;appearance:none;-webkit-appearance:none;border-radius:6px;border:1px solid var(--surface3);background:linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00);cursor:pointer}
+.cp-hue::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:var(--fg);border:2px solid var(--bg);box-shadow:0 0 0 1px rgba(0,0,0,.4)}
+.cp-presets{display:grid;grid-template-columns:repeat(6,1fr);gap:4px}
+.cp-preset{width:100%;height:20px;padding:0;border-radius:3px;border:1px solid var(--surface3)}
+.cp-preset:hover{border-color:var(--fg)}
+.cp-footer{display:flex;align-items:center;gap:6px}
+.cp-footer input[type=text]{flex:1;padding:4px 6px;font-size:12px}
+.cp-actions{display:flex;justify-content:flex-end;gap:6px}
+.cp-preview{position:relative;flex:none;width:24px;height:24px;border-radius:4px;border:1px solid var(--surface3);overflow:hidden;background-color:#fff;background-image:linear-gradient(45deg,#ccc 25%,transparent 25%),linear-gradient(-45deg,#ccc 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#ccc 75%),linear-gradient(-45deg,transparent 75%,#ccc 75%);background-size:8px 8px;background-position:0 0,0 4px,4px -4px,-4px 0}
+.cp-preview span{position:absolute;inset:0;display:block}
+.keymap-add{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:20px;padding:12px;border:1px solid var(--surface2);border-radius:6px;background:var(--surface)}
+.keymap-add select{flex:0 0 120px}
+.keymap-add input[data-field=keys]{flex:0 0 130px}
+.keymap-add input[data-field=command]{flex:2 1 180px}
+.keymap-add input[data-field=desc]{flex:1 1 160px}
+.keymap-add .error{flex-basis:100%}
 .empty{color:var(--muted);padding:24px 8px}
 "#;
 
@@ -642,14 +725,22 @@ const valueOf = (row) => {
   default: return control(row).value;
   }
 };
+const paintSwatch = (row, value) => {
+  const fill = row.querySelector(".swatch-fill");
+  const input = control(row);
+  const themeColor = (input && input.dataset.themeColor) || "";
+  if (fill) fill.style.background = value || themeColor;
+  if (input && row.dataset.kind === "color") {
+    input.placeholder = themeColor ? `theme: ${themeColor}` : "";
+  }
+};
 const show = (row, value) => {
   switch (row.dataset.kind) {
   case "bool": row.querySelector(".switch").setAttribute("aria-checked", value === "true" ? "true" : "false"); break;
   case "radio": for (const radio of row.querySelectorAll("input[type=radio]")) radio.checked = radio.value === value; break;
   default: control(row).value = value;
   }
-  const swatch = row.querySelector(".swatch");
-  if (swatch) swatch.style.background = value;
+  paintSwatch(row, value);
 };
 const isChangedOnly = () => changedOnly !== null && changedOnly.getAttribute("aria-checked") === "true";
 const settle = (row, answer) => {
@@ -659,11 +750,176 @@ const settle = (row, answer) => {
   if (isChangedOnly()) refilter();
   if (typeof answer.value === "string") show(row, answer.value);
   if (answer.css) document.documentElement.style.cssText = answer.css;
+  if (answer.theme_colors) {
+    for (const colorRow of document.querySelectorAll('[data-kind="color"]')) {
+      const next = answer.theme_colors[colorRow.dataset.name];
+      if (typeof next !== "string") continue;
+      const input = control(colorRow);
+      const swatch = colorRow.querySelector(".swatch");
+      if (input) input.dataset.themeColor = next;
+      if (swatch) swatch.dataset.themeColor = next;
+      paintSwatch(colorRow, input ? input.value : "");
+    }
+  }
+};
+// Simple floating color picker opened by clicking a color swatch button.
+const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+const toHex2 = (n) => clamp(Math.round(n), 0, 255).toString(16).padStart(2, "0");
+const parseHex = (raw) => {
+  const s = (raw || "").trim().replace(/^#/, "");
+  if (/^[0-9a-f]{3}$/i.test(s)) return { r: parseInt(s[0] + s[0], 16), g: parseInt(s[1] + s[1], 16), b: parseInt(s[2] + s[2], 16), a: 255 };
+  if (/^[0-9a-f]{6}$/i.test(s)) return { r: parseInt(s.slice(0, 2), 16), g: parseInt(s.slice(2, 4), 16), b: parseInt(s.slice(4, 6), 16), a: 255 };
+  if (/^[0-9a-f]{8}$/i.test(s)) return { r: parseInt(s.slice(0, 2), 16), g: parseInt(s.slice(2, 4), 16), b: parseInt(s.slice(4, 6), 16), a: parseInt(s.slice(6, 8), 16) };
+  return null;
+};
+const rgbToHsv = (r, g, b) => {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  let h = 0;
+  if (d !== 0) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h = (h * 60 + 360) % 360;
+  }
+  return { h, s: max === 0 ? 0 : d / max, v: max };
+};
+const hsvToRgb = (h, s, v) => {
+  const c = v * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = v - c;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return { r: (r + m) * 255, g: (g + m) * 255, b: (b + m) * 255 };
+};
+const PALETTE_VARS = ["--bg","--surface","--surface2","--surface3","--fg","--muted","--accent","--yellow","--red","--green","--blue","--orange"];
+let picker = null, pickerState = null;
+const closePicker = (restore) => {
+  if (!pickerState) return;
+  if (restore) paintSwatch(pickerState.row, pickerState.initialValue);
+  picker.hidden = true;
+  pickerState = null;
+};
+const renderPicker = () => {
+  if (!pickerState) return;
+  const { h, s, v, a, row } = pickerState;
+  const { r, g, b } = hsvToRgb(h, s, v);
+  const hex = `#${toHex2(r)}${toHex2(g)}${toHex2(b)}${a < 255 ? toHex2(a) : ""}`;
+  pickerState.hex = hex;
+  picker.querySelector(".cp-sv").style.background = `linear-gradient(to top,#000,transparent),linear-gradient(to right,#fff,hsl(${h},100%,50%))`;
+  const thumb = picker.querySelector(".cp-thumb");
+  thumb.style.left = `${s * 100}%`;
+  thumb.style.top = `${(1 - v) * 100}%`;
+  picker.querySelector(".cp-hue").value = String(Math.round(h));
+  picker.querySelector(".cp-hex").value = hex;
+  picker.querySelector(".cp-preview span").style.background = hex;
+  const fill = row.querySelector(".swatch-fill");
+  if (fill) fill.style.background = hex;
+};
+const ensurePicker = () => {
+  if (picker) return picker;
+  picker = document.createElement("div");
+  picker.className = "color-picker";
+  picker.hidden = true;
+  picker.innerHTML = `<div class="cp-sv"><div class="cp-thumb"></div></div><input class="cp-hue" type="range" min="0" max="360" step="1" aria-label="Hue"><div class="cp-presets"></div><div class="cp-footer"><div class="cp-preview"><span></span></div><input class="cp-hex" type="text" spellcheck="false" aria-label="Hex color"></div><div class="cp-actions"><button type="button" class="cp-clear">Clear</button><button type="button" class="cp-apply">Apply</button></div>`;
+  document.body.appendChild(picker);
+  const sv = picker.querySelector(".cp-sv");
+  const hue = picker.querySelector(".cp-hue");
+  const hexInput = picker.querySelector(".cp-hex");
+  const updateSv = (event) => {
+    if (!pickerState) return;
+    const rect = sv.getBoundingClientRect();
+    pickerState.s = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+    pickerState.v = clamp(1 - (event.clientY - rect.top) / rect.height, 0, 1);
+    renderPicker();
+  };
+  let dragging = false;
+  sv.addEventListener("mousedown", (event) => { dragging = true; updateSv(event); event.preventDefault(); });
+  document.addEventListener("mousemove", (event) => { if (dragging) updateSv(event); });
+  document.addEventListener("mouseup", () => { dragging = false; });
+  hue.addEventListener("input", () => { if (!pickerState) return; pickerState.h = Number(hue.value); renderPicker(); });
+  hexInput.addEventListener("input", () => {
+    if (!pickerState) return;
+    const parsed = parseHex(hexInput.value);
+    if (!parsed) return;
+    const hsv = rgbToHsv(parsed.r, parsed.g, parsed.b);
+    pickerState.h = hsv.h; pickerState.s = hsv.s; pickerState.v = hsv.v; pickerState.a = parsed.a;
+    renderPicker();
+  });
+  const apply = () => {
+    if (!pickerState) return;
+    const { row, hex } = pickerState;
+    const typed = parseHex(hexInput.value) ? hexInput.value.trim() : hex;
+    control(row).value = typed;
+    settle(row, send({ op: "set", name: row.dataset.name, value: typed }));
+    closePicker(false);
+  };
+  hexInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); apply(); }
+    else if (event.key === "Escape") { event.preventDefault(); closePicker(true); }
+  });
+  picker.querySelector(".cp-apply").addEventListener("click", apply);
+  picker.querySelector(".cp-clear").addEventListener("click", () => {
+    if (!pickerState) return;
+    const { row } = pickerState;
+    settle(row, send({ op: "reset", name: row.dataset.name }));
+    closePicker(false);
+  });
+  document.addEventListener("mousedown", (event) => {
+    if (!pickerState) return;
+    if (picker.contains(event.target) || event.target.closest("[data-color-picker]")) return;
+    closePicker(true);
+  });
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape" && pickerState) closePicker(true); });
+  return picker;
+};
+const openPicker = (button, row) => {
+  if (pickerState && pickerState.row === row) { closePicker(true); return; }
+  if (pickerState) closePicker(true);
+  const el = ensurePicker();
+  const styles = getComputedStyle(document.documentElement);
+  const presets = el.querySelector(".cp-presets");
+  presets.innerHTML = "";
+  for (const cssVar of PALETTE_VARS) {
+    const val = styles.getPropertyValue(cssVar).trim();
+    if (!val) continue;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "cp-preset";
+    chip.style.background = val;
+    chip.title = val;
+    chip.addEventListener("click", () => {
+      const parsed = parseHex(val);
+      if (!parsed || !pickerState) return;
+      const hsv = rgbToHsv(parsed.r, parsed.g, parsed.b);
+      pickerState.h = hsv.h; pickerState.s = hsv.s; pickerState.v = hsv.v; pickerState.a = parsed.a;
+      renderPicker();
+    });
+    presets.appendChild(chip);
+  }
+  const input = control(row);
+  const initialValue = input.value;
+  const parsed = parseHex(initialValue) || parseHex(input.dataset.themeColor) || { r: 217, g: 107, b: 56, a: 255 };
+  const hsv = rgbToHsv(parsed.r, parsed.g, parsed.b);
+  pickerState = { row, initialValue, h: hsv.h, s: hsv.s, v: hsv.v, a: parsed.a, hex: "" };
+  renderPicker();
+  el.hidden = false;
+  const rect = button.getBoundingClientRect();
+  const pw = 228, ph = el.offsetHeight || 260;
+  const left = clamp(rect.left, 8, Math.max(8, window.innerWidth - pw - 8));
+  const top = rect.bottom + 6 + ph <= window.innerHeight ? rect.bottom + 6 : Math.max(8, rect.top - ph - 6);
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
 };
 for (const row of document.querySelectorAll("[data-setting]")) {
   const set = () => settle(row, send({ op: "set", name: row.dataset.name, value: valueOf(row) }));
   const toggle = row.querySelector(".switch");
   if (toggle) toggle.addEventListener("click", set);
+  const swatchButton = row.querySelector("[data-color-picker]");
+  if (swatchButton) swatchButton.addEventListener("click", () => openPicker(swatchButton, row));
   for (const element of row.querySelectorAll(".control input, .control select, .control textarea")) element.addEventListener("change", set);
   row.querySelector(".reset").addEventListener("click", () => settle(row, send({ op: "reset", name: row.dataset.name })));
 }
@@ -677,9 +933,33 @@ for (const link of document.querySelectorAll('a[href^="about:"]')) {
 for (const button of document.querySelectorAll("[data-op]")) {
   button.addEventListener("click", (event) => {
     event.preventDefault();
-    const answer = send({ op: button.dataset.op, name: button.dataset.name || "" });
+    const request = { op: button.dataset.op, name: button.dataset.name || "" };
+    if (button.dataset.mode) request.mode = button.dataset.mode;
+    if (button.dataset.keys) request.keys = button.dataset.keys;
+    const answer = send(request);
     if (!answer.ok) alert(answer.error);
+    else if (button.dataset.op === "unbind") window.location.reload();
   });
+}
+const keymapForm = document.getElementById("keymap-add");
+if (keymapForm) {
+  const errEl = keymapForm.querySelector(".error");
+  const submit = () => {
+    const mode = keymapForm.querySelector('[data-field="mode"]').value;
+    const keys = keymapForm.querySelector('[data-field="keys"]').value.trim();
+    const command = keymapForm.querySelector('[data-field="command"]').value.trim();
+    const desc = keymapForm.querySelector('[data-field="desc"]').value.trim();
+    if (!keys || !command) { errEl.textContent = "Keys and command are required."; return; }
+    const answer = send({ op: "bind", mode, keys, command, desc });
+    if (!answer.ok) { errEl.textContent = answer.error; return; }
+    window.location.reload();
+  };
+  keymapForm.querySelector("button").addEventListener("click", submit);
+  for (const input of keymapForm.querySelectorAll("input")) {
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); submit(); }
+    });
+  }
 }
 const filter = document.getElementById("filter");
 const count = document.getElementById("count");
@@ -689,9 +969,122 @@ const sections = [...document.querySelectorAll("section")].map((section) => ({
   section,
   entry: document.querySelector(`nav a[href="#${section.id}"]`),
   shown: true,
-  rows: [...section.querySelectorAll(".row")].map((row) => ({ row, search: row.dataset.search, shown: true })),
+  rows: [...section.querySelectorAll(".row")].map((row) => {
+    const titleEl = row.querySelector(".title");
+    const detailEl = row.querySelector(".detail");
+    const valueEl = row.querySelector(".value");
+    return {
+      row,
+      search: row.dataset.search,
+      shown: true,
+      highlighted: false,
+      titleEl,
+      titleText: titleEl ? titleEl.textContent : "",
+      detailEl,
+      detailText: detailEl ? detailEl.textContent : "",
+      valueEl,
+      valueText: valueEl ? valueEl.textContent : "",
+    };
+  }),
 }));
 const total = sections.reduce((sum, section) => sum + section.rows.length, 0);
+const escHtml = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const fuzzyMatch = (haystack, needle) => {
+  if (!needle) return [];
+  const lower = haystack.toLowerCase();
+  const exact = lower.indexOf(needle);
+  if (exact >= 0) {
+    const out = [];
+    for (let i = 0; i < needle.length; i++) out.push(exact + i);
+    return out;
+  }
+  const n = lower.length;
+  const m = needle.length;
+  if (m > n) return null;
+  // Fast subsequence existence check before DP.
+  let qi = 0;
+  for (let i = 0; i < n && qi < m; i++) {
+    if (lower[i] === needle[qi]) qi++;
+  }
+  if (qi < m) return null;
+  // Prefer word boundaries and consecutive runs (fzf-style alignment).
+  const NEG = -1e9;
+  const dp = Array.from({ length: m }, () => new Float64Array(n).fill(NEG));
+  const prev = Array.from({ length: m }, () => new Int32Array(n).fill(-1));
+  const bonus = (i) => (i === 0 || ". _-/".includes(lower[i - 1]) ? 8 : 0);
+  for (let j = 0; j < n; j++) {
+    if (lower[j] === needle[0]) dp[0][j] = 10 + bonus(j) - j * 0.01;
+  }
+  for (let i = 1; i < m; i++) {
+    let bestScore = NEG;
+    let bestIdx = -1;
+    for (let j = 1; j < n; j++) {
+      const k = j - 1;
+      if (dp[i - 1][k] > NEG / 2 && dp[i - 1][k] > bestScore) {
+        bestScore = dp[i - 1][k];
+        bestIdx = k;
+      }
+      if (lower[j] !== needle[i]) continue;
+      let score = NEG;
+      let from = -1;
+      if (dp[i - 1][j - 1] > NEG / 2) {
+        score = dp[i - 1][j - 1] + 10 + bonus(j) + 12;
+        from = j - 1;
+      }
+      if (bestIdx >= 0) {
+        const gap = j - bestIdx - 1;
+        const jumpScore = bestScore + 10 + bonus(j) - Math.min(gap, 6);
+        if (jumpScore > score) { score = jumpScore; from = bestIdx; }
+      }
+      dp[i][j] = score;
+      prev[i][j] = from;
+    }
+  }
+  let end = -1;
+  let maxScore = NEG;
+  for (let j = 0; j < n; j++) {
+    if (dp[m - 1][j] > maxScore) { maxScore = dp[m - 1][j]; end = j; }
+  }
+  if (end < 0) return null;
+  const indices = new Array(m);
+  let cur = end;
+  for (let i = m - 1; i >= 0; i--) {
+    indices[i] = cur;
+    cur = prev[i][cur];
+  }
+  return indices;
+};
+const highlightText = (text, words) => {
+  const marked = new Array(text.length).fill(false);
+  let any = false;
+  for (const word of words) {
+    const hits = fuzzyMatch(text, word);
+    if (!hits) continue;
+    for (const idx of hits) { marked[idx] = true; any = true; }
+  }
+  if (!any) return null;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const isHit = marked[i];
+    let j = i + 1;
+    while (j < text.length && marked[j] === isHit) j++;
+    const chunk = escHtml(text.slice(i, j));
+    out += isHit ? `<mark class="match">${chunk}</mark>` : chunk;
+    i = j;
+  }
+  return out;
+};
+const setHighlight = (el, text, words) => {
+  if (!el) return;
+  if (words.length === 0) {
+    el.textContent = text;
+    return;
+  }
+  const html = highlightText(text, words);
+  if (html === null) el.textContent = text;
+  else el.innerHTML = html;
+};
 const refilter = () => {
   const words = filter.value.toLowerCase().split(/\s+/).filter((word) => word.length > 0);
   const onlyChanged = isChangedOnly();
@@ -699,9 +1092,23 @@ const refilter = () => {
   for (const group of sections) {
     let any = false;
     for (const item of group.rows) {
-      const matches = (!onlyChanged || item.row.hasAttribute("data-modified")) && words.every((word) => item.search.includes(word));
+      const matches = (!onlyChanged || item.row.hasAttribute("data-modified")) && words.every((word) => fuzzyMatch(item.search, word) !== null);
       if (matches !== item.shown) { item.row.hidden = !matches; item.shown = matches; }
-      if (matches) { any = true; shown++; }
+      if (matches) {
+        if (words.length > 0 || item.highlighted) {
+          setHighlight(item.titleEl, item.titleText, words);
+          setHighlight(item.detailEl, item.detailText, words);
+          setHighlight(item.valueEl, item.valueText, words);
+          item.highlighted = words.length > 0;
+        }
+        any = true;
+        shown++;
+      } else if (item.highlighted) {
+        setHighlight(item.titleEl, item.titleText, []);
+        setHighlight(item.detailEl, item.detailText, []);
+        setHighlight(item.valueEl, item.valueText, []);
+        item.highlighted = false;
+      }
     }
     if (any !== group.shown) {
       group.section.hidden = !any;
@@ -710,7 +1117,45 @@ const refilter = () => {
     }
   }
   count.textContent = shown === total ? `${total}` : `${shown} of ${total}`;
+  updateActiveSection();
 };
+const header = document.querySelector("header");
+let activeEntry = null;
+const setActiveEntry = (entry) => {
+  if (entry === activeEntry) return;
+  if (activeEntry) {
+    activeEntry.classList.remove("active");
+    activeEntry.removeAttribute("aria-current");
+  }
+  activeEntry = entry;
+  if (activeEntry) {
+    activeEntry.classList.add("active");
+    activeEntry.setAttribute("aria-current", "true");
+    if (activeEntry.scrollIntoView) activeEntry.scrollIntoView({ block: "nearest" });
+  }
+};
+const updateActiveSection = () => {
+  const visible = sections.filter((group) => group.shown && group.entry);
+  if (visible.length === 0) { setActiveEntry(null); return; }
+  const atBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
+  if (atBottom) { setActiveEntry(visible[visible.length - 1].entry); return; }
+  const cutoff = (header ? header.getBoundingClientRect().bottom : 90) + 24;
+  let current = visible[0].entry;
+  for (const group of visible) {
+    if (group.section.getBoundingClientRect().top <= cutoff) current = group.entry;
+    else break;
+  }
+  setActiveEntry(current);
+};
+let scrollPending = 0;
+const scheduleActiveUpdate = () => {
+  if (!scrollPending) scrollPending = requestAnimationFrame(() => { scrollPending = 0; updateActiveSection(); });
+};
+window.addEventListener("scroll", scheduleActiveUpdate, { passive: true });
+window.addEventListener("resize", scheduleActiveUpdate);
+for (const group of sections) {
+  if (group.entry) group.entry.addEventListener("click", () => setActiveEntry(group.entry));
+}
 let pending = 0;
 filter.addEventListener("input", () => { if (!pending) pending = requestAnimationFrame(() => { pending = 0; refilter(); }); });
 if (changedOnly) changedOnly.addEventListener("click", () => {
@@ -719,6 +1164,41 @@ if (changedOnly) changedOnly.addEventListener("click", () => {
 });
 refilter();
 "##;
+
+fn settings_section_icon(group: &str) -> &'static str {
+    match group {
+        "aliases" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.2 1.2"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.2-1.2"/></svg>"#,
+        "bindings" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="10" x2="6.01" y2="10"/><line x1="10" y1="10" x2="10.01" y2="10"/><line x1="14" y1="10" x2="14.01" y2="10"/><line x1="18" y1="10" x2="18.01" y2="10"/><line x1="7" y1="15" x2="17" y2="15"/></svg>"#,
+        "colors" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1.2"/><circle cx="15" cy="10" r="1.2"/><circle cx="12" cy="7.5" r="1.2"/><circle cx="14.5" cy="14.5" r="1.5"/></svg>"#,
+        "completion" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 8 11 4 15"/><line x1="12" y1="8" x2="20" y2="8"/><line x1="12" y1="12" x2="20" y2="12"/><line x1="12" y1="16" x2="18" y2="16"/></svg>"#,
+        "config" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>"#,
+        "confirm_quit" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>"#,
+        "content" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>"#,
+        "crash_report" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"#,
+        "downloads" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg>"#,
+        "editor" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>"#,
+        "extensions" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L3 7v10l9 5 9-5V7z"/><polyline points="3 7 12 12 21 7"/><line x1="12" y1="22" x2="12" y2="12"/></svg>"#,
+        "fileselect" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>"#,
+        "fonts" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 4 4 20 4 20 7"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="8" y1="20" x2="16" y2="20"/></svg>"#,
+        "hints" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>"#,
+        "input" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3l14 9-6 1.5L9.5 20z"/></svg>"#,
+        "keyhint" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h2M11 9h6M7 14h10"/></svg>"#,
+        "messages" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>"#,
+        "plugins" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v6M12 16v6M4.9 4.9l4.2 4.2M14.9 14.9l4.2 4.2M2 12h6M16 12h6"/></svg>"#,
+        "prompt" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>"#,
+        "scrolling" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="7 8 12 3 17 8"/><polyline points="7 16 12 21 17 16"/></svg>"#,
+        "search" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>"#,
+        "session" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>"#,
+        "spellcheck" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 12 9 17 20 6"/></svg>"#,
+        "statusbar" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="2" y1="15" x2="22" y2="15"/></svg>"#,
+        "tabs" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M8 5v5M14 5v5"/></svg>"#,
+        "ui" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>"#,
+        "url" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>"#,
+        "window" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="2" y1="8" x2="22" y2="8"/></svg>"#,
+        "zoom" => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>"#,
+        _ => r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="9"/></svg>"#,
+    }
+}
 
 /// The whole HTML document of a page.
 pub fn render_page(
@@ -749,12 +1229,17 @@ pub fn render_page(
     for (index, (group, rows)) in sections.iter().enumerate() {
         let id = anchor(&format!("{index}-{group}"));
         let title = escape(&group.replace('_', " "));
+        let icon = if view == BuiltinView::Settings {
+            settings_section_icon(group)
+        } else {
+            ""
+        };
         if has_headings {
-            let _ = write!(nav, "<a href=\"#{id}\">{title}</a>");
+            let _ = write!(nav, "<a href=\"#{id}\">{icon}<span>{title}</span></a>");
         }
         let _ = write!(body, "<section id=\"{id}\">");
         if has_headings {
-            let _ = write!(body, "<h2>{title}</h2>");
+            let _ = write!(body, "<h2>{icon}<span>{title}</span></h2>");
         }
         for row in rows {
             body.push_str(&row.html());
@@ -772,13 +1257,44 @@ pub fn render_page(
         }
         _ => "",
     };
+    let keymap_form = if view == BuiltinView::KeyMap {
+        let mut options = String::new();
+        for mode in Mode::ALL {
+            let _ = write!(
+                options,
+                "<option value=\"{}\">{}</option>",
+                escape(mode.as_str()),
+                escape(mode.as_str())
+            );
+        }
+        format!(
+            "<div id=\"keymap-add\" class=\"keymap-add\">\
+             <select data-field=\"mode\" aria-label=\"Mode\">{options}</select>\
+             <input type=\"text\" data-field=\"keys\" placeholder=\"Keys (e.g. gH)\" aria-label=\"Keys\">\
+             <input type=\"text\" data-field=\"command\" placeholder=\"Command (e.g. tab-prev)\" aria-label=\"Command\">\
+             <input type=\"text\" data-field=\"desc\" placeholder=\"Description (optional)\" aria-label=\"Description\">\
+             <button type=\"button\">Add keymap</button>\
+             <div class=\"error\"></div></div>"
+        )
+    } else {
+        String::new()
+    };
     let label = view.label();
+    let icon_color = format!("#{:06x}", theme.palette.accent >> 8);
+    let icon_svg = view
+        .icon_svg()
+        .replace("currentColor", &icon_color)
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('"', "'");
     format!(
-        "<!DOCTYPE html><html style=\"{css}\"><head><meta charset=\"utf-8\"><title>{label}</title><style>{STYLE}</style></head>\
+        "<!DOCTYPE html><html style=\"{css}\"><head><meta charset=\"utf-8\"><title>{label}</title>\
+         <link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,{icon_svg}\">\
+         <style>{STYLE}</style></head>\
          <body><header><div class=\"bar\"><h1>{label}</h1>\
          <input id=\"filter\" type=\"search\" placeholder=\"Filter\" aria-label=\"Filter\" value=\"{filter}\">\
          <span id=\"count\"></span>{header_button}</div><div class=\"tabs\" role=\"tablist\">{tabs}</div></header>\
-         {layout}<main>{body}</main></div>\
+         {layout}<main>{keymap_form}{body}</main></div>\
          <script>const TOKEN = \"{token}\"; const PROMPT = \"{PAGE_PROMPT}\";{SCRIPT}</script></body></html>",
         css = theme_css(theme),
         layout = if has_headings {

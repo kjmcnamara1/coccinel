@@ -705,8 +705,9 @@ fn enum_accessors_map_every_value_and_fall_back() {
 fn typed_accessors_read_their_settings() {
     let temp = TempDir::new("cfg-typed");
     let mut cfg = Config::new(temp.paths());
-    cfg.set("auto_save.interval", SettingValue::Int(5000), None).unwrap();
-    cfg.set("auto_save.session", SettingValue::Bool(true), None).unwrap();
+    cfg.set("session.auto_save_interval", SettingValue::Int(5000), None)
+        .unwrap();
+    cfg.set("session.auto_save", SettingValue::Bool(true), None).unwrap();
     cfg.set("session.default_name", s("work"), None).unwrap();
     cfg.set("messages.timeout", SettingValue::Int(1234), None).unwrap();
     cfg.set("ui.theme", s("nord"), None).unwrap();

@@ -96,6 +96,23 @@ fn fret_themes_use_the_soundhole_icon_palette() {
 }
 
 #[test]
+fn color_for_key_and_format_hex_cover_schema_color_settings() {
+    let theme = builtin_theme("fret").unwrap();
+    assert_eq!(format_hex_color(0x2820_1bff), "#28201b");
+    assert_eq!(format_hex_color(0xd9a0_5bf2), "#d9a05bf2");
+    assert_eq!(color_for_key(&theme, "colors.tabs.bar.bg"), Some(theme.tab_bar_bg));
+    for meta in crate::config::schema::all_settings() {
+        if meta.setting_type == crate::config::schema::SettingType::Color {
+            assert!(
+                color_for_key(&theme, meta.name).is_some(),
+                "missing color_for_key mapping for {}",
+                meta.name
+            );
+        }
+    }
+}
+
+#[test]
 fn every_builtin_resolves_with_its_own_name_and_brightness() {
     for name in &builtins_where(true) {
         let theme = builtin_theme(name).unwrap_or_else(|| panic!("missing built-in {name}"));

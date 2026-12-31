@@ -81,6 +81,7 @@ pub struct ModalEngine {
     pending_keys: Vec<RiptideKey>,
     pending_since: Option<Instant>,
     count: Option<u32>,
+    pending_command_count: Option<u32>,
     cached_keyhints: Vec<KeyhintEntry>,
     command_text: String,
     command_cursor: usize,
@@ -109,6 +110,7 @@ impl ModalEngine {
             pending_keys: Vec::new(),
             pending_since: None,
             count: None,
+            pending_command_count: None,
             cached_keyhints: Vec::new(),
             command_text: String::new(),
             command_cursor: 0,
@@ -121,6 +123,10 @@ impl ModalEngine {
 
     pub fn handle_key(&mut self, key: RiptideKey, url: &str, config: &dyn ConfigAccess) -> ModalOutcome {
         self.handle_key_at(key, url, config, Instant::now())
+    }
+
+    pub fn take_pending_command_count(&mut self) -> Option<u32> {
+        self.pending_command_count.take()
     }
 
     pub fn handle_gpui_keystroke(
@@ -643,6 +649,7 @@ impl ModalEngine {
                     if *append_space && !prefix.ends_with(' ') {
                         prefix.push(' ');
                     }
+                    self.pending_command_count = count;
                     self.command_text = prefix.clone();
                     self.command_cursor = prefix.len();
                     self.command_history.reset_navigation();

@@ -95,10 +95,10 @@ fn settings_get_the_control_their_type_needs() {
     assert_eq!(html.matches("<h2>").count(), 3);
     assert!(html.contains("<h3>On this page</h3>"));
     // The other pages are tabs across the top, with this one chosen.
-    assert!(
-        html.contains("<a href=\"about:settings\" role=\"tab\" class=\"current\" aria-selected=\"true\">Settings</a>")
-    );
+    assert!(html.contains("<a href=\"about:settings\" role=\"tab\" class=\"current\" aria-selected=\"true\">Settings</a>"));
     assert!(html.contains("<a href=\"about:history\" role=\"tab\">History</a>"));
+    assert!(html.contains("nav a.active{"));
+    assert!(html.contains("const updateActiveSection ="));
     assert!(html.contains("const TOKEN = \"tok\""));
 }
 
@@ -135,10 +135,73 @@ fn empty_pages_say_so() {
 }
 
 #[test]
+fn color_settings_show_theme_swatch_picker_and_placeholder() {
+    let html = settings_page(vec![
+        setting(
+            "colors.tabs.bar.bg",
+            "",
+            SettingControl::Color {
+                theme_color: "#28201b".to_owned(),
+            },
+        ),
+        setting(
+            "colors.hints.bg",
+            "#ff5500",
+            SettingControl::Color {
+                theme_color: "#d9a05bf2".to_owned(),
+            },
+        ),
+    ]);
+    assert!(html.contains("data-color-picker data-theme-color=\"#28201b\""));
+    assert!(html.contains("<span class=\"swatch-fill\" style=\"background:#28201b\"></span>"));
+    assert!(html.contains("value=\"\" placeholder=\"theme: #28201b\""));
+    assert!(html.contains("<span class=\"swatch-fill\" style=\"background:#ff5500\"></span>"));
+    assert!(html.contains("value=\"#ff5500\" placeholder=\"theme: #d9a05bf2\""));
+    assert!(html.contains("const openPicker ="));
+}
+
+#[test]
 fn theme_colors_become_css_properties() {
     let css = theme_css(&ResolvedTheme::default());
     assert!(css.starts_with("--bg:#1e1815;"));
     assert!(css.ends_with("color-scheme:dark"));
+}
+
+#[test]
+fn keymaps_page_renders_add_form_and_remove_buttons() {
+    let data = PageData {
+        keybindings: vec![KeyBindingEntry {
+            mode: Mode::Normal,
+            keys: "gJ".to_owned(),
+            command: "tab-move +".to_owned(),
+            desc: Some("Move tab forward".to_owned()),
+        }],
+        ..PageData::default()
+    };
+    let html = render_page(BuiltinView::KeyMap, &data, None, &ResolvedTheme::default(), "t");
+    assert!(html.contains("id=\"keymap-add\""));
+    assert!(html.contains("data-field=\"mode\""));
+    assert!(html.contains("data-field=\"keys\""));
+    assert!(html.contains("data-field=\"command\""));
+    assert!(html.contains("data-op=\"unbind\" data-mode=\"normal\" data-keys=\"gJ\""));
+    assert!(html.contains("op: \"bind\""));
+}
+
+#[test]
+fn settings_page_embeds_cog_favicon_link() {
+    let html = settings_page(Vec::new());
+    assert!(html.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,"));
+    assert!(html.contains("circle cx='12' cy='12' r='3'"));
+}
+
+#[test]
+fn settings_page_renders_section_icons_in_toc_and_headings() {
+    let html = settings_page(vec![
+        setting("tabs.autoshow", "true", SettingControl::Switch),
+        setting("colors.tabs.bar.bg", "", SettingControl::Color { theme_color: "#28201b".to_owned() }),
+    ]);
+    assert!(html.contains("<svg viewBox=\"0 0 24 24\""));
+    assert!(html.contains("aria-hidden=\"true\""));
 }
 
 #[test]

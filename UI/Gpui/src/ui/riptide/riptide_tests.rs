@@ -485,7 +485,7 @@ fn startup_urls_restore_the_auto_saved_session() {
     let basedir = temp_basedir("session-restore");
     fs::write(
         basedir.join("config/config.toml"),
-        "\"auto_save.session\" = true\n\"url.start_pages\" = [\"https://start.example/\"]\n",
+        "\"session.auto_save\" = true\n\"url.start_pages\" = [\"https://start.example/\"]\n",
     )
     .unwrap();
     let cli = CliOptions {

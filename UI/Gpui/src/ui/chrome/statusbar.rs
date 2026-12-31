@@ -294,6 +294,33 @@ pub fn format_local_timestamp(unix_secs: i64, fmt: &str) -> String {
     format_unix_timestamp(unix_secs + local_utc_offset_secs(unix_secs), fmt)
 }
 
+/// Formats a past Unix timestamp relative to `now_secs` (such as `"yesterday"`, `"3 days ago"`, `"last week"`).
+pub fn format_relative_timestamp(visited_secs: i64, now_secs: i64) -> String {
+    let diff = (now_secs - visited_secs).max(0);
+    if diff < 60 {
+        return "just now".to_owned();
+    }
+    if diff < 3_600 {
+        return format!("{}m ago", diff / 60);
+    }
+    let visited_day = (visited_secs + local_utc_offset_secs(visited_secs)).div_euclid(86_400);
+    let today = (now_secs + local_utc_offset_secs(now_secs)).div_euclid(86_400);
+    let day_diff = (today - visited_day).max(0);
+    if day_diff == 0 {
+        return format!("{}h ago", diff / 3_600);
+    }
+    match day_diff {
+        1 => "yesterday".to_owned(),
+        2..=6 => format!("{day_diff} days ago"),
+        7..=13 => "last week".to_owned(),
+        14..=29 => format!("{} weeks ago", day_diff / 7),
+        30..=59 => "last month".to_owned(),
+        60..=364 => format!("{} months ago", day_diff / 30),
+        365..=729 => "last year".to_owned(),
+        _ => format!("{} years ago", day_diff / 365),
+    }
+}
+
 /// Pure safe Rust timestamp formatter supporting `%H`, `%M`, `%S`, `%Y`, `%m`, `%d`, `%I`, `%p`.
 pub fn format_unix_timestamp(unix_secs: i64, fmt: &str) -> String {
     let days = unix_secs.div_euclid(86_400);
@@ -681,5 +708,19 @@ mod tests {
             format_unix_timestamp(1_709_219_045, "%Y-%m-%d %I:%M:%S %p"),
             "2024-02-29 03:04:05 PM"
         );
+    }
+
+    #[test]
+    fn relative_timestamp_formatter_buckets_ages() {
+        let now = 1_709_219_045;
+        assert_eq!(format_relative_timestamp(now - 10, now), "just now");
+        assert_eq!(format_relative_timestamp(now - 300, now), "5m ago");
+        assert_eq!(format_relative_timestamp(now - 86_400, now), "yesterday");
+        assert_eq!(format_relative_timestamp(now - 3 * 86_400, now), "3 days ago");
+        assert_eq!(format_relative_timestamp(now - 8 * 86_400, now), "last week");
+        assert_eq!(format_relative_timestamp(now - 15 * 86_400, now), "2 weeks ago");
+        assert_eq!(format_relative_timestamp(now - 35 * 86_400, now), "last month");
+        assert_eq!(format_relative_timestamp(now - 90 * 86_400, now), "3 months ago");
+        assert_eq!(format_relative_timestamp(now - 400 * 86_400, now), "last year");
     }
 }

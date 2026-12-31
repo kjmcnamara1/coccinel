@@ -153,6 +153,16 @@ impl Shell {
     }
 
     pub(super) fn history_entries_for_completion(&self, limit: usize) -> Vec<crate::modal::HistoryEntry> {
+        let (relative_dates, timestamp_format) = {
+            let app = self.riptide.app.borrow();
+            (
+                app.config.get_bool("completion.web_history.relative_dates"),
+                app.config.get_str("completion.timestamp_format").to_owned(),
+            )
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
         self.omnibox
             .data
             .borrow()
@@ -162,10 +172,20 @@ impl Shell {
                 history
                     .list("", 0, limit)
                     .into_iter()
-                    .map(|entry| crate::modal::HistoryEntry {
-                        url: entry.url,
-                        title: entry.title,
-                        timestamp: None,
+                    .map(|entry| {
+                        let timestamp = (entry.last_visited_time > 0).then(|| {
+                            let secs = entry.last_visited_time.div_euclid(1000);
+                            if relative_dates {
+                                super::chrome::format_relative_timestamp(secs, now_secs)
+                            } else {
+                                super::chrome::format_local_timestamp(secs, &timestamp_format)
+                            }
+                        });
+                        crate::modal::HistoryEntry {
+                            url: entry.url,
+                            title: entry.title,
+                            timestamp,
+                        }
                     })
                     .collect()
             })

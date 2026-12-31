@@ -414,6 +414,12 @@ impl Keymap {
             self.def(Mode::Normal, &key, &cmd, &desc);
         }
         self.def(Mode::Normal, "g0", "tab-focus 1", "Focus first tab");
+        self.def(
+            Mode::Normal,
+            "g^",
+            "tab-focus first-unpinned",
+            "Focus first unpinned tab",
+        );
         self.def(Mode::Normal, "g$", "tab-focus -1", "Focus last tab");
         self.def(Mode::Normal, "<Ctrl-Tab>", "tab-next", "Next tab");
         self.def(Mode::Normal, "<Ctrl-Shift-Tab>", "tab-prev", "Previous tab");
@@ -429,6 +435,8 @@ impl Keymap {
         self.def(Mode::Normal, "gm", "tab-move", "Move tab");
         self.def(Mode::Normal, "gl", "tab-move -", "Move tab left");
         self.def(Mode::Normal, "gr", "tab-move +", "Move tab right");
+        self.def(Mode::Normal, "gJ", "tab-move +", "Move tab forward");
+        self.def(Mode::Normal, "gK", "tab-move -", "Move tab backward");
         self.def(Mode::Normal, "<Ctrl-p>", "tab-pin", "Toggle tab pin");
 
         // Normal: bookmarks and quickmarks
@@ -482,26 +490,39 @@ impl Keymap {
         self.def(Mode::Normal, "sJ", "split-move down", "Move split down");
         self.def(Mode::Normal, "sK", "split-move up", "Move split up");
         self.def(Mode::Normal, "sL", "split-move right", "Move split right");
-        self.def(Mode::Normal, "<Ctrl-h>", "split-focus left", "Focus split left");
-        self.def(Mode::Normal, "<Ctrl-j>", "split-focus down", "Focus split down");
-        self.def(Mode::Normal, "<Ctrl-k>", "split-focus up", "Focus split up");
-        self.def(Mode::Normal, "<Ctrl-l>", "split-focus right", "Focus split right");
-        self.def(Mode::Normal, "sf", "fullscreen", "Toggle fullscreen");
+        self.def(Mode::Normal, "<Alt-h>", "split-focus left", "Focus split left");
+        self.def(Mode::Normal, "<Alt-j>", "split-focus down", "Focus split down");
+        self.def(Mode::Normal, "<Alt-k>", "split-focus up", "Focus split up");
+        self.def(Mode::Normal, "<Alt-l>", "split-focus right", "Focus split right");
+        self.def(Mode::Normal, "tf", "fullscreen", "Toggle fullscreen");
 
         // Normal: chrome and utilities
+        self.def(Mode::Normal, "tb", "toggle-compact", "Toggle hiding the tab bar");
         self.def(
             Mode::Normal,
-            "<Ctrl-Shift-b>",
-            "toggle-compact",
-            "Toggle hiding the tab bar",
-        );
-        self.def(
-            Mode::Normal,
-            "<Ctrl-Shift-s>",
+            "tB",
             "tab-bar-collapse",
             "Toggle collapsing the vertical tab bar",
         );
-        self.def(Mode::Normal, "<Ctrl-Shift-e>", "tab-bar-focus", "Focus the tab bar");
+        self.def(Mode::Normal, "e", "tab-bar-focus", "Focus the tab bar");
+        // Normal: workspaces
+        self.def(Mode::Normal, "wn", "workspace-new", "New workspace");
+        self.def(Mode::Normal, "wr", "workspace-rename", "Rename current workspace");
+        self.def(Mode::Normal, "wd", "workspace-delete", "Delete current workspace");
+        self.def(
+            Mode::Normal,
+            "ws",
+            "cmd-set-text -s :workspace-switch",
+            "Switch workspace",
+        );
+        self.def(Mode::Normal, "wj", "workspace-switch next", "Next workspace");
+        self.def(Mode::Normal, "wk", "workspace-switch prev", "Previous workspace");
+        for idx in 1..=9 {
+            let key = format!("w{idx}");
+            let cmd = format!("workspace-switch {idx}");
+            let desc = format!("Switch to workspace {idx}");
+            self.def(Mode::Normal, &key, &cmd, &desc);
+        }
         self.def(Mode::Normal, "wi", "devtools", "Toggle developer tools");
         self.def(Mode::Normal, "<F1>", "help", "Open help");
         self.def(Mode::Normal, "<Ctrl-n>", "window-new", "New window");
@@ -513,7 +534,7 @@ impl Keymap {
         self.def(Mode::Normal, "gu", "navigate-up", "Navigate up one path segment");
         self.def(Mode::Normal, "gU", "navigate-root", "Navigate to site root");
         self.def(Mode::Normal, "gf", "view-source", "View page source");
-        self.def(Mode::Normal, "ad", "adblock-toggle", "Toggle ad blocker");
+        self.def(Mode::Normal, "ta", "adblock-toggle", "Toggle ad blocker");
         self.def(
             Mode::Normal,
             "gd",

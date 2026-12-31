@@ -175,8 +175,8 @@ fn prefix_matches_rank_before_substring_matches() {
         ..CompletionData::default()
     };
     let items = generate_completions("alp", &data, &MockConfig::default(), URL, false);
-    // Prefix matches keep their input order, then substring matches follow.
-    assert_eq!(values(&items), ["alpha-two", "alpha", "beta"]);
+    // fzf ranking prefers tighter prefix matches (`alpha`), then longer prefix (`alpha-two`), then substring (`beta`).
+    assert_eq!(values(&items), ["alpha", "alpha-two", "beta"]);
 }
 
 #[test]
@@ -382,6 +382,19 @@ fn quickmark_commands_complete_quickmark_names() {
 }
 
 #[test]
+fn open_completion_hides_default_search_engine() {
+    let mut data = data();
+    data.search_engines.push(SearchEngineEntry {
+        shortcut: "DEFAULT".to_owned(),
+        name: "Default".to_owned(),
+        url_template: "https://example.com/?q={}".to_owned(),
+    });
+    let cfg = MockConfig::default();
+    let items = generate_completions(":open ", &data, &cfg, URL, true);
+    assert!(!items.iter().any(|item| item.label.eq_ignore_ascii_case("DEFAULT")));
+}
+
+#[test]
 fn bookmark_commands_complete_bookmarks_by_url_or_title() {
     for cmd in ["bookmark-load", "bookmark-del"] {
         let items = complete(&format!(":{cmd} ladybird"));
@@ -412,7 +425,11 @@ fn bind_and_unbind_complete_modes() {
     let items = complete(":bind ");
     assert_eq!(items.len(), Mode::ALL.len());
     assert!(items.iter().all(|i| i.category == "Modes"));
-    assert_eq!(values(&complete(":unbind car")), ["caret"]);
+    // Fuzzy matching hits `caret` first, then `record_macro` (contains c...a...r).
+    let car_items = complete(":unbind car");
+    let car = values(&car_items);
+    assert_eq!(car.first().copied(), Some("caret"));
+    assert!(car.contains(&"record_macro"));
     let insert = &complete(":bind ins")[0];
     assert_eq!((insert.value.as_str(), insert.detail.as_str()), ("insert", "INSERT"));
 }

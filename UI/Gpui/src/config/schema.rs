@@ -210,18 +210,6 @@ fn build_settings() -> Vec<SettingMeta> {
             ],
             "Command aliases mapped to command strings.",
         ),
-        meta_int(
-            "auto_save.interval",
-            15000,
-            Some(0),
-            None,
-            "Interval in milliseconds between automatic state saves.",
-        ),
-        meta_bool(
-            "auto_save.session",
-            false,
-            "Automatically save the current session on change and exit.",
-        ),
         meta_map(
             "bindings.key_mappings",
             &[],
@@ -410,6 +398,11 @@ fn build_settings() -> Vec<SettingMeta> {
             Some(-1),
             None,
             "Maximum number of history items shown in completion (-1 for unlimited).",
+        ),
+        meta_bool(
+            "completion.web_history.relative_dates",
+            true,
+            "Display relative dates (such as yesterday or 3 days ago) for history entries in completion.",
         ),
         // Config and quit confirmation
         meta_bool(
@@ -1106,6 +1099,18 @@ fn build_settings() -> Vec<SettingMeta> {
             "Show a message when in-page search wraps around.",
         ),
         // Session
+        meta_bool(
+            "session.auto_save",
+            false,
+            "Automatically save the current session on change and exit.",
+        ),
+        meta_int(
+            "session.auto_save_interval",
+            15000,
+            Some(0),
+            None,
+            "Interval in milliseconds between automatic state saves.",
+        ),
         meta_str(
             "session.default_name",
             "default",
@@ -1150,9 +1155,16 @@ fn build_settings() -> Vec<SettingMeta> {
             "Ordered list of widgets displayed in the statusbar.",
         ),
         // Tabs
+        meta_int(
+            "tabs.auto_unload_minutes",
+            0,
+            Some(0),
+            Some(10080),
+            "Automatically unload inactive tabs after this many minutes to free memory (0 to disable).",
+        ),
         meta_bool(
             "tabs.autoshow",
-            false,
+            true,
             "Automatically reveal a hidden tab bar on focus or when the pointer nears the window edge.",
         ),
         meta_int(
@@ -1161,6 +1173,13 @@ fn build_settings() -> Vec<SettingMeta> {
             Some(2),
             Some(100),
             "Distance in pixels from the tab bar edge that triggers autoshow on hover.",
+        ),
+        meta_int(
+            "tabs.autoshow_hide_delay_ms",
+            1000,
+            Some(0),
+            Some(30000),
+            "Time in milliseconds a revealed hidden tab bar stays visible after losing hover.",
         ),
         meta_enum(
             "tabs.close_mouse_button",
@@ -1252,6 +1271,11 @@ fn build_settings() -> Vec<SettingMeta> {
             "tabs.pinned.frozen",
             true,
             "Open cross-origin links from pinned tabs in a new tab.",
+        ),
+        meta_bool(
+            "tabs.pinned.retain_index",
+            true,
+            "Restore a pinned tab to its previous position when it is unpinned.",
         ),
         meta_bool("tabs.pinned.shrink", true, "Render pinned tabs compactly."),
         meta_enum(

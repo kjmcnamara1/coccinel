@@ -6,13 +6,68 @@
 
 //! Favicon conversion from BGRA8888 bitmaps to GPUI `RenderImage` and monogram badge rendering.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, FontWeight, Image, ImageFormat, ObjectFit, RenderImage, SvgRenderer, div, img, px};
 
+use super::BuiltinView;
 use crate::contract::{FaviconBitmap, ResolvedTheme};
 use crate::ui::theme::{blend_colors, color, color_with_alpha, with_alpha_u32};
+
+thread_local! {
+    static BUILTIN_ICON_CACHE: RefCell<HashMap<(u8, u32), Arc<RenderImage>>> = RefCell::new(HashMap::new());
+}
+
+/// Converts a BGRA8888 favicon bitmap to grayscale in place while preserving alpha.
+fn grayscale_favicon(favicon: &FaviconBitmap) -> FaviconBitmap {
+    let mut bgra = favicon.bgra.clone();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        let b = f32::from(pixel[0]);
+        let g = f32::from(pixel[1]);
+        let r = f32::from(pixel[2]);
+        let luma = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+        pixel[0] = luma;
+        pixel[1] = luma;
+        pixel[2] = luma;
+    }
+    FaviconBitmap {
+        width: favicon.width,
+        height: favicon.height,
+        bgra,
+    }
+}
+
+fn builtin_icon_key(view: BuiltinView) -> u8 {
+    match view {
+        BuiltinView::Settings => 0,
+        BuiltinView::History => 1,
+        BuiltinView::Bookmarks => 2,
+        BuiltinView::Downloads => 3,
+        BuiltinView::KeyMap => 4,
+        BuiltinView::Help => 5,
+        BuiltinView::Plugins => 6,
+        BuiltinView::Messages => 7,
+        BuiltinView::Version => 8,
+        BuiltinView::About => 9,
+    }
+}
+
+fn builtin_icon_image(view: BuiltinView, fg_rgba: u32) -> Option<Arc<RenderImage>> {
+    let key = (builtin_icon_key(view), fg_rgba);
+    if let Some(image) = BUILTIN_ICON_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Some(image);
+    }
+    let hex = format!("#{:06x}", fg_rgba >> 8);
+    let svg = view.icon_svg().replace("currentColor", &hex);
+    let image = Image::from_bytes(ImageFormat::Svg, svg.into_bytes());
+    let svg_renderer = SvgRenderer::new(Arc::new(()));
+    let rendered = image.to_image_data(svg_renderer).ok()?;
+    BUILTIN_ICON_CACHE.with(|cache| cache.borrow_mut().insert(key, rendered.clone()));
+    Some(rendered)
+}
 
 const MAX_FAVICON_DIMENSION: u32 = 4096;
 const MAX_DEFLATE_BLOCK: usize = 65_535;
@@ -143,20 +198,52 @@ pub fn monogram_letter(label: &str) -> String {
         .unwrap_or_else(|| "•".to_owned())
 }
 
-/// Renders either a decoded favicon image or a crisp theme-driven monogram badge.
+/// Renders a built-in page icon, a decoded favicon image, or a crisp theme-driven monogram badge.
+#[allow(clippy::too_many_arguments)]
 pub fn render_favicon_badge(
     favicon: Option<&FaviconBitmap>,
     cached: Option<&Arc<RenderImage>>,
+    builtin_view: Option<BuiltinView>,
     fallback_title: &str,
     size_px: f32,
     theme: &ResolvedTheme,
     is_active: bool,
+    is_unloaded: bool,
     accent: u32,
 ) -> AnyElement {
-    let owned_image = cached
-        .cloned()
-        .or_else(|| favicon.and_then(convert_favicon_to_render_image));
     let radius = (size_px * 0.28).clamp(3.0, 8.0);
+    if let Some(view) = builtin_view {
+        let fg = if is_unloaded {
+            theme.muted
+        } else if is_active {
+            theme.tab_selected_fg
+        } else {
+            theme.icon
+        };
+        if let Some(image) = builtin_icon_image(view, fg) {
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(size_px))
+                .rounded(px(radius))
+                .overflow_hidden()
+                .when(is_unloaded, |el| el.opacity(0.55))
+                .child(img(image).size(px(size_px)).object_fit(ObjectFit::Contain))
+                .into_any_element();
+        }
+    }
+    let owned_image = if is_unloaded {
+        favicon
+            .map(grayscale_favicon)
+            .and_then(|gray| convert_favicon_to_render_image(&gray))
+            .or_else(|| cached.cloned())
+    } else {
+        cached
+            .cloned()
+            .or_else(|| favicon.and_then(convert_favicon_to_render_image))
+    };
     if let Some(image) = owned_image {
         return div()
             .flex()
@@ -166,17 +253,23 @@ pub fn render_favicon_badge(
             .size(px(size_px))
             .rounded(px(radius))
             .overflow_hidden()
+            .when(is_unloaded, |el| el.opacity(0.55))
             .child(img(image).size(px(size_px)).object_fit(ObjectFit::Contain))
             .into_any_element();
     }
 
-    let bg = if is_active {
-        blend_colors(theme.tab_selected_bg, accent, 0.26)
+    let badge_accent = if is_unloaded { theme.muted } else { accent };
+    let bg = if is_active && !is_unloaded {
+        blend_colors(theme.tab_selected_bg, badge_accent, 0.26)
     } else {
-        color_with_alpha(accent, 0.14)
+        color_with_alpha(badge_accent, 0.14)
     };
-    let border = with_alpha_u32(accent, if is_active { 0x66 } else { 0x2e });
-    let fg = if is_active { theme.tab_selected_fg } else { accent };
+    let border = with_alpha_u32(badge_accent, if is_active && !is_unloaded { 0x66 } else { 0x2e });
+    let fg = if is_active && !is_unloaded {
+        theme.tab_selected_fg
+    } else {
+        badge_accent
+    };
     let font_size = (size_px * 0.56).clamp(9.0, 16.0);
 
     div()
@@ -189,6 +282,7 @@ pub fn render_favicon_badge(
         .bg(bg)
         .border_1()
         .border_color(color(border))
+        .when(is_unloaded, |el| el.opacity(0.55))
         .text_size(px(font_size))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color(fg))
@@ -280,5 +374,30 @@ mod tests {
         assert_eq!(monogram_letter("github.com"), "G");
         assert_eq!(monogram_letter("  (ladybird)"), "L");
         assert_eq!(monogram_letter("---"), "•");
+    }
+
+    #[test]
+    fn builtin_view_icons_rasterize_via_svg_renderer() {
+        for view in BuiltinView::ALL {
+            let rendered = builtin_icon_image(view, 0xd8d0_c8ff)
+                .unwrap_or_else(|| panic!("expected SVG icon to rasterize for {view:?}"));
+            assert!(rendered.frame_count() >= 1);
+            assert!(rendered.size(0).width.0 > 0);
+            assert!(rendered.size(0).height.0 > 0);
+        }
+    }
+
+    #[test]
+    fn grayscale_favicon_desaturates_while_preserving_alpha() {
+        let color_icon = FaviconBitmap {
+            width: 1,
+            height: 1,
+            bgra: vec![0, 0, 255, 128], // pure red with half alpha
+        };
+        let gray = grayscale_favicon(&color_icon);
+        assert_eq!(gray.bgra[0], gray.bgra[1]);
+        assert_eq!(gray.bgra[1], gray.bgra[2]);
+        assert_eq!(gray.bgra[3], 128);
+        assert!(gray.bgra[0] > 60 && gray.bgra[0] < 90);
     }
 }

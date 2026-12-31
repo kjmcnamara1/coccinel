@@ -99,6 +99,10 @@ impl Hub {
         self.post(Message::to_hub(hub_server::VIEW_TOGGLE_PAGE_MUTE_STATE).with(&view));
     }
 
+    pub fn unload_view(&self, view: ViewId) {
+        self.post(Message::to_hub(hub_server::VIEW_UNLOAD_BY_USER).with(&view));
+    }
+
     pub fn set_current_tab(&self, view: ViewId, current: bool) {
         self.post(
             Message::to_hub(hub_server::VIEW_SET_CURRENT_TAB_OF_WINDOW)

@@ -75,43 +75,125 @@ pub struct CompletionData {
     pub lua_items: Vec<CompletionItem>,
 }
 
-fn matches_terms(query_terms: &[String], fields: &[&str]) -> Option<bool> {
+/// Scores a fuzzy subsequence match of lowercase `pattern` inside `text` (fzf-style).
+///
+/// Prefers prefix matches, contiguous runs, word-boundary hits, and tighter spans. Returns `None` if not all
+/// characters of `pattern` appear in order inside `text`.
+pub fn fzf_score(pattern: &str, text: &str) -> Option<i32> {
+    if pattern.is_empty() {
+        return Some(0);
+    }
+    let pat: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let raw: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = raw.iter().map(|c| c.to_ascii_lowercase()).collect();
+
+    let is_boundary = |idx: usize| {
+        if idx == 0 {
+            return true;
+        }
+        let prev = raw[idx - 1];
+        let cur = raw[idx];
+        matches!(prev, ' ' | '\t' | '/' | '\\' | '-' | '_' | '.' | ':' | '?' | '&' | '=' | '#')
+            || (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+    };
+
+    let lower_str: String = lower.iter().collect();
+    let pat_str: String = pat.iter().collect();
+    let mut best_bonus = 0;
+    if lower_str.starts_with(&pat_str) {
+        best_bonus = 30;
+    } else if lower_str.contains(&pat_str) {
+        best_bonus = 20;
+    }
+
+    // Greedy left-to-right pass preferring word-boundary matches when available.
+    let mut score = best_bonus;
+    let mut p = 0usize;
+    let mut prev_match: Option<usize> = None;
+    let mut t = 0usize;
+    while p < pat.len() && t < lower.len() {
+        if lower[t] == pat[p] {
+            // If this is not already at a boundary or consecutive run, look ahead for a boundary match that still fits.
+            let mut chosen = t;
+            if !is_boundary(t) && prev_match.is_none_or(|pm| t != pm + 1) {
+                let mut probe = t + 1;
+                while probe < lower.len() {
+                    if lower[probe] == pat[p] && is_boundary(probe) {
+                        // Confirm the remaining pattern still matches after `probe`.
+                        let mut rem_p = p + 1;
+                        let mut rem_t = probe + 1;
+                        while rem_p < pat.len() && rem_t < lower.len() {
+                            if lower[rem_t] == pat[rem_p] {
+                                rem_p += 1;
+                            }
+                            rem_t += 1;
+                        }
+                        if rem_p == pat.len() {
+                            chosen = probe;
+                            break;
+                        }
+                    }
+                    probe += 1;
+                }
+            }
+            if chosen == 0 {
+                score += 14;
+            }
+            if is_boundary(chosen) {
+                score += 10;
+            }
+            if let Some(pm) = prev_match {
+                if chosen == pm + 1 {
+                    score += 12;
+                } else {
+                    score -= (chosen - pm - 1).min(20) as i32;
+                }
+            }
+            score += 4;
+            prev_match = Some(chosen);
+            p += 1;
+            t = chosen + 1;
+        } else {
+            t += 1;
+        }
+    }
+    if p != pat.len() {
+        return None;
+    }
+    // Slight preference for shorter/tighter candidates on ties.
+    score -= (raw.len().min(120) / 8) as i32;
+    Some(score)
+}
+
+fn matches_terms(query_terms: &[String], fields: &[&str]) -> Option<i32> {
     if query_terms.is_empty() {
-        return Some(true);
+        return Some(0);
     }
-    let mut all_prefix = true;
+    let mut total = 0i32;
     for term in query_terms {
-        let mut matched = false;
-        let mut term_prefix = false;
-        for field in fields {
-            let lower = field.to_ascii_lowercase();
-            if lower.starts_with(term) {
-                matched = true;
-                term_prefix = true;
-                break;
-            }
-            if lower.contains(term) {
-                matched = true;
+        let mut best: Option<i32> = None;
+        for (field_idx, field) in fields.iter().enumerate() {
+            if let Some(mut s) = fzf_score(term, field) {
+                // Slightly prefer matching the primary field (label/url/name) over secondary details.
+                if field_idx == 0 {
+                    s += 6;
+                }
+                best = Some(best.map_or(s, |cur| cur.max(s)));
             }
         }
-        if !matched {
-            return None;
-        }
-        if !term_prefix {
-            all_prefix = false;
-        }
+        total += best?;
     }
-    Some(all_prefix)
+    Some(total)
 }
 
-fn rank_push(out: &mut Vec<(bool, CompletionItem)>, query_terms: &[String], fields: &[&str], item: CompletionItem) {
-    if let Some(is_prefix) = matches_terms(query_terms, fields) {
-        out.push((is_prefix, item));
+fn rank_push(out: &mut Vec<(i32, CompletionItem)>, query_terms: &[String], fields: &[&str], item: CompletionItem) {
+    if let Some(score) = matches_terms(query_terms, fields) {
+        out.push((score, item));
     }
 }
 
-fn finalize_ranked(mut items: Vec<(bool, CompletionItem)>) -> Vec<CompletionItem> {
-    items.sort_by_key(|(is_prefix, _)| !*is_prefix);
+fn finalize_ranked(mut items: Vec<(i32, CompletionItem)>) -> Vec<CompletionItem> {
+    items.sort_by(|(a, _), (b, _)| b.cmp(a));
     items.into_iter().map(|(_, item)| item).collect()
 }
 
@@ -246,6 +328,9 @@ fn complete_open(query: &str, data: &CompletionData, config: &dyn ConfigAccess, 
             "searchengines" => {
                 let mut ranked = Vec::new();
                 for engine in &data.search_engines {
+                    if engine.shortcut.eq_ignore_ascii_case("DEFAULT") {
+                        continue;
+                    }
                     let item = CompletionItem {
                         category: "Search Engines".to_owned(),
                         label: engine.shortcut.clone(),

@@ -224,6 +224,13 @@ impl Shell {
                     find.result = Some((current_match_index, total_match_count));
                     cx.notify();
                 }
+                if self.panes.get(self.active).is_some_and(|pane| pane.view == view)
+                    && self.riptide.search_highlighted
+                {
+                    self.riptide.search_match_index = Some(current_match_index);
+                    self.riptide.search_match_total = total_match_count;
+                    cx.notify();
+                }
             }
             InteractionEvent::LinkHover(view, url) => {
                 self.interaction.hovered_link = url.map(|url| (view, url));

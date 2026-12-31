@@ -364,15 +364,68 @@ impl Shell {
 
     /// Pinned tabs go first, in the order that they were pinned.
     pub(super) fn toggle_pinned(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.panes.get_mut(self.active) else {
+        self.toggle_pinned_at(self.active, cx);
+    }
+
+    pub(super) fn toggle_pinned_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.panes.get(index).map(|pane| pane.view) else {
             return;
         };
-        pane.is_pinned = !pane.is_pinned;
-        let (view, is_pinned) = (pane.view, pane.is_pinned);
-        self.hub.set_pinned(view, is_pinned);
-        let pinned_count = self.panes.iter().filter(|pane| pane.is_pinned).count();
-        let to = if is_pinned { pinned_count - 1 } else { pinned_count };
+        let numbers = self.real_tab_numbers();
+        let current_number = numbers.iter().find(|&&(v, _)| v == view).map(|&(_, n)| n);
+        let Some(pane) = self.panes.get_mut(index) else {
+            return;
+        };
+        let next_pinned = !pane.is_pinned;
+        let saved_index = if next_pinned {
+            pane.unpinned_index = current_number.or(Some(index));
+            None
+        } else {
+            pane.unpinned_index.take()
+        };
+        pane.is_pinned = next_pinned;
+        self.hub.set_pinned(view, next_pinned);
+        let retain_index = self.riptide.app.borrow().config.get_bool("tabs.pinned.retain_index");
+        let pinned_count = self
+            .panes
+            .iter()
+            .filter(|pane| pane.split_clone_of.is_none() && pane.is_pinned)
+            .count();
+        let to = if next_pinned {
+            pinned_count.saturating_sub(1)
+        } else if retain_index && let Some(target_number) = saved_index {
+            // Place the unpinned tab right before the first unpinned tab whose assigned slot is >= target_number.
+            let unpinned_before = numbers
+                .iter()
+                .filter(|&&(v, n)| {
+                    v != view
+                        && n < target_number
+                        && self
+                            .panes
+                            .iter()
+                            .any(|p| p.view == v && p.split_clone_of.is_none() && !p.is_pinned)
+                })
+                .count();
+            (pinned_count + unpinned_before).min(self.panes.len().saturating_sub(1))
+        } else {
+            unpin_destination(saved_index, retain_index, pinned_count, self.panes.len())
+        };
         self.move_tab(view, to, cx);
+    }
+
+    /// Computes stable 0-based tab numbers for real tabs in the active workspace.
+    ///
+    /// Pinned tabs reserve their saved `unpinned_index` slot so `<number>G` and tab badges point to the same tab
+    /// before, during, and after pinning. Unpinned tabs fill the remaining slots in tab-bar order.
+    pub(super) fn real_tab_numbers(&self) -> Vec<(ViewId, usize)> {
+        let ws_id = self.riptide.active_workspace_id;
+        let entries: Vec<(ViewId, bool, Option<usize>)> = self
+            .panes
+            .iter()
+            .filter(|pane| pane.workspace_id == ws_id && pane.split_clone_of.is_none())
+            .map(|pane| (pane.view, pane.is_pinned, pane.unpinned_index))
+            .collect();
+        compute_tab_numbers(&entries)
     }
 
     pub(super) fn toggle_muted(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -526,5 +579,132 @@ impl Shell {
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
             .drag_over::<DraggedTab>(|style, _, _, _| style.bg(rgba(HOVER)))
             .on_drop(cx.listener(move |shell, dragged: &DraggedTab, _, cx| shell.move_tab(dragged.view, index, cx)))
+    }
+}
+
+/// Computes unique 0-based tab numbers for `(view_id, is_pinned, saved_unpinned_index)`.
+///
+/// Pinned tabs reserve their saved slot (clamped to `0..len`); unpinned tabs fill the remaining slots in order.
+pub(super) fn compute_tab_numbers(entries: &[(ViewId, bool, Option<usize>)]) -> Vec<(ViewId, usize)> {
+    let len = entries.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut assigned: Vec<Option<usize>> = vec![None; len];
+    let mut taken = vec![false; len];
+
+    // Reserve slots for pinned tabs that have a saved index.
+    for (idx, &(_, is_pinned, saved)) in entries.iter().enumerate() {
+        if !is_pinned {
+            continue;
+        }
+        let Some(wanted) = saved else {
+            continue;
+        };
+        let clamped = wanted.min(len - 1);
+        let slot = if !taken[clamped] {
+            clamped
+        } else {
+            (0..len).find(|&candidate| !taken[candidate]).unwrap_or(clamped)
+        };
+        taken[slot] = true;
+        assigned[idx] = Some(slot);
+    }
+
+    // Fill remaining slots in order (unpinned tabs keep strict tab-bar order).
+    let mut free_slots = (0..len).filter(|&slot| !taken[slot]);
+    for slot_out in &mut assigned {
+        if slot_out.is_none()
+            && let Some(slot) = free_slots.next()
+        {
+            *slot_out = Some(slot);
+        }
+    }
+
+    entries
+        .iter()
+        .zip(assigned)
+        .map(|(&(view, _, _), slot)| (view, slot.unwrap_or(0)))
+        .collect()
+}
+
+/// Filters real tab indices so collapsed groups keep only their first tab for `J`/`K` navigation.
+pub(super) fn filter_collapsed_group_tabs(
+    indices_with_groups: &[(usize, Option<u64>)],
+    collapsed_groups: &std::collections::HashSet<u64>,
+) -> Vec<usize> {
+    let mut seen_collapsed = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(indices_with_groups.len());
+    for &(idx, group_id) in indices_with_groups {
+        if let Some(gid) = group_id
+            && collapsed_groups.contains(&gid)
+            && !seen_collapsed.insert(gid)
+        {
+            continue;
+        }
+        out.push(idx);
+    }
+    out
+}
+
+/// Destination index when unpinning a tab given its saved pre-pin index and the remaining pinned count.
+fn unpin_destination(saved_index: Option<usize>, retain_index: bool, pinned_count: usize, total_len: usize) -> usize {
+    if !retain_index {
+        return pinned_count;
+    }
+    let max_index = total_len.saturating_sub(1);
+    saved_index
+        .unwrap_or(pinned_count)
+        .clamp(pinned_count.min(max_index), max_index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_tab_numbers, unpin_destination};
+
+    #[test]
+    fn unpin_destination_restores_saved_index_when_enabled() {
+        assert_eq!(unpin_destination(Some(3), true, 1, 5), 3);
+        assert_eq!(unpin_destination(Some(0), true, 2, 5), 2);
+        assert_eq!(unpin_destination(Some(9), true, 1, 5), 4);
+        assert_eq!(unpin_destination(None, true, 1, 5), 1);
+    }
+
+    #[test]
+    fn unpin_destination_places_after_pinned_tabs_when_disabled() {
+        assert_eq!(unpin_destination(Some(4), false, 1, 5), 1);
+        assert_eq!(unpin_destination(Some(3), false, 2, 5), 2);
+    }
+
+    #[test]
+    fn compute_tab_numbers_preserves_pinned_tab_numbers_and_orders_unpinned() {
+        // [E(pinned from 4), B(pinned from 1), A, C, D]
+        let entries = vec![
+            (5, true, Some(4)),
+            (2, true, Some(1)),
+            (1, false, None),
+            (3, false, None),
+            (4, false, None),
+        ];
+        let numbered = compute_tab_numbers(&entries);
+        assert_eq!(numbered, vec![(5, 4), (2, 1), (1, 0), (3, 2), (4, 3)]);
+    }
+
+    #[test]
+    fn filter_collapsed_group_tabs_keeps_only_first_tab_of_collapsed_groups() {
+        let collapsed: std::collections::HashSet<u64> = [10].into_iter().collect();
+        let pairs = vec![
+            (0, None),
+            (1, Some(10)),
+            (2, Some(10)),
+            (3, Some(10)),
+            (4, Some(20)),
+            (5, Some(20)),
+            (6, None),
+        ];
+        assert_eq!(
+            super::filter_collapsed_group_tabs(&pairs, &collapsed),
+            vec![0, 1, 4, 5, 6]
+        );
     }
 }

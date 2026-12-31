@@ -36,7 +36,7 @@ impl Default for ScrollConfig {
     fn default() -> Self {
         Self {
             smooth: true,
-            step_px: 40.0,
+            step_px: 70.0,
             smooth_steps: DEFAULT_SMOOTH_STEPS,
             step_interval_ms: DEFAULT_STEP_INTERVAL_MS,
         }
@@ -215,6 +215,14 @@ pub fn scroll_direction(
     config: ScrollConfig,
 ) -> ScrollPlan {
     let n = count.max(1) as f64;
+    let repeat_key = |key: ScrollKey| {
+        let times = count.max(1);
+        let mut keys = Vec::with_capacity(times * 2);
+        for _ in 0..times {
+            keys.extend(key_press_events(key, 0));
+        }
+        ScrollPlan::Keys(keys)
+    };
     match direction {
         ScrollDirection::Up => ScrollPlan::Wheel(wheel_scroll_steps(0.0, -config.step_px * n, anchor, config)),
         ScrollDirection::Down => ScrollPlan::Wheel(wheel_scroll_steps(0.0, config.step_px * n, anchor, config)),
@@ -222,20 +230,8 @@ pub fn scroll_direction(
         ScrollDirection::Right => ScrollPlan::Wheel(wheel_scroll_steps(config.step_px * n, 0.0, anchor, config)),
         ScrollDirection::Top => ScrollPlan::Keys(key_press_events(ScrollKey::Home, 0)),
         ScrollDirection::Bottom => ScrollPlan::Keys(key_press_events(ScrollKey::End, 0)),
-        ScrollDirection::PageUp => {
-            let mut keys = Vec::with_capacity(count.max(1) * 2);
-            for _ in 0..count.max(1) {
-                keys.extend(key_press_events(ScrollKey::PageUp, 0));
-            }
-            ScrollPlan::Keys(keys)
-        }
-        ScrollDirection::PageDown => {
-            let mut keys = Vec::with_capacity(count.max(1) * 2);
-            for _ in 0..count.max(1) {
-                keys.extend(key_press_events(ScrollKey::PageDown, 0));
-            }
-            ScrollPlan::Keys(keys)
-        }
+        ScrollDirection::PageUp => repeat_key(ScrollKey::PageUp),
+        ScrollDirection::PageDown => repeat_key(ScrollKey::PageDown),
     }
 }
 

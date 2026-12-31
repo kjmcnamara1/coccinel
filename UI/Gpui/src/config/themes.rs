@@ -308,6 +308,113 @@ fn resolve_spec_color(palette: &ThemePalette, raw: &str) -> Option<u32> {
     parse_color(raw).or_else(|| palette_token(palette, raw))
 }
 
+/// Formats an `0xRRGGBBAA` color as `#rrggbb` when opaque or `#rrggbbaa` when translucent.
+pub fn format_hex_color(color: u32) -> String {
+    let alpha = color & 0xff;
+    if alpha == 0xff {
+        format!("#{:06x}", color >> 8)
+    } else {
+        format!("#{:08x}", color)
+    }
+}
+
+macro_rules! color_slot {
+    ($theme:expr, $key:expr) => {{
+        let normalized = $key.strip_prefix("colors.").unwrap_or($key);
+        match normalized {
+            "window_bg" => Some(&$theme.window_bg),
+            "page_bg" | "webpage.bg" => Some(&$theme.page_bg),
+            "frame_border" => Some(&$theme.frame_border),
+            "split_divider" => Some(&$theme.split_divider),
+            "split_active_border" => Some(&$theme.split_active_border),
+            "scrim" => Some(&$theme.scrim),
+
+            "tab_bar_bg" | "tabs.bar.bg" => Some(&$theme.tab_bar_bg),
+            "tab_bg" | "tabs.odd.bg" => Some(&$theme.tab_bg),
+            "tab_even_bg" | "tabs.even.bg" => Some(&$theme.tab_even_bg),
+            "tab_fg" | "tabs.even.fg" | "tabs.odd.fg" => Some(&$theme.tab_fg),
+            "tab_hover_bg" => Some(&$theme.tab_hover_bg),
+            "tab_selected_bg" | "tabs.selected.even.bg" | "tabs.selected.odd.bg" => Some(&$theme.tab_selected_bg),
+            "tab_selected_fg" | "tabs.selected.even.fg" | "tabs.selected.odd.fg" => Some(&$theme.tab_selected_fg),
+            "tab_selected_accent" | "tabs.selected.accent" => Some(&$theme.tab_selected_accent),
+            "tab_pinned_bg" | "tabs.pinned.even.bg" | "tabs.pinned.odd.bg" => Some(&$theme.tab_pinned_bg),
+            "tab_pinned_fg" | "tabs.pinned.even.fg" | "tabs.pinned.odd.fg" => Some(&$theme.tab_pinned_fg),
+            "tab_indicator_start" | "tabs.indicator.start" => Some(&$theme.tab_indicator_start),
+            "tab_indicator_error" | "tabs.indicator.error" => Some(&$theme.tab_indicator_error),
+
+            "toolbar_bg" => Some(&$theme.toolbar_bg),
+            "field_bg" => Some(&$theme.field_bg),
+            "field_border" => Some(&$theme.field_border),
+            "field_focus_border" => Some(&$theme.field_focus_border),
+            "text" => Some(&$theme.text),
+            "muted" => Some(&$theme.muted),
+            "icon" => Some(&$theme.icon),
+            "disabled" => Some(&$theme.disabled),
+            "hover" => Some(&$theme.hover),
+            "accent" => Some(&$theme.accent),
+            "accent_soft" => Some(&$theme.accent_soft),
+
+            "status_normal_bg" | "statusbar.normal.bg" => Some(&$theme.status_normal_bg),
+            "status_normal_fg" | "statusbar.normal.fg" => Some(&$theme.status_normal_fg),
+            "status_insert_bg" | "statusbar.insert.bg" => Some(&$theme.status_insert_bg),
+            "status_insert_fg" | "statusbar.insert.fg" => Some(&$theme.status_insert_fg),
+            "status_passthrough_bg" | "statusbar.passthrough.bg" => Some(&$theme.status_passthrough_bg),
+            "status_passthrough_fg" | "statusbar.passthrough.fg" => Some(&$theme.status_passthrough_fg),
+            "status_caret_bg" | "statusbar.caret.bg" => Some(&$theme.status_caret_bg),
+            "status_caret_fg" | "statusbar.caret.fg" => Some(&$theme.status_caret_fg),
+            "status_command_bg" | "statusbar.command.bg" => Some(&$theme.status_command_bg),
+            "status_command_fg" | "statusbar.command.fg" => Some(&$theme.status_command_fg),
+            "status_hint_bg" | "statusbar.hint.bg" => Some(&$theme.status_hint_bg),
+            "status_hint_fg" | "statusbar.hint.fg" => Some(&$theme.status_hint_fg),
+            "status_private_bg" | "statusbar.private.bg" => Some(&$theme.status_private_bg),
+            "status_private_fg" | "statusbar.private.fg" => Some(&$theme.status_private_fg),
+            "status_url_http" | "statusbar.url.success.http.fg" => Some(&$theme.status_url_http),
+            "status_url_https" | "statusbar.url.success.https.fg" => Some(&$theme.status_url_https),
+            "status_url_hover" | "statusbar.url.hover.fg" => Some(&$theme.status_url_hover),
+            "status_url_error" | "statusbar.url.error.fg" => Some(&$theme.status_url_error),
+
+            "msg_info_bg" | "messages.info.bg" => Some(&$theme.msg_info_bg),
+            "msg_info_fg" | "messages.info.fg" => Some(&$theme.msg_info_fg),
+            "msg_warning_bg" | "messages.warning.bg" => Some(&$theme.msg_warning_bg),
+            "msg_warning_fg" | "messages.warning.fg" => Some(&$theme.msg_warning_fg),
+            "msg_error_bg" | "messages.error.bg" => Some(&$theme.msg_error_bg),
+            "msg_error_fg" | "messages.error.fg" => Some(&$theme.msg_error_fg),
+
+            "overlay_bg" => Some(&$theme.overlay_bg),
+            "overlay_border" => Some(&$theme.overlay_border),
+            "completion_bg" | "completion.even.bg" => Some(&$theme.completion_bg),
+            "completion_odd_bg" | "completion.odd.bg" => Some(&$theme.completion_odd_bg),
+            "completion_fg" | "completion.fg" => Some(&$theme.completion_fg),
+            "completion_desc_fg" | "completion.description.fg" => Some(&$theme.completion_desc_fg),
+            "completion_match_fg" | "completion.match.fg" => Some(&$theme.completion_match_fg),
+            "completion_category_bg" | "completion.category.bg" => Some(&$theme.completion_category_bg),
+            "completion_category_fg" | "completion.category.fg" => Some(&$theme.completion_category_fg),
+            "completion_selected_bg" | "completion.item.selected.bg" => Some(&$theme.completion_selected_bg),
+            "completion_selected_fg" | "completion.item.selected.fg" => Some(&$theme.completion_selected_fg),
+
+            "hint_bg" | "hints.bg" => Some(&$theme.hint_bg),
+            "hint_fg" | "hints.fg" => Some(&$theme.hint_fg),
+            "hint_border" | "hints.border" => Some(&$theme.hint_border),
+            "hint_match_fg" | "hints.match.fg" => Some(&$theme.hint_match_fg),
+
+            "prompt_bg" | "prompts.bg" => Some(&$theme.prompt_bg),
+            "prompt_fg" | "prompts.fg" => Some(&$theme.prompt_fg),
+            "prompt_border" | "prompts.border" => Some(&$theme.prompt_border),
+            "prompt_key_bg" | "prompts.key.bg" => Some(&$theme.prompt_key_bg),
+            "keyhint_suffix_fg" | "keyhint.suffix.fg" => Some(&$theme.keyhint_suffix_fg),
+
+            "caret_cursor" => Some(&$theme.caret_cursor),
+            "caret_selection" => Some(&$theme.caret_selection),
+            _ => None,
+        }
+    }};
+}
+
+/// Returns the resolved `0xRRGGBBAA` color in `theme` corresponding to a `colors.*` setting key.
+pub fn color_for_key(theme: &ResolvedTheme, key: &str) -> Option<u32> {
+    color_slot!(theme, key).copied()
+}
+
 fn apply_color_entry(theme: &mut ResolvedTheme, key: &str, color: u32) {
     let normalized = key.strip_prefix("colors.").unwrap_or(key);
     match normalized {
