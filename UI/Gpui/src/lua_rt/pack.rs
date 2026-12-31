@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Plugin manager, `plugins.toml`, `riptide-plugin.toml`, `rt-pack-lock.json`, and scoped `require`.
+//! Plugin manager, `plugins.toml`, `plugin.toml`, `fret-pack-lock.json`, and scoped `require`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,7 @@ use serde_json::Value as JsonValue;
 
 use crate::contract::{LuaEvent, Mode};
 
-use super::api::build_rt_table;
+use super::api::build_fret_table;
 use super::config_proxy::ConfigProxy;
 use super::sandbox::{PermissionStore, PluginPermissions, create_plugin_env};
 use super::state::{SharedState, expand_tilde, json_to_lua, lua_err, lua_to_json, parse_mode, parse_string_list};
@@ -31,20 +31,20 @@ pub struct LazyKeyTrigger {
     pub keys: String,
 }
 
-/// Plugin options passed via `opts` in `rt.pack.add` or `[plugin.opts]` in `plugins.toml`.
+/// Plugin options passed via `opts` in `fret.pack.add` or `[plugin.opts]` in `plugins.toml`.
 pub enum PluginOpts {
     LuaTable(RegistryKey),
     Json(JsonValue),
 }
 
-/// Normalized plugin specification from `rt.pack.add` or `plugins.toml`.
+/// Normalized plugin specification from `fret.pack.add` or `plugins.toml`.
 pub struct PluginSpec {
     pub src: Option<String>,
     pub dir: Option<PathBuf>,
     pub name: Option<String>,
     pub version: Option<String>,
     pub subdir: Option<String>,
-    pub riptide: Option<String>,
+    pub fret: Option<String>,
     pub trusted: bool,
     pub opts: Option<PluginOpts>,
     pub config: Option<RegistryKey>,
@@ -68,7 +68,7 @@ pub struct TomlPluginSpec {
     pub name: Option<String>,
     pub version: Option<String>,
     pub subdir: Option<String>,
-    pub riptide: Option<String>,
+    pub fret: Option<String>,
     #[serde(default)]
     pub trusted: bool,
     pub opts: Option<toml::Value>,
@@ -80,7 +80,7 @@ pub struct TomlPluginSpec {
     pub keys: Vec<String>,
 }
 
-/// One `[[option]]` declaration in `riptide-plugin.toml`.
+/// One `[[option]]` declaration in `plugin.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PluginOption {
     pub name: String,
@@ -90,13 +90,13 @@ pub struct PluginOption {
     pub description: String,
 }
 
-/// Parsed `riptide-plugin.toml` plugin manifest.
+/// Parsed `plugin.toml` plugin manifest.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PluginManifest {
     pub name: Option<String>,
     #[serde(default)]
     pub description: String,
-    pub riptide: Option<String>,
+    pub fret: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default)]
@@ -105,7 +105,7 @@ pub struct PluginManifest {
     pub option: Vec<PluginOption>,
 }
 
-/// Lockfile pinning git commits for installed plugins (`rt-pack-lock.json`).
+/// Lockfile pinning git commits for installed plugins (`fret-pack-lock.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PackLock {
     #[serde(default)]
@@ -171,7 +171,7 @@ struct RegisteredPlugin {
     source: String,
     effective_dir: PathBuf,
     trusted: bool,
-    riptide_override: Option<String>,
+    fret_override: Option<String>,
     manifest: PluginManifest,
     opts: Option<PluginOpts>,
     config: Option<RegistryKey>,
@@ -240,7 +240,7 @@ impl PluginManager {
             base_dir
         };
 
-        let manifest_path = effective_dir.join("riptide-plugin.toml");
+        let manifest_path = effective_dir.join("plugin.toml");
         let manifest = if manifest_path.is_file() {
             let raw = fs::read_to_string(&manifest_path)?;
             parse_plugin_manifest(&raw)?
@@ -273,7 +273,7 @@ impl PluginManager {
             source,
             effective_dir,
             trusted: spec.trusted,
-            riptide_override: spec.riptide,
+            fret_override: spec.fret,
             manifest,
             opts: spec.opts,
             config: spec.config,
@@ -482,7 +482,7 @@ pub fn parse_plugins_toml(content: &str) -> anyhow::Result<PluginsToml> {
     Ok(toml::from_str(content)?)
 }
 
-/// Parses `riptide-plugin.toml` contents into a [`PluginManifest`] struct.
+/// Parses `plugin.toml` contents into a [`PluginManifest`] struct.
 pub fn parse_plugin_manifest(content: &str) -> anyhow::Result<PluginManifest> {
     Ok(toml::from_str(content)?)
 }
@@ -513,7 +513,7 @@ pub fn toml_plugin_to_spec(entry: TomlPluginSpec) -> anyhow::Result<PluginSpec> 
         name: entry.name,
         version: entry.version,
         subdir: entry.subdir,
-        riptide: entry.riptide,
+        fret: entry.fret,
         trusted: entry.trusted,
         opts,
         config: None,
@@ -531,7 +531,7 @@ pub fn parse_lua_pack_specs(lua: &Lua, value: Value) -> mlua::Result<Vec<PluginS
             name: None,
             version: None,
             subdir: None,
-            riptide: None,
+            fret: None,
             trusted: false,
             opts: None,
             config: None,
@@ -551,7 +551,7 @@ pub fn parse_lua_pack_specs(lua: &Lua, value: Value) -> mlua::Result<Vec<PluginS
             }
         }
         other => Err(lua_err(format!(
-            "rt.pack.add expects a URL string, spec table, or list of specs, got '{}'",
+            "fret.pack.add expects a URL string, spec table, or list of specs, got '{}'",
             other.type_name()
         ))),
     }
@@ -581,7 +581,7 @@ fn parse_single_lua_spec(lua: &Lua, value: Value) -> mlua::Result<PluginSpec> {
             name: None,
             version: None,
             subdir: None,
-            riptide: None,
+            fret: None,
             trusted: false,
             opts: None,
             config: None,
@@ -596,7 +596,7 @@ fn parse_single_lua_spec(lua: &Lua, value: Value) -> mlua::Result<PluginSpec> {
             let name: Option<String> = table.raw_get("name")?;
             let version: Option<String> = table.raw_get("version")?;
             let subdir: Option<String> = table.raw_get("subdir")?;
-            let riptide: Option<String> = table.raw_get("riptide")?;
+            let fret: Option<String> = table.raw_get("fret")?;
             let trusted: bool = table.raw_get::<Option<bool>>("trusted")?.unwrap_or(false);
 
             let opts = match table.raw_get::<Value>("opts")? {
@@ -637,7 +637,7 @@ fn parse_single_lua_spec(lua: &Lua, value: Value) -> mlua::Result<PluginSpec> {
                 name,
                 version,
                 subdir,
-                riptide,
+                fret,
                 trusted,
                 opts,
                 config,
@@ -710,7 +710,7 @@ fn parse_version_tuple(version: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-pub fn satisfies_riptide_version(current: &str, requirement: &str) -> bool {
+pub fn satisfies_fret_version(current: &str, requirement: &str) -> bool {
     let Some(cur) = parse_version_tuple(current) else {
         return true;
     };
@@ -757,10 +757,10 @@ fn ensure_plugin_env(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin_name: &s
         return Ok(env);
     }
 
-    let rt_table = build_rt_table(lua, Rc::clone(&state), Some(plugin_name.to_owned()))?;
+    let fret_table = build_fret_table(lua, Rc::clone(&state), Some(plugin_name.to_owned()))?;
     let c_proxy = ConfigProxy::root(Rc::clone(&state), Some(plugin_name.to_owned()));
     let require_fn = build_plugin_require(lua, Rc::clone(&state), plugin_name.to_owned())?;
-    let env = create_plugin_env(lua, plugin_name, rt_table, c_proxy, require_fn, trusted)?;
+    let env = create_plugin_env(lua, plugin_name, fret_table, c_proxy, require_fn, trusted)?;
     let env_key = lua.create_registry_value(env.clone())?;
     state
         .borrow_mut()
@@ -833,7 +833,7 @@ pub fn load_plugins_with_deps(lua: &Lua, state: Rc<RefCell<SharedState>>, target
 }
 
 fn load_single_plugin(lua: &Lua, state: Rc<RefCell<SharedState>>, name: &str) -> anyhow::Result<()> {
-    let (already_loaded, effective_dir, req_version, riptide_override, current_version, current_commit) = {
+    let (already_loaded, effective_dir, req_version, fret_override, current_version, current_commit) = {
         let st = state.borrow();
         let Some(plugin) = st.plugins.plugins.get(name) else {
             return Ok(());
@@ -841,10 +841,10 @@ fn load_single_plugin(lua: &Lua, state: Rc<RefCell<SharedState>>, name: &str) ->
         (
             plugin.status == PluginStatus::Loaded,
             plugin.effective_dir.clone(),
-            plugin.manifest.riptide.clone(),
-            plugin.riptide_override.clone(),
+            plugin.manifest.fret.clone(),
+            plugin.fret_override.clone(),
             st.config.version.clone(),
-            st.config.riptide_commit.clone(),
+            st.config.fret_commit.clone(),
         )
     };
     if already_loaded {
@@ -852,9 +852,9 @@ fn load_single_plugin(lua: &Lua, state: Rc<RefCell<SharedState>>, name: &str) ->
     }
 
     if let Some(requirement) = req_version {
-        let overridden = riptide_override.is_some() && riptide_override == current_commit;
-        if !overridden && !satisfies_riptide_version(&current_version, &requirement) {
-            let msg = format!("plugin '{name}' requires riptide '{requirement}', running '{current_version}'");
+        let overridden = fret_override.is_some() && fret_override == current_commit;
+        if !overridden && !satisfies_fret_version(&current_version, &requirement) {
+            let msg = format!("plugin '{name}' requires fret '{requirement}', running '{current_version}'");
             if let Some(plugin) = state.borrow_mut().plugins.plugins.get_mut(name) {
                 plugin.status = PluginStatus::Error(msg.clone());
             }

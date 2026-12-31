@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 
-use crate::modal::key::RiptideKey;
+use crate::modal::key::FretKey;
 
 /// Maximum nested macro replay depth before aborting to prevent infinite recursion.
 pub const MAX_MACRO_RECURSION_DEPTH: usize = 8;
@@ -198,8 +198,8 @@ impl Error for MacroError {}
 /// Tracks keyboard macro recording, named registers, `@@` last macro, and replay recursion guard.
 #[derive(Clone, Debug, Default)]
 pub struct Macros {
-    registers: BTreeMap<char, Vec<RiptideKey>>,
-    recording: Option<(char, Vec<RiptideKey>)>,
+    registers: BTreeMap<char, Vec<FretKey>>,
+    recording: Option<(char, Vec<FretKey>)>,
     last_executed: Option<char>,
     replay_depth: usize,
 }
@@ -221,7 +221,7 @@ impl Macros {
         Ok(())
     }
 
-    pub fn stop_recording(&mut self) -> Option<(char, Vec<RiptideKey>)> {
+    pub fn stop_recording(&mut self) -> Option<(char, Vec<FretKey>)> {
         let (reg, keys) = self.recording.take()?;
         self.registers.insert(reg, keys.clone());
         Some((reg, keys))
@@ -235,13 +235,13 @@ impl Macros {
         self.recording.as_ref().map(|(reg, _)| *reg)
     }
 
-    pub fn record_key(&mut self, key: RiptideKey) {
+    pub fn record_key(&mut self, key: FretKey) {
         if let Some((_, buffer)) = &mut self.recording {
             buffer.push(key);
         }
     }
 
-    pub fn get(&self, reg: char) -> Option<&[RiptideKey]> {
+    pub fn get(&self, reg: char) -> Option<&[FretKey]> {
         self.registers.get(&reg).map(Vec::as_slice)
     }
 
@@ -254,7 +254,7 @@ impl Macros {
     }
 
     /// Resolves `reg` (including `'@'` for the last executed macro) and enters a recursion-guarded replay frame.
-    pub fn begin_replay(&mut self, reg: char) -> Result<(char, Vec<RiptideKey>), MacroError> {
+    pub fn begin_replay(&mut self, reg: char) -> Result<(char, Vec<FretKey>), MacroError> {
         if self.replay_depth >= MAX_MACRO_RECURSION_DEPTH {
             return Err(MacroError::RecursionLimitExceeded {
                 max: MAX_MACRO_RECURSION_DEPTH,
@@ -352,8 +352,8 @@ mod tests {
         macros.start_recording('a').unwrap();
         assert!(macros.is_recording());
         assert_eq!(macros.recording_register(), Some('a'));
-        macros.record_key(RiptideKey::from_char('j'));
-        macros.record_key(RiptideKey::from_char('k'));
+        macros.record_key(FretKey::from_char('j'));
+        macros.record_key(FretKey::from_char('k'));
         let (reg, keys) = macros.stop_recording().unwrap();
         assert_eq!(reg, 'a');
         assert_eq!(keys.len(), 2);

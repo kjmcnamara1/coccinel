@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Pure, GPUI-window-independent modal input state machine driving all 12 Riptide modes.
+//! Pure, GPUI-window-independent modal input state machine driving all 12 Fret modes.
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use crate::contract::{ConfigAccess, KeyhintEntry, Mode};
 pub use crate::modal::commands::CaretCommand;
 use crate::modal::commands::{BrowserCommand, CommandParseError, CommandRegistry};
 use crate::modal::completions::CommandHistory;
-use crate::modal::key::{KeyCode, RiptideKey, format_key_sequence, from_gpui_keystroke, remap_key};
+use crate::modal::key::{KeyCode, FretKey, format_key_sequence, from_gpui_keystroke, remap_key};
 use crate::modal::keymap::{Keymap, LookupResult};
 use crate::modal::marks_macros::{MacroError, Macros, Marks};
 use crate::modal::search::SearchState;
@@ -78,7 +78,7 @@ pub struct ModalEngine {
     macros: Macros,
     search: SearchState,
     command_history: CommandHistory,
-    pending_keys: Vec<RiptideKey>,
+    pending_keys: Vec<FretKey>,
     pending_since: Option<Instant>,
     count: Option<u32>,
     pending_command_count: Option<u32>,
@@ -121,7 +121,7 @@ impl ModalEngine {
         }
     }
 
-    pub fn handle_key(&mut self, key: RiptideKey, url: &str, config: &dyn ConfigAccess) -> ModalOutcome {
+    pub fn handle_key(&mut self, key: FretKey, url: &str, config: &dyn ConfigAccess) -> ModalOutcome {
         self.handle_key_at(key, url, config, Instant::now())
     }
 
@@ -144,7 +144,7 @@ impl ModalEngine {
 
     pub fn handle_key_at(
         &mut self,
-        raw_key: RiptideKey,
+        raw_key: FretKey,
         url: &str,
         config: &dyn ConfigAccess,
         now: Instant,
@@ -157,7 +157,7 @@ impl ModalEngine {
             && self.macros.is_recording()
             && self.macros.replay_depth() == 0
             && self.pending_keys.is_empty()
-            && key == RiptideKey::from_char('q')
+            && key == FretKey::from_char('q')
             && let Some((reg, _)) = self.macros.stop_recording()
         {
             return ModalOutcome::MacroStop(reg);
@@ -191,7 +191,7 @@ impl ModalEngine {
             .unwrap_or(true)
     }
 
-    fn try_accumulate_count(&mut self, key: &RiptideKey, url: &str, config: &dyn ConfigAccess) -> bool {
+    fn try_accumulate_count(&mut self, key: &FretKey, url: &str, config: &dyn ConfigAccess) -> bool {
         if !self.pending_keys.is_empty() || !Self::match_counts_enabled(config, url) {
             return false;
         }
@@ -207,7 +207,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_normal(&mut self, key: RiptideKey, url: &str, config: &dyn ConfigAccess, now: Instant) -> ModalOutcome {
+    fn handle_normal(&mut self, key: FretKey, url: &str, config: &dyn ConfigAccess, now: Instant) -> ModalOutcome {
         if self.try_accumulate_count(&key, url, config) {
             self.pending_since = Some(now);
             return ModalOutcome::Pending;
@@ -242,7 +242,7 @@ impl ModalEngine {
                     "all" => ModalOutcome::ForwardToPage,
                     "none" => ModalOutcome::Swallow,
                     _ => {
-                        // Riptide `auto`: forward everything except plain letters and digits.
+                        // Fret `auto`: forward everything except plain letters and digits.
                         if key.is_special_or_modified() || !key.as_text_char().is_some_and(char::is_alphanumeric) {
                             ModalOutcome::ForwardToPage
                         } else {
@@ -254,7 +254,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_insert(&mut self, key: RiptideKey, url: &str, config: &dyn ConfigAccess, now: Instant) -> ModalOutcome {
+    fn handle_insert(&mut self, key: FretKey, url: &str, config: &dyn ConfigAccess, now: Instant) -> ModalOutcome {
         self.pending_keys.push(key);
         match self.keymap.lookup(Mode::Insert, &self.pending_keys, url) {
             LookupResult::Prefix => {
@@ -274,7 +274,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_passthrough(&mut self, key: RiptideKey, url: &str, config: &dyn ConfigAccess) -> ModalOutcome {
+    fn handle_passthrough(&mut self, key: FretKey, url: &str, config: &dyn ConfigAccess) -> ModalOutcome {
         match self.keymap.lookup(Mode::Passthrough, &[key], url) {
             LookupResult::Exact(binding) => {
                 let command_str = binding.command.clone();
@@ -284,7 +284,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_caret(&mut self, key: RiptideKey, url: &str, config: &dyn ConfigAccess, now: Instant) -> ModalOutcome {
+    fn handle_caret(&mut self, key: FretKey, url: &str, config: &dyn ConfigAccess, now: Instant) -> ModalOutcome {
         if self.try_accumulate_count(&key, url, config) {
             self.pending_since = Some(now);
             return ModalOutcome::Pending;
@@ -310,7 +310,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_command(&mut self, key: RiptideKey, url: &str, config: &dyn ConfigAccess) -> ModalOutcome {
+    fn handle_command(&mut self, key: FretKey, url: &str, config: &dyn ConfigAccess) -> ModalOutcome {
         if let LookupResult::Exact(binding) = self.keymap.lookup(Mode::Command, std::slice::from_ref(&key), url) {
             let bound_command = binding.command.clone();
             match bound_command.as_str() {
@@ -469,7 +469,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_hint(&mut self, key: RiptideKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
+    fn handle_hint(&mut self, key: FretKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
         if let LookupResult::Exact(binding) = self.keymap.lookup(Mode::Hint, std::slice::from_ref(&key), url) {
             return match binding.command.as_str() {
                 "mode-leave" => self.transition_to(Mode::Normal),
@@ -487,7 +487,7 @@ impl ModalEngine {
 
     fn handle_prompt(
         &mut self,
-        key: RiptideKey,
+        key: FretKey,
         url: &str,
         _config: &dyn ConfigAccess,
         is_yesno: bool,
@@ -531,7 +531,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_set_mark(&mut self, key: RiptideKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
+    fn handle_set_mark(&mut self, key: FretKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
         if let LookupResult::Exact(binding) = self.keymap.lookup(Mode::SetMark, std::slice::from_ref(&key), url)
             && binding.command == "mode-leave"
         {
@@ -549,7 +549,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_jump_mark(&mut self, key: RiptideKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
+    fn handle_jump_mark(&mut self, key: FretKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
         if let LookupResult::Exact(binding) = self.keymap.lookup(Mode::JumpMark, std::slice::from_ref(&key), url)
             && binding.command == "mode-leave"
         {
@@ -567,7 +567,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_record_macro(&mut self, key: RiptideKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
+    fn handle_record_macro(&mut self, key: FretKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
         if let LookupResult::Exact(binding) = self.keymap.lookup(Mode::RecordMacro, std::slice::from_ref(&key), url)
             && binding.command == "mode-leave"
         {
@@ -585,7 +585,7 @@ impl ModalEngine {
         }
     }
 
-    fn handle_run_macro(&mut self, key: RiptideKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
+    fn handle_run_macro(&mut self, key: FretKey, url: &str, _config: &dyn ConfigAccess) -> ModalOutcome {
         let count = self.count.take().unwrap_or(1);
         if let LookupResult::Exact(binding) = self.keymap.lookup(Mode::RunMacro, std::slice::from_ref(&key), url)
             && binding.command == "mode-leave"
@@ -964,7 +964,7 @@ mod tests {
         }
     }
 
-    fn key(spec: &str) -> RiptideKey {
+    fn key(spec: &str) -> FretKey {
         parse_key(spec).unwrap()
     }
 

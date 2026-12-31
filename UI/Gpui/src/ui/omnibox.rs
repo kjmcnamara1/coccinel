@@ -154,7 +154,7 @@ impl Shell {
 
     pub(super) fn history_entries_for_completion(&self, limit: usize) -> Vec<crate::modal::HistoryEntry> {
         let (relative_dates, timestamp_format) = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             (
                 app.config.get_bool("completion.web_history.relative_dates"),
                 app.config.get_str("completion.timestamp_format").to_owned(),

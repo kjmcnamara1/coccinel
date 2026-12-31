@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Coverage of the Riptide `rt.*` Lua API, plugin system and permission sandbox.
+//! Coverage of the Fret `fret.*` Lua API, plugin system and permission sandbox.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,7 +17,7 @@ use crate::contract::{
     FloatPosition, LuaAction, LuaEvent, LuaHostSnapshot, MessageLevel, Mode, OpenTarget, PanelSide, SettingValue,
 };
 
-use super::pack::satisfies_riptide_version;
+use super::pack::satisfies_fret_version;
 use super::spawn::split_command_line;
 use super::{
     LuaRuntime, LuaRuntimeConfig, PackLock, PluginPermissions, PluginStatus, generate_lua_types, parse_plugin_manifest,
@@ -33,7 +33,7 @@ struct Tmp {
 impl Tmp {
     fn new(label: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("fret_riptide_{label}_{}_{id}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("fret_fret_{label}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(path.join("config")).unwrap();
         fs::create_dir_all(path.join("data")).unwrap();
@@ -61,7 +61,7 @@ impl Tmp {
         let dir = self.path.join("plugins-src").join(name);
         fs::create_dir_all(&dir).unwrap();
         if let Some(m) = manifest {
-            fs::write(dir.join("riptide-plugin.toml"), m).unwrap();
+            fs::write(dir.join("plugin.toml"), m).unwrap();
         }
         for (rel, body) in files {
             let p = dir.join(rel);
@@ -119,7 +119,7 @@ fn snapshot(url: &str) -> LuaHostSnapshot {
 fn add_and_load(rt: &mut LuaRuntime, dir: &Path, name: &str) -> anyhow::Result<Vec<LuaAction>> {
     eval(
         rt,
-        &format!("rt.pack.add({{ dir = {}, name = {name:?} }})", lua_path(dir)),
+        &format!("fret.pack.add({{ dir = {}, name = {name:?} }})", lua_path(dir)),
     );
     rt.load_eager_plugins()
 }
@@ -144,10 +144,10 @@ fn rt_set_without_pattern_updates_cache_and_with_pattern_does_not() {
     let actions = eval(
         &mut rt,
         r#"
-        rt.set("zoom.default", 90, "*.example.com")
-        assert(rt.get("zoom.default") == 100)
-        rt.set("zoom.default", 110)
-        assert(rt.get("zoom.default") == 110)
+        fret.set("zoom.default", 90, "*.example.com")
+        assert(fret.get("zoom.default") == 100)
+        fret.set("zoom.default", 110)
+        assert(fret.get("zoom.default") == 110)
         "#,
     );
     assert_eq!(
@@ -171,7 +171,7 @@ fn rt_set_without_pattern_updates_cache_and_with_pattern_does_not() {
 fn rt_get_unknown_setting_returns_nil() {
     let tmp = Tmp::new("get_nil");
     let mut rt = tmp.runtime();
-    eval(&mut rt, r#"assert(rt.get("no.such.setting") == nil)"#);
+    eval(&mut rt, r#"assert(fret.get("no.such.setting") == nil)"#);
 }
 
 #[test]
@@ -181,15 +181,15 @@ fn rt_set_converts_every_lua_value_type() {
     let actions = eval(
         &mut rt,
         r#"
-        rt.set("a.bool", true)
-        rt.set("a.int", 7)
-        rt.set("a.whole_float", 2.0)
-        rt.set("a.float", 1.5)
-        rt.set("a.string", "x")
-        rt.set("a.list", { "one", "two" })
-        rt.set("a.empty_list", {})
-        rt.set("url.searchengines", {})
-        rt.set("a.map", { k = "v", n = 3 })
+        fret.set("a.bool", true)
+        fret.set("a.int", 7)
+        fret.set("a.whole_float", 2.0)
+        fret.set("a.float", 1.5)
+        fret.set("a.string", "x")
+        fret.set("a.list", { "one", "two" })
+        fret.set("a.empty_list", {})
+        fret.set("url.searchengines", {})
+        fret.set("a.map", { k = "v", n = 3 })
         "#,
     );
     let values: Vec<SettingValue> = actions
@@ -222,9 +222,9 @@ fn rt_set_converts_every_lua_value_type() {
 fn rt_set_rejects_unsupported_values() {
     let tmp = Tmp::new("set_bad");
     let mut rt = tmp.runtime();
-    let err = eval_err(&mut rt, r#"rt.set("a.b", function() end)"#);
+    let err = eval_err(&mut rt, r#"fret.set("a.b", function() end)"#);
     assert!(err.contains("unsupported Lua value type"), "{err}");
-    let err = eval_err(&mut rt, r#"rt.set("a.b", { {} })"#);
+    let err = eval_err(&mut rt, r#"fret.set("a.b", { {} })"#);
     assert!(err.contains("expected scalar value"), "{err}");
 }
 
@@ -234,7 +234,7 @@ fn rt_theme_defines_palette_and_optional_colors() {
     let mut rt = tmp.runtime();
     let actions = eval(
         &mut rt,
-        r##"rt.theme("my-theme_2", { palette = { base = "#000000" } })"##,
+        r##"fret.theme("my-theme_2", { palette = { base = "#000000" } })"##,
     );
     match &actions[..] {
         [LuaAction::DefineTheme { name, spec }] => {
@@ -244,8 +244,8 @@ fn rt_theme_defines_palette_and_optional_colors() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(eval_err(&mut rt, r#"rt.theme("bad name", { palette = {} })"#).contains("invalid theme name"));
-    assert!(eval_err(&mut rt, r#"rt.theme("t", { palette = {}, colors = "x" })"#).contains("colors"));
+    assert!(eval_err(&mut rt, r#"fret.theme("bad name", { palette = {} })"#).contains("invalid theme name"));
+    assert!(eval_err(&mut rt, r#"fret.theme("t", { palette = {}, colors = "x" })"#).contains("colors"));
 }
 
 #[test]
@@ -258,10 +258,10 @@ fn rt_exposes_platform_version_and_directories() {
         &mut rt,
         &format!(
             r#"
-            assert(rt.version == "1.2.3")
-            assert(rt.config_dir == {})
-            assert(rt.data_dir == {})
-            assert(rt.platform == "linux" or rt.platform == "macos" or rt.platform == "windows")
+            assert(fret.version == "1.2.3")
+            assert(fret.config_dir == {})
+            assert(fret.data_dir == {})
+            assert(fret.platform == "linux" or fret.platform == "macos" or fret.platform == "windows")
             "#,
             lua_path(&tmp.config_dir()),
             lua_path(&tmp.data_dir())
@@ -270,17 +270,23 @@ fn rt_exposes_platform_version_and_directories() {
 }
 
 #[test]
-fn hb_alias_is_rt_in_config_and_in_plugins() {
-    let tmp = Tmp::new("hb");
+fn fret_global_replaces_rt_and_hb_in_config_and_in_plugins() {
+    let tmp = Tmp::new("fret_global");
     let mut rt = tmp.runtime();
-    eval(&mut rt, "assert(hb == rt); assert(hb.set == rt.set)");
-    let dir = tmp.plugin(
-        "hbplug",
-        None,
-        &[("plugin/init.lua", r#"assert(hb == rt); hb.notify("hb ok")"#)],
+    eval(
+        &mut rt,
+        "assert(hb == nil and rt == nil and fret ~= nil and type(fret.set) == 'function')",
     );
-    let actions = add_and_load(&mut rt, &dir, "hbplug").unwrap();
-    assert_eq!(notes(&actions), vec!["hb ok"]);
+    let dir = tmp.plugin(
+        "fretplug",
+        None,
+        &[(
+            "plugin/init.lua",
+            r#"assert(hb == nil and rt == nil and fret ~= nil); fret.notify("fret ok")"#,
+        )],
+    );
+    let actions = add_and_load(&mut rt, &dir, "fretplug").unwrap();
+    assert_eq!(notes(&actions), vec!["fret ok"]);
 }
 
 // --- Config proxy (`c.*`) -------------------------------------------------------------------------
@@ -293,8 +299,8 @@ fn config_proxy_assignment_equals_rt_set() {
         &mut rt,
         r#"
         c.hints.chars = "asdf"
-        rt.set("hints.chars", "asdf")
-        assert(rt.get("hints.chars") == "asdf")
+        fret.set("hints.chars", "asdf")
+        assert(fret.get("hints.chars") == "asdf")
         assert(c.hints.chars == "asdf")
         "#,
     );
@@ -340,7 +346,7 @@ fn config_proxy_reads_values_seeded_by_host() {
         r#"
         assert(c.tabs.show == false)
         assert(c.statusbar.widgets[1] == "url")
-        assert(rt.get("statusbar.widgets")[1] == "url")
+        assert(fret.get("statusbar.widgets")[1] == "url")
         "#,
     );
 }
@@ -354,9 +360,9 @@ fn rt_bind_string_command_defaults_to_normal_and_accepts_mode() {
     let actions = eval(
         &mut rt,
         r#"
-        assert(rt.bind("J", "tab-next") == "tab-next")
-        rt.bind("<Ctrl-e>", "edit", "insert")
-        rt.unbind("<Ctrl-e>", "insert")
+        assert(fret.bind("J", "tab-next") == "tab-next")
+        fret.bind("<Ctrl-e>", "edit", "insert")
+        fret.unbind("<Ctrl-e>", "insert")
         "#,
     );
     assert_eq!(
@@ -388,13 +394,13 @@ fn rt_bind_string_command_defaults_to_normal_and_accepts_mode() {
 fn rt_bind_rejects_unknown_mode_and_bad_rhs() {
     let tmp = Tmp::new("bind_bad");
     let mut rt = tmp.runtime();
-    assert!(eval_err(&mut rt, r#"rt.bind("x", "cmd", "nope")"#).contains("unknown mode"));
-    assert!(eval_err(&mut rt, r#"rt.bind("x", 42)"#).contains("binding rhs"));
-    assert!(eval_err(&mut rt, r#"rt.unbind("x", "nope")"#).contains("unknown mode"));
+    assert!(eval_err(&mut rt, r#"fret.bind("x", "cmd", "nope")"#).contains("unknown mode"));
+    assert!(eval_err(&mut rt, r#"fret.bind("x", 42)"#).contains("binding rhs"));
+    assert!(eval_err(&mut rt, r#"fret.unbind("x", "nope")"#).contains("unknown mode"));
 }
 
 #[test]
-fn keymap_set_accepts_every_riptide_mode_name() {
+fn keymap_set_accepts_every_fret_mode_name() {
     let tmp = Tmp::new("modes");
     let mut rt = tmp.runtime();
     let names = [
@@ -412,7 +418,7 @@ fn keymap_set_accepts_every_riptide_mode_name() {
         "caret",
     ];
     let list = names.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", ");
-    let actions = eval(&mut rt, &format!(r#"rt.keymap.set({{ {list} }}, "<F2>", "reload")"#));
+    let actions = eval(&mut rt, &format!(r#"fret.keymap.set({{ {list} }}, "<F2>", "reload")"#));
     let modes: Vec<Mode> = actions
         .iter()
         .map(|a| match a {
@@ -433,7 +439,7 @@ fn keymap_set_accepts_every_riptide_mode_name() {
 fn keymap_del_single_mode_string() {
     let tmp = Tmp::new("keymap_del");
     let mut rt = tmp.runtime();
-    let actions = eval(&mut rt, r#"rt.keymap.del("caret", "v")"#);
+    let actions = eval(&mut rt, r#"fret.keymap.del("caret", "v")"#);
     assert_eq!(
         actions,
         vec![LuaAction::UnbindKey {
@@ -453,7 +459,7 @@ fn invoke_lua_call_unknown_id_and_callback_error_are_reported() {
             .to_string()
             .contains("unknown lua-call")
     );
-    let actions = eval(&mut rt, r#"rt.bind("x", function() error("boom") end)"#);
+    let actions = eval(&mut rt, r#"fret.bind("x", function() error("boom") end)"#);
     let id = match &actions[..] {
         [LuaAction::BindKey { command, .. }] => command.strip_prefix("lua-call ").unwrap().parse::<u64>().unwrap(),
         other => panic!("unexpected {other:?}"),
@@ -471,9 +477,9 @@ fn invoke_lua_call_unknown_id_and_callback_error_are_reported() {
 fn rt_command_validates_name_and_options() {
     let tmp = Tmp::new("cmd_bad");
     let mut rt = tmp.runtime();
-    assert!(eval_err(&mut rt, r#"rt.command("bad name", function() end)"#).contains("invalid command name"));
-    assert!(eval_err(&mut rt, r#"rt.command("", function() end)"#).contains("invalid command name"));
-    assert!(eval_err(&mut rt, r#"rt.command("ok", function() end, 5)"#).contains("command opts must be"));
+    assert!(eval_err(&mut rt, r#"fret.command("bad name", function() end)"#).contains("invalid command name"));
+    assert!(eval_err(&mut rt, r#"fret.command("", function() end)"#).contains("invalid command name"));
+    assert!(eval_err(&mut rt, r#"fret.command("ok", function() end, 5)"#).contains("command opts must be"));
 }
 
 #[test]
@@ -483,8 +489,8 @@ fn rt_command_desc_table_without_complete_and_reregister_replaces() {
     eval(
         &mut rt,
         r#"
-        rt.command("say", function(a) rt.notify("v1 " .. a) end, { desc = "First" })
-        rt.command("say", function(a) rt.notify("v2 " .. a) end, { desc = "Second" })
+        fret.command("say", function(a) fret.notify("v1 " .. a) end, { desc = "First" })
+        fret.command("say", function(a) fret.notify("v2 " .. a) end, { desc = "Second" })
         "#,
     );
     assert_eq!(rt.list_commands(), vec![("say".to_owned(), "Second".to_owned())]);
@@ -508,10 +514,10 @@ fn commands_unknown_names_and_handler_errors() {
     eval(
         &mut rt,
         r#"
-        rt.command("fails", function() error("handler broke") end, {
+        fret.command("fails", function() error("handler broke") end, {
             complete = function() error("complete broke") end,
         })
-        rt.command("odd", function() end, { complete = function() return "not a table" end })
+        fret.command("odd", function() end, { complete = function() return "not a table" end })
         "#,
     );
     let err = rt.invoke_command("fails", "").unwrap_err().to_string();
@@ -534,15 +540,15 @@ fn rt_run_and_rt_open_targets_and_notify_levels() {
     let actions = eval(
         &mut rt,
         r#"
-        rt.run("tab-close")
-        rt.open("https://a.test")
-        rt.open("https://a.test", "window")
-        rt.open("https://a.test", "private")
-        rt.open("https://a.test", "tab_bg")
-        rt.message("m")
-        rt.notify("w", "warn")
-        rt.notify("e", "error")
-        rt.notify("e2", "err")
+        fret.run("tab-close")
+        fret.open("https://a.test")
+        fret.open("https://a.test", "window")
+        fret.open("https://a.test", "private")
+        fret.open("https://a.test", "tab_bg")
+        fret.message("m")
+        fret.notify("w", "warn")
+        fret.notify("e", "error")
+        fret.notify("e2", "err")
         "#,
     );
     assert_eq!(
@@ -583,21 +589,21 @@ fn rt_run_and_rt_open_targets_and_notify_levels() {
             },
         ]
     );
-    assert!(eval_err(&mut rt, r#"rt.open("x", "sideways")"#).contains("invalid open target"));
-    assert!(eval_err(&mut rt, r#"rt.notify("x", "loud")"#).contains("invalid message level"));
+    assert!(eval_err(&mut rt, r#"fret.open("x", "sideways")"#).contains("invalid open target"));
+    assert!(eval_err(&mut rt, r#"fret.notify("x", "loud")"#).contains("invalid message level"));
 }
 
 // --- Events ---------------------------------------------------------------------------------------
 
 #[test]
-fn rt_on_accepts_every_riptide_event_and_passes_payload() {
+fn rt_on_accepts_every_fret_event_and_passes_payload() {
     let tmp = Tmp::new("all_events");
     let mut rt = tmp.runtime();
     for event in LuaEvent::ALL {
         let name = event.as_str();
         eval(
             &mut rt,
-            &format!(r#"rt.on({name:?}, function(e) rt.notify({name:?} .. ":" .. tostring(e.extra)) end)"#),
+            &format!(r#"fret.on({name:?}, function(e) fret.notify({name:?} .. ":" .. tostring(e.extra)) end)"#),
         );
     }
     for event in LuaEvent::ALL {
@@ -608,7 +614,7 @@ fn rt_on_accepts_every_riptide_event_and_passes_payload() {
 }
 
 #[test]
-fn event_names_match_riptide_list() {
+fn event_names_match_fret_list() {
     let names: Vec<&str> = LuaEvent::ALL.iter().map(|e| e.as_str()).collect();
     assert_eq!(
         names,
@@ -651,10 +657,10 @@ fn event_names_match_riptide_list() {
 fn rt_on_rejects_unknown_event_and_bad_arguments() {
     let tmp = Tmp::new("on_bad");
     let mut rt = tmp.runtime();
-    assert!(eval_err(&mut rt, r#"rt.on("no_such_event", function() end)"#).contains("unknown event"));
-    assert!(eval_err(&mut rt, r#"rt.on("startup", 5)"#).contains("rt.on expects"));
-    assert!(eval_err(&mut rt, r#"rt.on("startup", { once = true })"#).contains("missing callback"));
-    assert!(eval_err(&mut rt, r#"rt.off(true)"#).contains("rt.off expects"));
+    assert!(eval_err(&mut rt, r#"fret.on("no_such_event", function() end)"#).contains("unknown event"));
+    assert!(eval_err(&mut rt, r#"fret.on("startup", 5)"#).contains("fret.on expects"));
+    assert!(eval_err(&mut rt, r#"fret.on("startup", { once = true })"#).contains("missing callback"));
+    assert!(eval_err(&mut rt, r#"fret.off(true)"#).contains("fret.off expects"));
 }
 
 #[test]
@@ -664,13 +670,13 @@ fn event_payload_fields_reach_handlers() {
     eval(
         &mut rt,
         r#"
-        rt.on("title_changed", function(e) rt.notify(e.url .. "|" .. e.title) end)
-        rt.on("tab_moved", function(e) rt.notify(e.from .. "->" .. e.to) end)
-        rt.on("mode_changed", function(e) rt.notify(e.from .. "->" .. e.to) end)
-        rt.on("setting_changed", function(e) rt.notify(e.name .. "=" .. e.value) end)
-        rt.on("permission_answered", function(e) rt.notify(e.site .. ":" .. e.answer .. ":" .. e.remembered) end)
-        rt.on("download_finished", function(e) rt.notify(e.path .. ":" .. e.state) end)
-        rt.on("page_error", function(e) rt.notify(e.error) end)
+        fret.on("title_changed", function(e) fret.notify(e.url .. "|" .. e.title) end)
+        fret.on("tab_moved", function(e) fret.notify(e.from .. "->" .. e.to) end)
+        fret.on("mode_changed", function(e) fret.notify(e.from .. "->" .. e.to) end)
+        fret.on("setting_changed", function(e) fret.notify(e.name .. "=" .. e.value) end)
+        fret.on("permission_answered", function(e) fret.notify(e.site .. ":" .. e.answer .. ":" .. e.remembered) end)
+        fret.on("download_finished", function(e) fret.notify(e.path .. ":" .. e.state) end)
+        fret.on("page_error", function(e) fret.notify(e.error) end)
         "#,
     );
     let cases = [
@@ -719,7 +725,7 @@ fn only_command_before_key_and_fileselect_are_cancellable() {
     for event in LuaEvent::ALL {
         eval(
             &mut rt,
-            &format!(r#"rt.on({:?}, function() return true end)"#, event.as_str()),
+            &format!(r#"fret.on({:?}, function() return true end)"#, event.as_str()),
         );
     }
     for event in LuaEvent::ALL {
@@ -736,9 +742,9 @@ fn veto_stops_later_hooks_and_non_true_return_does_not_veto() {
     eval(
         &mut rt,
         r#"
-        rt.on("key", function(e) rt.notify("first " .. e.keys) return 1 end)
-        rt.on("key", function(e) if e.keys == "x" then return true end end)
-        rt.on("key", function() rt.notify("third") end)
+        fret.on("key", function(e) fret.notify("first " .. e.keys) return 1 end)
+        fret.on("key", function(e) if e.keys == "x" then return true end end)
+        fret.on("key", function() fret.notify("third") end)
         "#,
     );
     let (cancelled, actions) = rt.emit_event(LuaEvent::Key, fields(&[("keys", "x"), ("mode", "normal")]));
@@ -756,8 +762,8 @@ fn fileselect_hook_takes_the_field_and_answers_later() {
     eval(
         &mut rt,
         r#"
-        rt.on("fileselect", function(e)
-            rt.answer_fileselect(e.id, { e.dir .. "/a.txt" })
+        fret.on("fileselect", function(e)
+            fret.answer_fileselect(e.id, { e.dir .. "/a.txt" })
             return true
         end)
         "#,
@@ -779,7 +785,7 @@ fn fileselect_hook_takes_the_field_and_answers_later() {
             paths: Some(vec!["/home/u/a.txt".to_owned()]),
         }]
     );
-    let actions = eval(&mut rt, r#"rt.answer_fileselect("abc")"#);
+    let actions = eval(&mut rt, r#"fret.answer_fileselect("abc")"#);
     assert_eq!(
         actions,
         vec![LuaAction::AnswerFileselect {
@@ -787,7 +793,7 @@ fn fileselect_hook_takes_the_field_and_answers_later() {
             paths: None,
         }]
     );
-    assert!(eval_err(&mut rt, r#"rt.answer_fileselect(true)"#).contains("answer_fileselect id"));
+    assert!(eval_err(&mut rt, r#"fret.answer_fileselect(true)"#).contains("answer_fileselect id"));
 }
 
 #[test]
@@ -797,8 +803,8 @@ fn failing_event_handler_does_not_block_others_or_veto() {
     eval(
         &mut rt,
         r#"
-        rt.on("command_before", function() error("broken hook") end)
-        rt.on("command_before", function(e) rt.notify("still ran " .. e.name) end)
+        fret.on("command_before", function() error("broken hook") end)
+        fret.on("command_before", function(e) fret.notify("still ran " .. e.name) end)
         "#,
     );
     let (cancelled, actions) = rt.emit_event(LuaEvent::CommandBefore, fields(&[("name", "open"), ("args", "")]));
@@ -814,14 +820,14 @@ fn rt_off_by_group_name_and_pattern_falls_back_to_current_url() {
     eval(
         &mut rt,
         r#"
-        rt.on("focus_gained", { group = "g", pattern = "*.example.com" }, function() rt.notify("g1") end)
-        rt.on("focus_gained", { group = "g" }, function() rt.notify("g2") end)
-        rt.on("focus_gained", { pattern = "other.test" }, function() rt.notify("other") end)
+        fret.on("focus_gained", { group = "g", pattern = "*.example.com" }, function() fret.notify("g1") end)
+        fret.on("focus_gained", { group = "g" }, function() fret.notify("g2") end)
+        fret.on("focus_gained", { pattern = "other.test" }, function() fret.notify("other") end)
         "#,
     );
     let (_, actions) = rt.emit_event(LuaEvent::FocusGained, BTreeMap::new());
     assert_eq!(notes(&actions), vec!["g1", "g2"]);
-    eval(&mut rt, r#"rt.off("g")"#);
+    eval(&mut rt, r#"fret.off("g")"#);
     let (_, actions) = rt.emit_event(LuaEvent::FocusGained, BTreeMap::new());
     assert!(actions.is_empty());
 }
@@ -833,10 +839,10 @@ fn rt_on_returns_distinct_ids_and_once_hooks_fire_once() {
     eval(
         &mut rt,
         r#"
-        local a = rt.on("startup", { once = true }, function() rt.notify("once") end)
-        local b = rt.on("startup", function() rt.notify("always") end)
+        local a = fret.on("startup", { once = true }, function() fret.notify("once") end)
+        local b = fret.on("startup", function() fret.notify("always") end)
         assert(type(a) == "number" and a ~= b)
-        assert(rt.group("x") == "x")
+        assert(fret.group("x") == "x")
         "#,
     );
     assert_eq!(
@@ -858,7 +864,7 @@ fn deferred_timer_stopped_before_due_never_fires_and_registry_empties() {
     assert!(rt.next_timer_deadline().is_none());
     eval(
         &mut rt,
-        r#"local h = rt.defer(0, function() rt.notify("no") end); h:stop()"#,
+        r#"local h = fret.defer(0, function() fret.notify("no") end); h:stop()"#,
     );
     assert!(rt.next_timer_deadline().is_none());
     assert!(rt.poll_timers(Instant::now() + Duration::from_secs(1)).is_empty());
@@ -868,7 +874,7 @@ fn deferred_timer_stopped_before_due_never_fires_and_registry_empties() {
 fn deferred_timer_fires_once_and_negative_delay_is_immediate() {
     let tmp = Tmp::new("defer_once");
     let mut rt = tmp.runtime();
-    eval(&mut rt, r#"rt.defer(-5, function() rt.notify("now") end)"#);
+    eval(&mut rt, r#"fret.defer(-5, function() fret.notify("now") end)"#);
     let now = Instant::now() + Duration::from_millis(1);
     assert_eq!(notes(&rt.poll_timers(now)), vec!["now"]);
     assert!(rt.poll_timers(now + Duration::from_secs(1)).is_empty());
@@ -884,9 +890,9 @@ fn every_timer_repeats_until_stopped_from_its_own_callback() {
         r#"
         local n = 0
         local h
-        h = rt.every(10, function()
+        h = fret.every(10, function()
             n = n + 1
-            rt.notify("tick " .. n)
+            fret.notify("tick " .. n)
             if n == 2 then h:stop() end
         end)
         "#,
@@ -912,8 +918,8 @@ fn failing_timer_callback_does_not_block_other_timers() {
     eval(
         &mut rt,
         r#"
-        rt.defer(0, function() error("timer broke") end)
-        rt.defer(0, function() rt.notify("second") end)
+        fret.defer(0, function() error("timer broke") end)
+        fret.defer(0, function() fret.notify("second") end)
         "#,
     );
     assert_eq!(
@@ -928,7 +934,7 @@ fn float_timeout_closes_float_and_runs_on_close() {
     let mut rt = tmp.runtime();
     let actions = eval(
         &mut rt,
-        r#"FLOAT = rt.ui.float({ title = "t", timeout = 30, on_close = function() rt.notify("closed") end })"#,
+        r#"FLOAT = fret.ui.float({ title = "t", timeout = 30, on_close = function() fret.notify("closed") end })"#,
     );
     let id = match &actions[..] {
         [LuaAction::UiFloatOpen(f)] => f.id,
@@ -947,9 +953,9 @@ fn float_timeout_closes_float_and_runs_on_close() {
 fn store_requires_valid_name_in_config_lua() {
     let tmp = Tmp::new("store_name");
     let mut rt = tmp.runtime();
-    assert!(eval_err(&mut rt, "rt.store()").contains("name is required"));
-    assert!(eval_err(&mut rt, r#"rt.store("../escape")"#).contains("invalid store name"));
-    assert!(eval_err(&mut rt, r#"rt.store("a b")"#).contains("invalid store name"));
+    assert!(eval_err(&mut rt, "fret.store()").contains("name is required"));
+    assert!(eval_err(&mut rt, r#"fret.store("../escape")"#).contains("invalid store name"));
+    assert!(eval_err(&mut rt, r#"fret.store("a b")"#).contains("invalid store name"));
 }
 
 #[test]
@@ -959,7 +965,7 @@ fn store_set_nil_removes_and_nested_values_round_trip_on_disk() {
     eval(
         &mut rt,
         r#"
-        local s = rt.store("notes")
+        local s = fret.store("notes")
         s.set("list", { 1, "two", { deep = true } })
         s.set("gone", "x")
         s.set("gone", nil)
@@ -971,8 +977,8 @@ fn store_set_nil_removes_and_nested_values_round_trip_on_disk() {
     let path = tmp.data_dir().join("stores/notes.json");
     let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(json, serde_json::json!({ "list": [1, "two", { "deep": true }] }));
-    assert!(eval_err(&mut rt, r#"rt.store("notes").get(5)"#).contains("expected string key"));
-    assert!(eval_err(&mut rt, r#"rt.store("notes").set(5, 1)"#).contains("expected string key"));
+    assert!(eval_err(&mut rt, r#"fret.store("notes").get(5)"#).contains("expected string key"));
+    assert!(eval_err(&mut rt, r#"fret.store("notes").set(5, 1)"#).contains("expected string key"));
 }
 
 #[test]
@@ -984,25 +990,25 @@ fn plugin_store_defaults_to_data_and_is_kept_under_the_plugin() {
         None,
         &[(
             "plugin/init.lua",
-            r#"rt.store().set("k", "v"); rt.store("extra").set("k", 1)"#,
+            r#"fret.store().set("k", "v"); fret.store("extra").set("k", 1)"#,
         )],
     );
     add_and_load(&mut rt, &dir, "storer").unwrap();
     let base = tmp.data_dir().join("stores/plugins/storer");
     assert!(base.join("data.json").is_file());
     assert!(base.join("extra.json").is_file());
-    eval(&mut rt, r#"assert(rt.store("data").get("k") == nil)"#);
+    eval(&mut rt, r#"assert(fret.store("data").get("k") == nil)"#);
 }
 
 #[test]
 fn rt_json_encode_rejects_functions_and_decode_rejects_bad_text() {
     let tmp = Tmp::new("json_err");
     let mut rt = tmp.runtime();
-    assert!(eval_err(&mut rt, "rt.json.encode({ f = function() end })").contains("cannot encode"));
-    assert!(!eval_err(&mut rt, r#"rt.json.decode("{nope")"#).is_empty());
+    assert!(eval_err(&mut rt, "fret.json.encode({ f = function() end })").contains("cannot encode"));
+    assert!(!eval_err(&mut rt, r#"fret.json.decode("{nope")"#).is_empty());
     eval(
         &mut rt,
-        r#"assert(rt.json.encode(true) == "true"); assert(rt.json.decode("null") == nil)"#,
+        r#"assert(fret.json.encode(true) == "true"); assert(fret.json.decode("null") == nil)"#,
     );
 }
 
@@ -1015,12 +1021,12 @@ fn statusbar_widget_value_conversions() {
     eval(
         &mut rt,
         r#"
-        rt.statusbar.widget("int", function() return 7 end)
-        rt.statusbar.widget("float", function() return 1.5 end)
-        rt.statusbar.widget("bool", function() return true end)
-        rt.statusbar.widget("nil", function() return nil end)
-        rt.statusbar.widget("table", function() return {} end)
-        rt.statusbar.widget("empty", function() return "" end)
+        fret.statusbar.widget("int", function() return 7 end)
+        fret.statusbar.widget("float", function() return 1.5 end)
+        fret.statusbar.widget("bool", function() return true end)
+        fret.statusbar.widget("nil", function() return nil end)
+        fret.statusbar.widget("table", function() return {} end)
+        fret.statusbar.widget("empty", function() return "" end)
         "#,
     );
     assert_eq!(rt.eval_statusbar_widget("int").as_deref(), Some("7"));
@@ -1040,14 +1046,14 @@ fn statusbar_widget_replace_remove_and_name_validation() {
     eval(
         &mut rt,
         r#"
-        rt.statusbar.widget("w", function() return "a" end)
-        rt.statusbar.widget("w", function() return "b" end)
+        fret.statusbar.widget("w", function() return "a" end)
+        fret.statusbar.widget("w", function() return "b" end)
         "#,
     );
     assert_eq!(rt.eval_statusbar_widget("w").as_deref(), Some("b"));
-    eval(&mut rt, r#"rt.statusbar.widget("w", nil)"#);
+    eval(&mut rt, r#"fret.statusbar.widget("w", nil)"#);
     assert!(!rt.has_statusbar_widget("w"));
-    assert!(eval_err(&mut rt, r#"rt.statusbar.widget("bad name", function() end)"#).contains("invalid widget name"));
+    assert!(eval_err(&mut rt, r#"fret.statusbar.widget("bad name", function() end)"#).contains("invalid widget name"));
 }
 
 #[test]
@@ -1057,8 +1063,8 @@ fn statusbar_widget_timeout_is_about_50ms_and_spares_fast_widgets() {
     eval(
         &mut rt,
         r#"
-        rt.statusbar.widget("slow", function() local t = os.clock() while os.clock() - t < 0.02 do end return "ok" end)
-        rt.statusbar.widget("spin", function() while true do end end)
+        fret.statusbar.widget("slow", function() local t = os.clock() while os.clock() - t < 0.02 do end return "ok" end)
+        fret.statusbar.widget("spin", function() while true do end end)
         "#,
     );
     assert_eq!(rt.eval_statusbar_widget("slow").as_deref(), Some("ok"));
@@ -1076,7 +1082,7 @@ fn statusbar_widget_side_effects_are_ignored() {
     let mut rt = tmp.runtime();
     eval(
         &mut rt,
-        r#"rt.statusbar.widget("noisy", function() rt.notify("ignored") return "x" end)"#,
+        r#"fret.statusbar.widget("noisy", function() fret.notify("ignored") return "x" end)"#,
     );
     assert_eq!(rt.eval_statusbar_widget("noisy").as_deref(), Some("x"));
     assert!(rt.drain_actions().is_empty());
@@ -1092,11 +1098,11 @@ fn spawn_reports_exit_code_stderr_cwd_and_env() {
         &mut rt,
         &format!(
             r#"
-            rt.spawn("sh -c 'exit 3'", function(r) rt.notify("code " .. tostring(r.code)) end)
-            rt.spawn({{ "sh", "-c", "printf err >&2" }}, function(r) rt.notify("stderr " .. r.stderr) end)
-            rt.spawn({{ "pwd" }}, {{ cwd = {} }}, function(r) rt.notify("cwd " .. r.stdout:gsub("%s+$", "")) end)
-            rt.spawn({{ "sh", "-c", "printf %s \"$RT_FOO\"" }}, {{ env = {{ RT_FOO = "bar" }} }}, function(r)
-                rt.notify("env " .. r.stdout)
+            fret.spawn("sh -c 'exit 3'", function(r) fret.notify("code " .. tostring(r.code)) end)
+            fret.spawn({{ "sh", "-c", "printf err >&2" }}, function(r) fret.notify("stderr " .. r.stderr) end)
+            fret.spawn({{ "pwd" }}, {{ cwd = {} }}, function(r) fret.notify("cwd " .. r.stdout:gsub("%s+$", "")) end)
+            fret.spawn({{ "sh", "-c", "printf %s \"$RT_FOO\"" }}, {{ env = {{ RT_FOO = "bar" }} }}, function(r)
+                fret.notify("env " .. r.stdout)
             end)
             "#,
             lua_path(&tmp.path)
@@ -1123,20 +1129,20 @@ fn spawn_missing_program_sets_error_and_nil_code() {
     eval(
         &mut rt,
         r#"
-        rt.spawn({ "fret-definitely-not-a-program" }, function(r)
+        fret.spawn({ "fret-definitely-not-a-program" }, function(r)
             assert(r.code == nil and r.error ~= nil)
-            rt.notify("failed")
+            fret.notify("failed")
         end)
-        rt.spawn({}, function(r) assert(r.error ~= nil) rt.notify("empty") end)
-        assert(rt.which("fret-definitely-not-a-program") == nil)
+        fret.spawn({}, function(r) assert(r.error ~= nil) fret.notify("empty") end)
+        assert(fret.which("fret-definitely-not-a-program") == nil)
         "#,
     );
     let mut got = notes(&poll_async_until(&mut rt, 2));
     got.sort();
     assert_eq!(got, vec!["empty", "failed"]);
-    assert!(eval_err(&mut rt, "rt.spawn(5)").contains("rt.spawn argv"));
-    assert!(eval_err(&mut rt, r#"rt.spawn("x", 5)"#).contains("rt.spawn opts"));
-    assert!(eval_err(&mut rt, r#"rt.spawn("echo 'open")"#).contains("unterminated quote"));
+    assert!(eval_err(&mut rt, "fret.spawn(5)").contains("fret.spawn argv"));
+    assert!(eval_err(&mut rt, r#"fret.spawn("x", 5)"#).contains("fret.spawn opts"));
+    assert!(eval_err(&mut rt, r#"fret.spawn("echo 'open")"#).contains("unterminated quote"));
 }
 
 #[test]
@@ -1150,7 +1156,7 @@ fn split_command_line_handles_quotes_and_escapes() {
     assert!(split_command_line("\"open").is_err());
 }
 
-// --- rt.ui.* --------------------------------------------------------------------------------------
+// --- fret.ui.* --------------------------------------------------------------------------------------
 
 fn float_of(actions: &[LuaAction]) -> crate::contract::FloatOverlay {
     actions
@@ -1176,15 +1182,15 @@ fn panel_of(actions: &[LuaAction]) -> crate::contract::PanelOverlay {
 fn float_defaults_width_clamp_and_positions() {
     let tmp = Tmp::new("float_defaults");
     let mut rt = tmp.runtime();
-    let f = float_of(&eval(&mut rt, r#"rt.ui.float({ lines = "one line" })"#));
+    let f = float_of(&eval(&mut rt, r#"fret.ui.float({ lines = "one line" })"#));
     assert_eq!(
         (f.width_chars, f.position, f.title.clone()),
         (60, FloatPosition::Center, None)
     );
     assert_eq!(f.lines.len(), 1);
-    assert_eq!(float_of(&eval(&mut rt, "rt.ui.float({ width = 1 })")).width_chars, 10);
+    assert_eq!(float_of(&eval(&mut rt, "fret.ui.float({ width = 1 })")).width_chars, 10);
     assert_eq!(
-        float_of(&eval(&mut rt, "rt.ui.float({ width = 999 })")).width_chars,
+        float_of(&eval(&mut rt, "fret.ui.float({ width = 999 })")).width_chars,
         200
     );
     for (name, pos) in [
@@ -1194,12 +1200,12 @@ fn float_defaults_width_clamp_and_positions() {
         ("top-right", FloatPosition::TopRight),
         ("bottom-right", FloatPosition::BottomRight),
     ] {
-        let f = float_of(&eval(&mut rt, &format!("rt.ui.float({{ position = {name:?} }})")));
+        let f = float_of(&eval(&mut rt, &format!("fret.ui.float({{ position = {name:?} }})")));
         assert_eq!(f.position, pos, "{name}");
     }
-    assert!(eval_err(&mut rt, r#"rt.ui.float({ position = "left" })"#).contains("invalid float position"));
-    assert!(eval_err(&mut rt, "rt.ui.float({ lines = 5 })").contains("lines must be"));
-    assert!(eval_err(&mut rt, "rt.ui.float({ lines = { 5 } })").contains("line entry"));
+    assert!(eval_err(&mut rt, r#"fret.ui.float({ position = "left" })"#).contains("invalid float position"));
+    assert!(eval_err(&mut rt, "fret.ui.float({ lines = 5 })").contains("lines must be"));
+    assert!(eval_err(&mut rt, "fret.ui.float({ lines = { 5 } })").contains("line entry"));
 }
 
 #[test]
@@ -1208,7 +1214,7 @@ fn float_handle_update_close_and_double_close() {
     let mut rt = tmp.runtime();
     let actions = eval(
         &mut rt,
-        r#"F = rt.ui.float({ title = "a", keys = { q = function(f) f:close() end } })"#,
+        r#"F = fret.ui.float({ title = "a", keys = { q = function(f) f:close() end } })"#,
     );
     let id = float_of(&actions).id;
     let updated = eval(
@@ -1237,13 +1243,13 @@ fn float_handle_update_close_and_double_close() {
 fn panel_defaults_sides_update_and_focus() {
     let tmp = Tmp::new("panel");
     let mut rt = tmp.runtime();
-    let p = panel_of(&eval(&mut rt, "P = rt.ui.panel({})"));
+    let p = panel_of(&eval(&mut rt, "P = fret.ui.panel({})"));
     assert_eq!((p.side, p.size_px), (PanelSide::Left, 300.0));
-    let p = panel_of(&eval(&mut rt, r#"rt.ui.panel({ side = "bottom" })"#));
+    let p = panel_of(&eval(&mut rt, r#"fret.ui.panel({ side = "bottom" })"#));
     assert_eq!((p.side, p.size_px), (PanelSide::Bottom, 200.0));
-    let p = panel_of(&eval(&mut rt, r#"rt.ui.panel({ side = "right", size = 1 })"#));
+    let p = panel_of(&eval(&mut rt, r#"fret.ui.panel({ side = "right", size = 1 })"#));
     assert_eq!((p.side, p.size_px), (PanelSide::Right, 40.0));
-    assert!(eval_err(&mut rt, r#"rt.ui.panel({ side = "top" })"#).contains("invalid panel side"));
+    assert!(eval_err(&mut rt, r#"fret.ui.panel({ side = "top" })"#).contains("invalid panel side"));
 
     let actions = eval(&mut rt, r#"P:update({ title = "T" }); P:focus(); assert(P:is_open())"#);
     assert!(matches!(&actions[0], LuaAction::UiPanelUpdate(p) if p.title.as_deref() == Some("T")));
@@ -1258,7 +1264,7 @@ fn panel_key_and_on_close_errors_are_reported() {
     let mut rt = tmp.runtime();
     let actions = eval(
         &mut rt,
-        r#"rt.ui.panel({ keys = { x = function() error("key broke") end }, on_close = function() error("close broke") end })"#,
+        r#"fret.ui.panel({ keys = { x = function() error("key broke") end }, on_close = function() error("close broke") end })"#,
     );
     let id = panel_of(&actions).id;
     let err = rt.invoke_panel_key(id, "x", 0).unwrap_err().to_string();
@@ -1275,7 +1281,7 @@ fn page_defaults_handle_methods_and_move_events() {
     let mut rt = tmp.runtime();
     let actions = eval(
         &mut rt,
-        r#"PG = rt.ui.page({ on_move = function(x, y, page) rt.notify("moved " .. x .. "," .. y) end })"#,
+        r#"PG = fret.ui.page({ on_move = function(x, y, page) fret.notify("moved " .. x .. "," .. y) end })"#,
     );
     let id = match &actions[..] {
         [
@@ -1325,7 +1331,7 @@ fn page_defaults_handle_methods_and_move_events() {
 fn ui_css_empty_or_nil_removes_stylesheet() {
     let tmp = Tmp::new("css");
     let mut rt = tmp.runtime();
-    let actions = eval(&mut rt, r#"rt.ui.css("a{}"); rt.ui.css(""); rt.ui.css()"#);
+    let actions = eval(&mut rt, r#"fret.ui.css("a{}"); fret.ui.css(""); fret.ui.css()"#);
     let css: Vec<Option<String>> = actions
         .into_iter()
         .map(|a| match a {
@@ -1346,9 +1352,9 @@ fn ui_select_format_cancel_and_two_argument_form() {
     let actions = eval(
         &mut rt,
         r#"
-        rt.ui.select({ { n = "a" }, { n = "b" } }, { prompt = "P", format = function(i) return "<" .. i.n .. ">" end },
-            function(item, idx) rt.notify(item == nil and "cancelled" or item.n .. idx) end)
-        rt.ui.select({ 1, 2 }, function(item, idx) rt.notify("plain " .. tostring(item)) end)
+        fret.ui.select({ { n = "a" }, { n = "b" } }, { prompt = "P", format = function(i) return "<" .. i.n .. ">" end },
+            function(item, idx) fret.notify(item == nil and "cancelled" or item.n .. idx) end)
+        fret.ui.select({ 1, 2 }, function(item, idx) fret.notify("plain " .. tostring(item)) end)
         "#,
     );
     let ids: Vec<u64> = actions
@@ -1367,8 +1373,8 @@ fn ui_select_format_cancel_and_two_argument_form() {
     assert_eq!(notes(&rt.resolve_ui_select(ids[0], None).unwrap()), vec!["cancelled"]);
     assert!(rt.resolve_ui_select(ids[0], Some(0)).unwrap().is_empty());
     assert_eq!(notes(&rt.resolve_ui_select(ids[1], Some(0)).unwrap()), vec!["plain 1"]);
-    assert!(eval_err(&mut rt, "rt.ui.select({ 1 })").contains("missing on_choice"));
-    assert!(eval_err(&mut rt, "rt.ui.select({ 1 }, 5, function() end)").contains("opts must be"));
+    assert!(eval_err(&mut rt, "fret.ui.select({ 1 })").contains("missing on_choice"));
+    assert!(eval_err(&mut rt, "fret.ui.select({ 1 }, 5, function() end)").contains("opts must be"));
 }
 
 #[test]
@@ -1378,8 +1384,8 @@ fn ui_input_cancel_defaults_and_callback_error() {
     let actions = eval(
         &mut rt,
         r#"
-        rt.ui.input(function(text) rt.notify(text == nil and "none" or text) end)
-        rt.ui.input({}, function() error("input broke") end)
+        fret.ui.input(function(text) fret.notify(text == nil and "none" or text) end)
+        fret.ui.input({}, function() error("input broke") end)
         "#,
     );
     let (a, b) = match &actions[..] {
@@ -1400,11 +1406,11 @@ fn ui_input_cancel_defaults_and_callback_error() {
     assert_eq!(notes(&rt.resolve_ui_input(a, None).unwrap()), vec!["none"]);
     let err = rt.resolve_ui_input(b, Some("x".to_owned())).unwrap_err().to_string();
     assert!(
-        err.contains("rt.ui.input callback error") && err.contains("input broke"),
+        err.contains("fret.ui.input callback error") && err.contains("input broke"),
         "{err}"
     );
     assert!(rt.resolve_ui_input(b, None).unwrap().is_empty());
-    assert!(eval_err(&mut rt, "rt.ui.input({})").contains("missing on_confirm"));
+    assert!(eval_err(&mut rt, "fret.ui.input({})").contains("missing on_confirm"));
 }
 
 #[test]
@@ -1413,8 +1419,8 @@ fn ui_pick_files_options_and_cancel() {
     let mut rt = tmp.runtime();
     let actions = eval(
         &mut rt,
-        r#"rt.ui.pick_files({ prompt = "Open", dir = "/srv", folder = true, extensions = { "pdf", "txt" } },
-            function(paths) rt.notify(paths == nil and "cancel" or #paths) end)"#,
+        r#"fret.ui.pick_files({ prompt = "Open", dir = "/srv", folder = true, extensions = { "pdf", "txt" } },
+            function(paths) fret.notify(paths == nil and "cancel" or #paths) end)"#,
     );
     let id = match &actions[..] {
         [
@@ -1436,10 +1442,10 @@ fn ui_pick_files_options_and_cancel() {
         other => panic!("unexpected {other:?}"),
     };
     assert_eq!(notes(&rt.resolve_ui_pick_files(id, None).unwrap()), vec!["cancel"]);
-    assert!(eval_err(&mut rt, "rt.ui.pick_files()").contains("missing on_choice"));
+    assert!(eval_err(&mut rt, "fret.ui.pick_files()").contains("missing on_choice"));
 }
 
-// --- rt.page.* ------------------------------------------------------------------------------------
+// --- fret.page.* ------------------------------------------------------------------------------------
 
 #[test]
 fn page_actions_emit_host_requests() {
@@ -1449,10 +1455,10 @@ fn page_actions_emit_host_requests() {
     let actions = eval(
         &mut rt,
         r#"
-        rt.page.fill_login({ host = "login.example.com", username = "u" })
-        rt.page.eval("1 + 1", function() end, { frame = "all" })
-        rt.page.eval("2", function() end)
-        rt.page.hint({ selector = "img", action = function() end })
+        fret.page.fill_login({ host = "login.example.com", username = "u" })
+        fret.page.eval("1 + 1", function() end, { frame = "all" })
+        fret.page.eval("2", function() end)
+        fret.page.hint({ selector = "img", action = function() end })
         "#,
     );
     assert_eq!(
@@ -1478,9 +1484,9 @@ fn page_callbacks_receive_errors_and_unknown_requests_are_ignored() {
     let actions = eval(
         &mut rt,
         r#"
-        rt.page.eval("x", function(v, err) rt.notify("eval " .. tostring(v) .. " " .. err) end)
-        rt.page.selection(function(text, err) rt.notify("sel " .. tostring(text) .. " " .. err) end)
-        rt.page.hint({ selector = "a", action = function(el, err) rt.notify("hint " .. tostring(el) .. " " .. err) end })
+        fret.page.eval("x", function(v, err) fret.notify("eval " .. tostring(v) .. " " .. err) end)
+        fret.page.selection(function(text, err) fret.notify("sel " .. tostring(text) .. " " .. err) end)
+        fret.page.hint({ selector = "a", action = function(el, err) fret.notify("hint " .. tostring(el) .. " " .. err) end })
         "#,
     );
     let id = |i: usize| match &actions[i] {
@@ -1518,9 +1524,9 @@ fn host_data_callbacks_receive_errors() {
     let actions = eval(
         &mut rt,
         r#"
-        rt.history("q", function(e, err) rt.notify("h " .. tostring(e) .. " " .. err) end)
-        rt.set_bookmarks({}, function(ok, err) rt.notify("b " .. tostring(ok) .. " " .. err) end)
-        rt.set_quickmarks({ { name = "g", url = "https://g.test" } })
+        fret.history("q", function(e, err) fret.notify("h " .. tostring(e) .. " " .. err) end)
+        fret.set_bookmarks({}, function(ok, err) fret.notify("b " .. tostring(ok) .. " " .. err) end)
+        fret.set_quickmarks({ { name = "g", url = "https://g.test" } })
         "#,
     );
     let hist = match &actions[0] {
@@ -1561,9 +1567,9 @@ fn enter_mode_count_and_empty_snapshot_defaults() {
     let actions = eval(
         &mut rt,
         r#"
-        assert(rt.count() == nil)
-        assert(#rt.tabs() == 0)
-        rt.enter_mode("passthrough")
+        assert(fret.count() == nil)
+        assert(#fret.tabs() == 0)
+        fret.enter_mode("passthrough")
         "#,
     );
     assert_eq!(
@@ -1573,7 +1579,7 @@ fn enter_mode_count_and_empty_snapshot_defaults() {
             frame: None,
         }]
     );
-    assert!(eval_err(&mut rt, r#"rt.enter_mode("flying")"#).contains("unknown mode"));
+    assert!(eval_err(&mut rt, r#"fret.enter_mode("flying")"#).contains("unknown mode"));
 }
 
 // --- Permission sandbox ---------------------------------------------------------------------------
@@ -1581,46 +1587,46 @@ fn enter_mode_count_and_empty_snapshot_defaults() {
 const PROBE_LUA: &str = r#"
 local function try(label, f)
     local ok, err = pcall(f)
-    rt.notify(label .. "=" .. (ok and "ok" or tostring(err)))
+    fret.notify(label .. "=" .. (ok and "ok" or tostring(err)))
 end
-try("spawn", function() rt.spawn({ "true" }) end)
-try("which", function() rt.which("sh") end)
-try("files", function() rt.answer_fileselect("1", {}) end)
-try("set", function() rt.set("a.b", 1) end)
-try("get", function() rt.get("a.b") end)
+try("spawn", function() fret.spawn({ "true" }) end)
+try("which", function() fret.which("sh") end)
+try("files", function() fret.answer_fileselect("1", {}) end)
+try("set", function() fret.set("a.b", 1) end)
+try("get", function() fret.get("a.b") end)
 try("c_write", function() c.a.b = 1 end)
 try("c_read", function() local _ = c.a.b end)
-try("history", function() rt.history("x", function() end) end)
-try("bookmarks", function() rt.bookmarks(function() end) end)
-try("quickmarks", function() rt.quickmarks(function() end) end)
-try("set_bookmarks", function() rt.set_bookmarks({}) end)
-try("set_quickmarks", function() rt.set_quickmarks({}) end)
-try("ui_css", function() rt.ui.css("a{}") end)
-try("page_type", function() rt.page.type("x") end)
-try("page_key", function() rt.page.key("x") end)
-try("page_css", function() rt.page.css("x") end)
-try("page_eval", function() rt.page.eval("1", function() end) end)
-try("page_selection", function() rt.page.selection(function() end) end)
-try("page_hint", function() rt.page.hint({ selector = "a", action = function() end }) end)
-try("page_login", function() rt.page.fill_login({ host = "a.test" }) end)
-try("passthrough", function() rt.enter_mode("passthrough") end)
-try("secret", function() rt.secret.get("token", function() end) end)
+try("history", function() fret.history("x", function() end) end)
+try("bookmarks", function() fret.bookmarks(function() end) end)
+try("quickmarks", function() fret.quickmarks(function() end) end)
+try("set_bookmarks", function() fret.set_bookmarks({}) end)
+try("set_quickmarks", function() fret.set_quickmarks({}) end)
+try("ui_css", function() fret.ui.css("a{}") end)
+try("page_type", function() fret.page.type("x") end)
+try("page_key", function() fret.page.key("x") end)
+try("page_css", function() fret.page.css("x") end)
+try("page_eval", function() fret.page.eval("1", function() end) end)
+try("page_selection", function() fret.page.selection(function() end) end)
+try("page_hint", function() fret.page.hint({ selector = "a", action = function() end }) end)
+try("page_login", function() fret.page.fill_login({ host = "a.test" }) end)
+try("passthrough", function() fret.enter_mode("passthrough") end)
+try("secret", function() fret.secret.get("token", function() end) end)
 "#;
 
 const ALLOWED_WITHOUT_GRANT_LUA: &str = r#"
-rt.on("url_changed", function() end)
-rt.bind("x", function() end)
-rt.command("probe-cmd", function() end)
-rt.defer(1000, function() end)
-rt.store().set("k", "v")
-rt.ui.float({ title = "f" }):close()
-rt.ui.panel({ title = "p" }):close()
-rt.ui.select({ "a" }, function() end)
-rt.ui.input({}, function() end)
-rt.ui.pick_files({}, function() end)
-rt.open("https://a.test", "tab")
-rt.enter_mode("insert")
-rt.notify("allowed")
+fret.on("url_changed", function() end)
+fret.bind("x", function() end)
+fret.command("probe-cmd", function() end)
+fret.defer(1000, function() end)
+fret.store().set("k", "v")
+fret.ui.float({ title = "f" }):close()
+fret.ui.panel({ title = "p" }):close()
+fret.ui.select({ "a" }, function() end)
+fret.ui.input({}, function() end)
+fret.ui.pick_files({}, function() end)
+fret.open("https://a.test", "tab")
+fret.enter_mode("insert")
+fret.notify("allowed")
 "#;
 
 fn probe_results(actions: &[LuaAction]) -> BTreeMap<String, String> {
@@ -1702,7 +1708,7 @@ fn approved_plugin_gets_every_requested_permission() {
         Some(ALL_PERMISSIONS_MANIFEST),
         &[("plugin/init.lua", PROBE_LUA)],
     );
-    eval(&mut rt, &format!("rt.pack.add({{ dir = {} }})", lua_path(&dir)));
+    eval(&mut rt, &format!("fret.pack.add({{ dir = {} }})", lua_path(&dir)));
     rt.approve_requested_permissions("probe").unwrap();
     let results = probe_results(&rt.load_eager_plugins().unwrap());
     for (label, got) in &results {
@@ -1722,10 +1728,10 @@ fn approval_without_request_or_request_without_approval_is_denied() {
         Some("name = \"half\"\n[permissions]\nspawn = true\n"),
         &[(
             "plugin/init.lua",
-            r#"rt.notify(tostring(pcall(rt.which, "sh"))); rt.notify(tostring(pcall(rt.ui.css, "")))"#,
+            r#"fret.notify(tostring(pcall(fret.which, "sh"))); fret.notify(tostring(pcall(fret.ui.css, "")))"#,
         )],
     );
-    eval(&mut rt, &format!("rt.pack.add({{ dir = {} }})", lua_path(&dir)));
+    eval(&mut rt, &format!("fret.pack.add({{ dir = {} }})", lua_path(&dir)));
     // Granting `ui` that the manifest never requested must not enable it.
     rt.approve_plugin_permissions(
         "half",
@@ -1748,10 +1754,10 @@ fn page_permission_matches_host_pattern_and_never_internal_pages() {
         Some("name = \"pg\"\n[permissions]\npages = [\"*.example.com\", \"*\"]\n"),
         &[(
             "plugin/init.lua",
-            r#"rt.command("probe-page", function() rt.notify(tostring((pcall(rt.page.type, "x")))) end)"#,
+            r#"fret.command("probe-page", function() fret.notify(tostring((pcall(fret.page.type, "x")))) end)"#,
         )],
     );
-    eval(&mut rt, &format!("rt.pack.add({{ dir = {} }})", lua_path(&dir)));
+    eval(&mut rt, &format!("fret.pack.add({{ dir = {} }})", lua_path(&dir)));
     rt.approve_plugin_permissions(
         "pg",
         PluginPermissions {
@@ -1765,7 +1771,7 @@ fn page_permission_matches_host_pattern_and_never_internal_pages() {
         ("https://docs.example.com/", "true"),
         ("https://example.org/", "false"),
         ("about:blank", "false"),
-        ("riptide://settings", "false"),
+        ("fret://settings", "false"),
         ("fret://newtab", "false"),
     ] {
         rt.update_snapshot(snapshot(url));
@@ -1780,9 +1786,9 @@ fn approvals_persist_across_runtimes_and_revoke_removes_them() {
     let dir = tmp.plugin(
         "keeper",
         Some("name = \"keeper\"\n[permissions]\nui = true\n"),
-        &[("plugin/init.lua", r#"rt.ui.css("a{}")"#)],
+        &[("plugin/init.lua", r#"fret.ui.css("a{}")"#)],
     );
-    let add = format!("rt.pack.add({{ dir = {} }})", lua_path(&dir));
+    let add = format!("fret.pack.add({{ dir = {} }})", lua_path(&dir));
     {
         let mut rt = tmp.runtime();
         eval(&mut rt, &add);
@@ -1822,7 +1828,7 @@ fn sandbox_removes_unsafe_globals_and_keeps_safe_ones() {
             assert(math.floor(1.5) == 1 and table.concat({ "a", "b" }) == "ab" and utf8.char(65) == "A")
             assert(_G == _ENV and _G.rt == rt and c ~= nil)
             GLOBAL_FROM_PLUGIN = true
-            rt.notify("sandboxed")
+            fret.notify("sandboxed")
             "#,
         )],
     );
@@ -1850,7 +1856,7 @@ fn sandbox_load_is_text_only_and_defaults_to_plugin_env() {
             assert(not pcall(load, "return 1", "c", "b"))
             local bad, err = load("return +")
             assert(bad == nil and type(err) == "string")
-            rt.notify("load ok")
+            fret.notify("load ok")
             "#,
         )],
     );
@@ -1886,7 +1892,7 @@ fn require_finds_only_own_modules_and_declared_dependencies() {
                 assert(not ok and tostring(err):find("not found"))
                 ok, err = pcall(require, "../escape")
                 assert(not ok and tostring(err):find("invalid module name"))
-                rt.notify("require ok")
+                fret.notify("require ok")
                 "#,
             ),
         ],
@@ -1894,7 +1900,7 @@ fn require_finds_only_own_modules_and_declared_dependencies() {
     eval(
         &mut rt,
         &format!(
-            "rt.pack.add({{ {{ dir = {} }}, {{ dir = {} }}, {{ dir = {} }} }})",
+            "fret.pack.add({{ {{ dir = {} }}, {{ dir = {} }}, {{ dir = {} }} }})",
             lua_path(&app),
             lua_path(&lib),
             lua_path(&other)
@@ -1910,17 +1916,17 @@ fn dependencies_load_first_even_when_registered_later() {
     let base = tmp.plugin(
         "base",
         Some("name = \"base\"\n"),
-        &[("plugin/init.lua", r#"rt.notify("base")"#)],
+        &[("plugin/init.lua", r#"fret.notify("base")"#)],
     );
     let top = tmp.plugin(
         "top",
         Some("name = \"top\"\ndependencies = [\"base\"]\n"),
-        &[("plugin/init.lua", r#"rt.notify("top")"#)],
+        &[("plugin/init.lua", r#"fret.notify("top")"#)],
     );
     eval(
         &mut rt,
         &format!(
-            "rt.pack.add({{ {{ dir = {} }}, {{ dir = {} }} }})",
+            "fret.pack.add({{ {{ dir = {} }}, {{ dir = {} }} }})",
             lua_path(&top),
             lua_path(&base)
         ),
@@ -1939,7 +1945,7 @@ fn dependency_cycle_is_an_error() {
     eval(
         &mut rt,
         &format!(
-            "rt.pack.add({{ {{ dir = {} }}, {{ dir = {} }} }})",
+            "fret.pack.add({{ {{ dir = {} }}, {{ dir = {} }} }})",
             lua_path(&a),
             lua_path(&b)
         ),
@@ -1966,17 +1972,17 @@ fn plugin_errors_name_the_plugin_and_file_and_set_error_status() {
 fn setup_receives_opts_or_empty_table_and_config_replaces_setup() {
     let tmp = Tmp::new("setup_opts");
     let mut rt = tmp.runtime();
-    let module = r#"return { setup = function(o) rt.notify("setup " .. tostring(o.x)) end }"#;
+    let module = r#"return { setup = function(o) fret.notify("setup " .. tostring(o.x)) end }"#;
     let with_opts = tmp.plugin("with-opts", None, &[("lua/with-opts.lua", module)]);
     let no_opts = tmp.plugin("no-opts", None, &[("lua/no-opts/init.lua", module)]);
     let with_config = tmp.plugin("with-config", None, &[("lua/with-config.lua", module)]);
     eval(
         &mut rt,
         &format!(
-            r#"rt.pack.add({{
+            r#"fret.pack.add({{
                 {{ dir = {}, opts = {{ x = 5 }} }},
                 {{ dir = {} }},
-                {{ dir = {}, opts = {{ x = 9 }}, config = function() rt.notify("config ran") end }},
+                {{ dir = {}, opts = {{ x = 9 }}, config = function() fret.notify("config ran") end }},
             }})"#,
             lua_path(&with_opts),
             lua_path(&no_opts),
@@ -1990,33 +1996,33 @@ fn setup_receives_opts_or_empty_table_and_config_replaces_setup() {
 }
 
 #[test]
-fn riptide_version_requirement_blocks_and_commit_override_bypasses() {
+fn fret_version_requirement_blocks_and_commit_override_bypasses() {
     let tmp = Tmp::new("version_req");
     let dir = tmp.plugin(
         "future",
-        Some("name = \"future\"\nriptide = \">=99.0\"\n"),
-        &[("plugin/init.lua", r#"rt.notify("future loaded")"#)],
+        Some("name = \"future\"\nfret = \">=99.0\"\n"),
+        &[("plugin/init.lua", r#"fret.notify("future loaded")"#)],
     );
     let mut cfg = tmp.config();
     cfg.version = "0.9.0".to_owned();
-    cfg.riptide_commit = Some("abc123".to_owned());
+    cfg.fret_commit = Some("abc123".to_owned());
     let mut rt = LuaRuntime::new(cfg).unwrap();
-    eval(&mut rt, &format!("rt.pack.add({{ dir = {} }})", lua_path(&dir)));
+    eval(&mut rt, &format!("fret.pack.add({{ dir = {} }})", lua_path(&dir)));
     let err = rt.load_eager_plugins().unwrap_err().to_string();
     assert!(
-        err.contains("requires riptide '>=99.0'") && err.contains("0.9.0"),
+        err.contains("requires fret '>=99.0'") && err.contains("0.9.0"),
         "{err}"
     );
     assert!(matches!(rt.list_plugins()[0].status, PluginStatus::Error(_)));
 
     eval(
         &mut rt,
-        &format!(r#"rt.pack.add({{ dir = {}, riptide = "wrong" }})"#, lua_path(&dir)),
+        &format!(r#"fret.pack.add({{ dir = {}, fret = "wrong" }})"#, lua_path(&dir)),
     );
     assert!(rt.load_eager_plugins().is_err());
     eval(
         &mut rt,
-        &format!(r#"rt.pack.add({{ dir = {}, riptide = "abc123" }})"#, lua_path(&dir)),
+        &format!(r#"fret.pack.add({{ dir = {}, fret = "abc123" }})"#, lua_path(&dir)),
     );
     assert_eq!(notes(&rt.load_eager_plugins().unwrap()), vec!["future loaded"]);
 }
@@ -2037,11 +2043,11 @@ fn version_requirement_operators() {
         ("dev", ">=9", true),
         ("1.0.0", ">=garbage", true),
     ] {
-        assert_eq!(satisfies_riptide_version(cur, req), ok, "{cur} vs {req}");
+        assert_eq!(satisfies_fret_version(cur, req), ok, "{cur} vs {req}");
     }
 }
 
-// --- rt.pack.add specs, plugins.toml, manifests, lockfile -----------------------------------------
+// --- fret.pack.add specs, plugins.toml, manifests, lockfile -----------------------------------------
 
 #[test]
 fn pack_add_spec_forms_and_name_derivation() {
@@ -2052,22 +2058,22 @@ fn pack_add_spec_forms_and_name_derivation() {
         &mut rt,
         &format!(
             r#"
-            rt.pack.add("https://github.com/user/riptide-thing.git")
-            rt.pack.add({{ "https://github.com/user/positional" }})
-            rt.pack.add({{ {{ dir = {}, subdir = "tools" }}, "https://example.test/x/listed" }})
+            fret.pack.add("https://github.com/user/fret-thing.git")
+            fret.pack.add({{ "https://github.com/user/positional" }})
+            fret.pack.add({{ {{ dir = {}, subdir = "tools" }}, "https://example.test/x/listed" }})
             "#,
             lua_path(&sub)
         ),
     );
     let mut names: Vec<String> = rt.list_plugins().into_iter().map(|p| p.name).collect();
     names.sort();
-    assert_eq!(names, vec!["listed", "positional", "riptide-thing", "tools"]);
-    assert!(eval_err(&mut rt, "rt.pack.add(5)").contains("rt.pack.add expects"));
-    assert!(eval_err(&mut rt, "rt.pack.add({ name = \"x\" })").contains("'src' or 'dir'"));
-    assert!(eval_err(&mut rt, r#"rt.pack.add({ dir = "/x", opts = 5 })"#).contains("'opts' must be"));
-    assert!(eval_err(&mut rt, r#"rt.pack.add({ dir = "/x", config = 5 })"#).contains("'config' must be"));
-    assert!(eval_err(&mut rt, r#"rt.pack.add({ dir = "/x", event = "nope" })"#).contains("unknown event"));
-    assert!(eval_err(&mut rt, r#"rt.pack.add({ dir = "/x", keys = 5 })"#).contains("'keys' must be"));
+    assert_eq!(names, vec!["fret-thing", "listed", "positional", "tools"]);
+    assert!(eval_err(&mut rt, "fret.pack.add(5)").contains("fret.pack.add expects"));
+    assert!(eval_err(&mut rt, "fret.pack.add({ name = \"x\" })").contains("'src' or 'dir'"));
+    assert!(eval_err(&mut rt, r#"fret.pack.add({ dir = "/x", opts = 5 })"#).contains("'opts' must be"));
+    assert!(eval_err(&mut rt, r#"fret.pack.add({ dir = "/x", config = 5 })"#).contains("'config' must be"));
+    assert!(eval_err(&mut rt, r#"fret.pack.add({ dir = "/x", event = "nope" })"#).contains("unknown event"));
+    assert!(eval_err(&mut rt, r#"fret.pack.add({ dir = "/x", keys = 5 })"#).contains("'keys' must be"));
 }
 
 #[test]
@@ -2079,13 +2085,13 @@ fn lazy_specs_accept_lists_and_string_keys() {
         None,
         &[(
             "plugin/init.lua",
-            r#"rt.command("m-one", function() rt.notify("one") end)"#,
+            r#"fret.command("m-one", function() fret.notify("one") end)"#,
         )],
     );
     eval(
         &mut rt,
         &format!(
-            r#"rt.pack.add({{ dir = {}, cmd = {{ "m-one", "m-two" }}, event = {{ "startup", "quit" }}, keys = "<F5>" }})"#,
+            r#"fret.pack.add({{ dir = {}, cmd = {{ "m-one", "m-two" }}, event = {{ "startup", "quit" }}, keys = "<F5>" }})"#,
             lua_path(&dir)
         ),
     );
@@ -2111,10 +2117,10 @@ fn plugins_toml_parses_every_field() {
     let parsed = parse_plugins_toml(
         r#"
         [[plugin]]
-        src = "https://github.com/joshzcold/riptide-plugins"
+        src = "https://github.com/kjmcnamara1/fret-plugins"
         subdir = "keepassxc"
         version = "v1.0"
-        riptide = "abc"
+        fret = "abc"
         trusted = true
         opts = { database = "~/Passwords.kdbx", nested = { n = 1 } }
         event = ["load_finished"]
@@ -2130,7 +2136,7 @@ fn plugins_toml_parses_every_field() {
     assert_eq!(parsed.plugin.len(), 2);
     let first = &parsed.plugin[0];
     assert_eq!(first.version.as_deref(), Some("v1.0"));
-    assert_eq!(first.riptide.as_deref(), Some("abc"));
+    assert_eq!(first.fret.as_deref(), Some("abc"));
     assert!(first.trusted);
     assert_eq!((first.event.len(), first.cmd.len(), first.keys.len()), (1, 1, 1));
     assert_eq!(parsed.plugin[1].name.as_deref(), Some("local"));
@@ -2148,7 +2154,7 @@ fn plugins_toml_opts_reach_setup_and_bad_event_is_rejected() {
         None,
         &[(
             "lua/tomlplug.lua",
-            r#"return { setup = function(o) rt.notify(o.db .. ":" .. o.nested.n) end }"#,
+            r#"return { setup = function(o) fret.notify(o.db .. ":" .. o.nested.n) end }"#,
         )],
     );
     let toml_path = tmp.config_dir().join("plugins.toml");
@@ -2214,7 +2220,7 @@ fn pack_lock_missing_file_is_empty_and_bad_json_is_error() {
     let bad = tmp.path.join("bad.json");
     fs::write(&bad, "{not json").unwrap();
     assert!(PackLock::load(&bad).is_err());
-    let nested = tmp.path.join("a/b/rt-pack-lock.json");
+    let nested = tmp.path.join("a/b/fret-pack-lock.json");
     PackLock::default().save(&nested).unwrap();
     assert_eq!(PackLock::load(&nested).unwrap(), PackLock::default());
 }
@@ -2231,7 +2237,7 @@ fn config_lua_runs_requires_config_modules_and_then_plugins() {
     let plug = tmp.plugin(
         "after",
         None,
-        &[("plugin/init.lua", r#"rt.notify("plugin after config")"#)],
+        &[("plugin/init.lua", r#"fret.notify("plugin after config")"#)],
     );
     fs::write(
         cfg.join("config.lua"),
@@ -2241,8 +2247,8 @@ fn config_lua_runs_requires_config_modules_and_then_plugins() {
             assert(require("nested").v == "nested")
             assert(type(io.open) == "function", "config.lua has the full standard library")
             c.zoom.default = 120
-            rt.notify("config ran")
-            rt.pack.add({{ dir = {} }})
+            fret.notify("config ran")
+            fret.pack.add({{ dir = {} }})
             "#,
             lua_path(&plug)
         ),
@@ -2261,7 +2267,7 @@ fn config_lua_runs_requires_config_modules_and_then_plugins() {
 #[test]
 fn config_lua_missing_file_still_loads_plugins_toml() {
     let tmp = Tmp::new("config_missing");
-    let plug = tmp.plugin("fromtoml", None, &[("plugin/init.lua", r#"rt.notify("toml plugin")"#)]);
+    let plug = tmp.plugin("fromtoml", None, &[("plugin/init.lua", r#"fret.notify("toml plugin")"#)]);
     fs::write(
         tmp.config_dir().join("plugins.toml"),
         format!("[[plugin]]\ndir = {}\n", lua_path(&plug)),
@@ -2276,7 +2282,7 @@ fn config_lua_missing_file_still_loads_plugins_toml() {
 fn config_lua_errors_name_the_file_and_line() {
     let tmp = Tmp::new("config_err");
     let path = tmp.config_dir().join("config.lua");
-    fs::write(&path, "rt.notify('ok')\nerror('bad config')\n").unwrap();
+    fs::write(&path, "fret.notify('ok')\nerror('bad config')\n").unwrap();
     let mut rt = tmp.runtime();
     let err = rt.load_config_lua(&path).unwrap_err().to_string();
     assert!(
@@ -2296,7 +2302,7 @@ fn config_lua_errors_name_the_file_and_line() {
 #[test]
 fn config_lua_spec_wins_over_plugins_toml_for_same_plugin() {
     let tmp = Tmp::new("config_wins");
-    let module = r#"return { setup = function(o) rt.notify("from " .. o.from) end }"#;
+    let module = r#"return { setup = function(o) fret.notify("from " .. o.from) end }"#;
     let plug = tmp.plugin("same", None, &[("lua/same.lua", module)]);
     fs::write(
         tmp.config_dir().join("plugins.toml"),
@@ -2307,7 +2313,7 @@ fn config_lua_spec_wins_over_plugins_toml_for_same_plugin() {
     fs::write(
         &path,
         format!(
-            r#"rt.pack.add({{ dir = {}, opts = {{ from = "lua" }} }})"#,
+            r#"fret.pack.add({{ dir = {}, opts = {{ from = "lua" }} }})"#,
             lua_path(&plug)
         ),
     )
@@ -2329,7 +2335,7 @@ fn eval_chunk_errors_include_chunk_name() {
 #[test]
 fn lua_types_list_every_mode_event_and_api_function() {
     let out = generate_lua_types(&[]);
-    assert!(out.contains("---@alias rt.SettingName string"));
+    assert!(out.contains("---@alias fret.SettingName string"));
     for event in LuaEvent::ALL {
         assert!(
             out.contains(&format!("\"{}\"", event.as_str())),
@@ -2345,60 +2351,60 @@ fn lua_types_list_every_mode_event_and_api_function() {
         );
     }
     for func in [
-        "rt.set",
-        "rt.get",
-        "rt.theme",
-        "rt.bind",
-        "rt.unbind",
-        "rt.keymap.set",
-        "rt.keymap.del",
-        "rt.command",
-        "rt.on",
-        "rt.off",
-        "rt.group",
-        "rt.defer",
-        "rt.every",
-        "rt.notify",
-        "rt.message",
-        "rt.store",
-        "rt.statusbar.widget",
-        "rt.pack.add",
-        "rt.url",
-        "rt.title",
-        "rt.mode",
-        "rt.tabs",
-        "rt.count",
-        "rt.enter_mode",
-        "rt.select_tab",
-        "rt.close_tab",
-        "rt.move_tab",
-        "rt.run",
-        "rt.open",
-        "rt.history",
-        "rt.bookmarks",
-        "rt.quickmarks",
-        "rt.set_bookmarks",
-        "rt.set_quickmarks",
-        "rt.answer_fileselect",
-        "rt.spawn",
-        "rt.which",
-        "rt.json.encode",
-        "rt.json.decode",
-        "rt.secret.get",
-        "rt.ui.select",
-        "rt.ui.input",
-        "rt.ui.pick_files",
-        "rt.ui.float",
-        "rt.ui.panel",
-        "rt.ui.page",
-        "rt.ui.css",
-        "rt.page.type",
-        "rt.page.key",
-        "rt.page.fill_login",
-        "rt.page.eval",
-        "rt.page.css",
-        "rt.page.selection",
-        "rt.page.hint",
+        "fret.set",
+        "fret.get",
+        "fret.theme",
+        "fret.bind",
+        "fret.unbind",
+        "fret.keymap.set",
+        "fret.keymap.del",
+        "fret.command",
+        "fret.on",
+        "fret.off",
+        "fret.group",
+        "fret.defer",
+        "fret.every",
+        "fret.notify",
+        "fret.message",
+        "fret.store",
+        "fret.statusbar.widget",
+        "fret.pack.add",
+        "fret.url",
+        "fret.title",
+        "fret.mode",
+        "fret.tabs",
+        "fret.count",
+        "fret.enter_mode",
+        "fret.select_tab",
+        "fret.close_tab",
+        "fret.move_tab",
+        "fret.run",
+        "fret.open",
+        "fret.history",
+        "fret.bookmarks",
+        "fret.quickmarks",
+        "fret.set_bookmarks",
+        "fret.set_quickmarks",
+        "fret.answer_fileselect",
+        "fret.spawn",
+        "fret.which",
+        "fret.json.encode",
+        "fret.json.decode",
+        "fret.secret.get",
+        "fret.ui.select",
+        "fret.ui.input",
+        "fret.ui.pick_files",
+        "fret.ui.float",
+        "fret.ui.panel",
+        "fret.ui.page",
+        "fret.ui.css",
+        "fret.page.type",
+        "fret.page.key",
+        "fret.page.fill_login",
+        "fret.page.eval",
+        "fret.page.css",
+        "fret.page.selection",
+        "fret.page.hint",
     ] {
         assert!(out.contains(&format!("function {func}(")), "missing {func}");
     }
@@ -2411,11 +2417,11 @@ fn lua_types_sort_settings_and_mark_map_settings_as_tables() {
         ("a.first".to_owned(), "boolean".to_owned(), "First".to_owned()),
     ];
     let out = generate_lua_types(&settings);
-    assert!(out.contains(r#"---@alias rt.SettingName "a.first"|"z.last""#), "{out}");
-    assert!(out.contains("---@class rt.c.a") && out.contains("---@field first boolean First"));
+    assert!(out.contains(r#"---@alias fret.SettingName "a.first"|"z.last""#), "{out}");
+    assert!(out.contains("---@class fret.c.a") && out.contains("---@field first boolean First"));
 }
 
-/// Every `rt.*` function the type file declares must exist at runtime, so the annotations never drift.
+/// Every `fret.*` function the type file declares must exist at runtime, so the annotations never drift.
 #[test]
 fn lua_types_functions_exist_at_runtime() {
     let tmp = Tmp::new("types_runtime");
@@ -2427,7 +2433,7 @@ fn lua_types_functions_exist_at_runtime() {
         };
         let name = rest.split('(').next().unwrap();
         let path: Vec<&str> = name.split(['.', ':']).collect();
-        if path.len() < 2 || path[0] != "rt" || name.contains(':') {
+        if path.len() < 2 || path[0] != "fret" || name.contains(':') {
             continue;
         }
         let expr = path.join(".");

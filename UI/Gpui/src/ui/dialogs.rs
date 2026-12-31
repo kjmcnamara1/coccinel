@@ -623,7 +623,7 @@ impl Shell {
 
     fn ask_for_download_path(&mut self, request_id: u64, file: String, cx: &mut Context<Self>) {
         let (configured_dir, should_prompt) = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             let raw = app.config.get_str("downloads.location.directory").trim();
             let dir = (!raw.is_empty()).then(|| match (raw.strip_prefix("~/"), std::env::var_os("HOME")) {
                 (Some(rest), Some(home)) => PathBuf::from(home).join(rest),

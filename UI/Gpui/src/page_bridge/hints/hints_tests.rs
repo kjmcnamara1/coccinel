@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Riptide hint coverage: label generation, filtering, auto-follow, rapid mode, targets, paging, `gi`, URL cleanup.
+//! Fret hint coverage: label generation, filtering, auto-follow, rapid mode, targets, paging, `gi`, URL cleanup.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -258,7 +258,7 @@ fn auto_follow_names_parse_with_aliases_and_fall_back_to_always() {
 }
 
 #[test]
-fn hints_config_from_schema_defaults_matches_riptide_defaults() {
+fn hints_config_from_schema_defaults_matches_fret_defaults() {
     // `Config::new` does not touch the disk; the paths only need to be unique.
     let dir = std::env::temp_dir().join(format!("fret-hints-tests-{}", std::process::id()));
     let config = Config::new(ConfigPaths::from_dirs(dir.clone(), dir));

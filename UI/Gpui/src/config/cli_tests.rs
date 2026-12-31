@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Tests for Riptide-compatible command line parsing (`--basedir`, `--paths`, `--target`, `--lua-types`,
+//! Tests for Fret-compatible command line parsing (`--basedir`, `--paths`, `--target`, `--lua-types`,
 //! `:command` arguments, URLs, Hub passthrough, and unknown options).
 
 use std::path::PathBuf;
@@ -61,7 +61,7 @@ fn paths_and_lua_types_flags_are_recorded() {
 }
 
 #[test]
-fn target_accepts_every_riptide_value() {
+fn target_accepts_every_fret_value() {
     assert_eq!(parse(&["--target", "tab"]).target, Some(OpenTarget::Tab));
     assert_eq!(parse(&["--target", "tab-bg"]).target, Some(OpenTarget::TabBg));
     assert_eq!(parse(&["--target", "window"]).target, Some(OpenTarget::Window));

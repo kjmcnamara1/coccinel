@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Riptide caret mode coverage: entering, `h j k l w b e 0 $ gg G` with counts, `v`/`V` selection, `o`, yank text,
+//! Fret caret mode coverage: entering, `h j k l w b e 0 $ gg G` with counts, `v`/`V` selection, `o`, yank text,
 //! the overlay, link lookup and scroll-follow.
 
 use super::*;

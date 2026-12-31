@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The window: modern Zen/Riptide chrome, split panes for the pages underneath, modal input, and overlays.
+//! The window: modern Zen/Fret chrome, split panes for the pages underneath, modal input, and overlays.
 
 mod chrome;
 mod dialogs;
@@ -17,7 +17,7 @@ mod omnibox;
 mod page_input;
 mod palette;
 mod pane;
-mod riptide;
+mod fret;
 mod tabs;
 mod text_field;
 mod theme;
@@ -53,7 +53,7 @@ pub fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     if cli.show_lua_types {
-        print!("{}", riptide::generate_lua_types_for_cli());
+        print!("{}", fret::generate_lua_types_for_cli());
         return Ok(());
     }
 
@@ -72,8 +72,8 @@ pub fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let app = riptide::init_app_runtime(&cli)?;
-    let startup_urls = riptide::resolve_startup_urls(&app, &cli);
+    let app = fret::init_app_runtime(&cli)?;
+    let startup_urls = fret::resolve_startup_urls(&app, &cli);
     let is_private = cli.is_private || cli.target == Some(OpenTarget::Private);
     let is_app_mode = cli.app_url.is_some();
     let app_id = cli
@@ -190,7 +190,7 @@ struct Shell {
     inspector: inspector::Inspector,
     dialogs: dialogs::Dialogs,
     omnibox: omnibox::OmniboxState,
-    pub(super) riptide: riptide::RiptideState,
+    pub(super) fret: fret::FretState,
 }
 
 impl Shell {
@@ -214,7 +214,7 @@ impl Shell {
             inspector: Default::default(),
             dialogs: Default::default(),
             omnibox: Default::default(),
-            riptide: riptide::RiptideState::new(),
+            fret: fret::FretState::new(),
         }
     }
 
@@ -230,7 +230,7 @@ impl Shell {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(50)).await;
                     let ok = cx
-                        .update(|window, cx| ticker_shell.update(cx, |shell, cx| shell.pump_riptide_tick(window, cx)))
+                        .update(|window, cx| ticker_shell.update(cx, |shell, cx| shell.pump_fret_tick(window, cx)))
                         .is_ok();
                     if !ok {
                         break;
@@ -263,14 +263,14 @@ impl Shell {
         let hub = self.hub.clone();
         let release = Arc::new(move |page, bitmap| hub.release_backing_store(page, bitmap));
         self.compositor = Some(PageCompositor::new(window, release)?);
-        self.riptide.tab_bar_focus_handle = Some(cx.focus_handle());
+        self.fret.tab_bar_focus_handle = Some(cx.focus_handle());
 
         // The page surfaces are children of the window's, so they have to go first.
         cx.on_app_quit(|shell, _| {
             if !shell.is_app_mode {
                 shell.auto_save_session_if_enabled(false);
             }
-            let mut app = shell.riptide.app.borrow_mut();
+            let mut app = shell.fret.app.borrow_mut();
             let _ = app.lua.emit_event(LuaEvent::Quit, BTreeMap::new());
             drop(app);
             shell.panes.clear();
@@ -336,7 +336,7 @@ impl Shell {
 
     fn quit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let conditions = self
-            .riptide
+            .fret
             .app
             .borrow()
             .config
@@ -367,7 +367,7 @@ impl Render for Shell {
             let state = &active.state;
             let (title_format, tab_summary, total) = {
                 let fmt = self
-                    .riptide
+                    .fret
                     .app
                     .borrow()
                     .config
@@ -410,7 +410,7 @@ impl Render for Shell {
         }
 
         let model = self.build_chrome_model(window, cx);
-        let root_context = if self.riptide.modal.mode() == Mode::Passthrough {
+        let root_context = if self.fret.modal.mode() == Mode::Passthrough {
             "Passthrough"
         } else {
             "Browser"
@@ -443,7 +443,7 @@ impl Render for Shell {
         let root = self.on_inspector_actions(root, cx);
         let root = self.on_interaction_actions(root, cx);
         let root = self.on_omnibox_actions(root, cx);
-        let root = self.on_riptide_actions(root, cx);
+        let root = self.on_fret_actions(root, cx);
         root.on_action(cx.listener(|shell, _: &TogglePalette, window, cx| shell.toggle_palette(window, cx)))
             .on_action(cx.listener(|shell, _: &EditLocation, window, cx| shell.edit_location(window, cx)))
             .on_action(cx.listener(|shell, _: &ToggleSplit, window, cx| shell.toggle_split(window, cx)))

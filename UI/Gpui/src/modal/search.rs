@@ -25,7 +25,7 @@ impl SearchDirection {
     }
 }
 
-/// Strategy matching Riptide's `search.ignore_case` setting.
+/// Strategy matching Fret's `search.ignore_case` setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum IgnoreCaseMode {
     #[default]

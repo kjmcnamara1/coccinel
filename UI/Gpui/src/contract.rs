@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::ViewId;
 
-/// All twelve modal interaction modes supported by Riptide.
+/// All twelve modal interaction modes supported by Fret.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -109,7 +109,7 @@ impl fmt::Display for Mode {
     }
 }
 
-/// Typed value stored for any Riptide-compatible configuration setting.
+/// Typed value stored for any Fret-compatible configuration setting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SettingValue {
@@ -675,7 +675,7 @@ pub struct FilePickerOverlay {
     pub selected: usize,
 }
 
-/// All events exposed to Lua via `rt.on(event, ...)`.
+/// All events exposed to Lua via `fret.on(event, ...)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LuaEvent {
     Startup,

@@ -183,18 +183,18 @@ fn start_recording_rejects_invalid_registers() {
 fn recording_replaces_previous_register_contents() {
     let mut macros = Macros::new();
     macros.start_recording('a').unwrap();
-    macros.record_key(RiptideKey::from_char('j'));
+    macros.record_key(FretKey::from_char('j'));
     macros.stop_recording();
     macros.start_recording('a').unwrap();
-    macros.record_key(RiptideKey::from_char('k'));
+    macros.record_key(FretKey::from_char('k'));
     macros.stop_recording();
-    assert_eq!(macros.get('a'), Some(&[RiptideKey::from_char('k')][..]));
+    assert_eq!(macros.get('a'), Some(&[FretKey::from_char('k')][..]));
 }
 
 #[test]
 fn record_key_without_recording_is_ignored_and_stop_returns_none() {
     let mut macros = Macros::new();
-    macros.record_key(RiptideKey::from_char('j'));
+    macros.record_key(FretKey::from_char('j'));
     assert_eq!(macros.stop_recording(), None);
     assert_eq!(macros.get('a'), None);
     assert_eq!(macros.recording_register(), None);
@@ -204,10 +204,10 @@ fn record_key_without_recording_is_ignored_and_stop_returns_none() {
 fn starting_a_new_recording_discards_the_unfinished_one() {
     let mut macros = Macros::new();
     macros.start_recording('a').unwrap();
-    macros.record_key(RiptideKey::from_char('j'));
+    macros.record_key(FretKey::from_char('j'));
     macros.start_recording('b').unwrap();
-    macros.record_key(RiptideKey::from_char('k'));
-    assert_eq!(macros.stop_recording(), Some(('b', vec![RiptideKey::from_char('k')])));
+    macros.record_key(FretKey::from_char('k'));
+    assert_eq!(macros.stop_recording(), Some(('b', vec![FretKey::from_char('k')])));
     assert_eq!(macros.get('a'), None);
 }
 
@@ -221,7 +221,7 @@ fn begin_replay_errors_and_last_executed_tracking() {
     assert_eq!(macros.replay_depth(), 0);
 
     macros.start_recording('b').unwrap();
-    macros.record_key(RiptideKey::from_char('j'));
+    macros.record_key(FretKey::from_char('j'));
     macros.stop_recording();
     macros.begin_replay('b').unwrap();
     macros.end_replay();

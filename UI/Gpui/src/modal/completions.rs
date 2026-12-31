@@ -222,7 +222,7 @@ fn skip_leading_flags(rest: &str) -> &str {
     }
 }
 
-/// Generates categorized completion items obeying Riptide completion settings.
+/// Generates categorized completion items obeying Fret completion settings.
 pub fn generate_completions(
     input: &str,
     data: &CompletionData,

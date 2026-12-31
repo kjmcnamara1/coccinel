@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Integration layer wiring Riptide modal input, config, persistence, Lua runtime, page bridge, and chrome into Shell.
+//! Integration layer wiring Fret modal input, config, persistence, Lua runtime, page bridge, and chrome into Shell.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -515,8 +515,8 @@ enum PendingA11y {
     Blur,
 }
 
-/// Per-window Riptide modal, page-bridge, overlay, workspace, and chrome state.
-pub(super) struct RiptideState {
+/// Per-window Fret modal, page-bridge, overlay, workspace, and chrome state.
+pub(super) struct FretState {
     pub(super) app: Rc<RefCell<AppRuntime>>,
     pub(super) modal: ModalEngine,
     pub(super) page_bridge: PageBridgeState,
@@ -591,7 +591,7 @@ pub(super) struct RiptideState {
     fresh_a11y_view: Option<ViewId>,
 }
 
-impl RiptideState {
+impl FretState {
     pub(super) fn new() -> Self {
         let app = app_runtime();
         let mut modal = ModalEngine::new();
@@ -672,7 +672,7 @@ impl RiptideState {
     }
 }
 
-fn riptide_key_to_hub_event(key_name: &str) -> Option<crate::types::KeyEvent> {
+fn fret_key_to_hub_event(key_name: &str) -> Option<crate::types::KeyEvent> {
     let key = parse_key(key_name).ok()?;
     let mut modifiers = 0u8;
     if key.modifiers.alt {
@@ -823,14 +823,14 @@ fn url_segment_ranges(url: &str) -> [(&'static str, std::ops::Range<usize>); 5] 
 }
 
 impl Shell {
-    pub(super) fn on_riptide_actions(&self, root: Div, cx: &Context<Self>) -> Div {
+    pub(super) fn on_fret_actions(&self, root: Div, cx: &Context<Self>) -> Div {
         root.on_action(cx.listener(|shell, _: &ToggleCompact, window, cx| {
-            shell.riptide.compact = !shell.riptide.compact;
+            shell.fret.compact = !shell.fret.compact;
             shell.sync_views(window);
             cx.notify();
         }))
         .on_action(cx.listener(|shell, _: &ToggleSidebarCollapsed, window, cx| {
-            shell.riptide.sidebar_collapsed = !shell.riptide.sidebar_collapsed;
+            shell.fret.sidebar_collapsed = !shell.fret.sidebar_collapsed;
             shell.sync_views(window);
             cx.notify();
         }))
@@ -869,11 +869,11 @@ impl Shell {
     }
 
     pub(super) fn overlay_has_keyboard(&self) -> bool {
-        self.riptide.command_field.is_some()
-            || self.riptide.input_overlay.is_some()
-            || self.riptide.select_overlay.is_some()
-            || self.riptide.file_picker.is_some()
-            || !self.riptide.floats.is_empty()
+        self.fret.command_field.is_some()
+            || self.fret.input_overlay.is_some()
+            || self.fret.select_overlay.is_some()
+            || self.fret.file_picker.is_some()
+            || !self.fret.floats.is_empty()
     }
 
     pub(super) fn active_url(&self) -> String {
@@ -892,16 +892,16 @@ impl Shell {
 
     pub(super) fn push_status_message(&mut self, level: MessageLevel, source: &str, text: impl Into<String>) {
         let text = text.into();
-        let timeout_ms = self.riptide.app.borrow().config.messages_timeout_ms();
+        let timeout_ms = self.fret.app.borrow().config.messages_timeout_ms();
         let expires = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
-        self.riptide.status_message = Some((
+        self.fret.status_message = Some((
             StatusMessage {
                 level,
                 text: text.clone(),
             },
             expires,
         ));
-        self.riptide.app.borrow_mut().push_log(level, source, text);
+        self.fret.app.borrow_mut().push_log(level, source, text);
     }
 
     pub(super) fn emit_lua_event(
@@ -913,7 +913,7 @@ impl Shell {
     ) -> bool {
         let snapshot = self.build_lua_snapshot();
         let (cancelled, actions) = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             app.lua.update_snapshot(snapshot);
             app.lua.emit_event(event, fields)
         };
@@ -927,7 +927,7 @@ impl Shell {
         LuaHostSnapshot {
             url: self.active_url(),
             title: self.active_title(),
-            mode: self.riptide.modal.mode(),
+            mode: self.fret.modal.mode(),
             count: None,
             tabs: self
                 .panes
@@ -946,7 +946,7 @@ impl Shell {
 
     pub(super) fn run_startup_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let should_emit_startup = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             if app.did_emit_startup {
                 false
             } else {
@@ -962,7 +962,7 @@ impl Shell {
 
     pub(super) fn run_pending_startup_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let commands = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             if app.did_run_cli_commands {
                 Vec::new()
             } else {
@@ -977,15 +977,15 @@ impl Shell {
 
     pub(super) fn mark_tab_switching(&mut self) {
         let delay_ms = self
-            .riptide
+            .fret
             .app
             .borrow()
             .config
             .get_int("tabs.show_switching_delay")
             .max(0) as u64;
         if delay_ms > 0 {
-            self.riptide.is_switching_tabs = true;
-            self.riptide.switching_until = Some(Instant::now() + Duration::from_millis(delay_ms));
+            self.fret.is_switching_tabs = true;
+            self.fret.switching_until = Some(Instant::now() + Duration::from_millis(delay_ms));
         }
     }
 
@@ -998,7 +998,7 @@ impl Shell {
             .or_else(|| live.first().copied())
             .unwrap_or(0);
 
-        if let Some(existing) = self.riptide.split_root.take() {
+        if let Some(existing) = self.fret.split_root.take() {
             let mut pruned = Some(existing);
             let existing_views = pruned.as_ref().map(chrome::all_views).unwrap_or_default();
             for view in existing_views {
@@ -1015,13 +1015,13 @@ impl Shell {
                     let shown = views
                         .iter()
                         .copied()
-                        .find(|view| *view == self.riptide.shown_view)
+                        .find(|view| *view == self.fret.shown_view)
                         .unwrap_or(views[0]);
                     chrome::replace_view(&mut root, shown, active_view);
                 }
-                self.riptide.shown_view = active_view;
+                self.fret.shown_view = active_view;
                 self.is_split = chrome::leaf_count(&root) > 1;
-                self.riptide.split_root = Some(root.clone());
+                self.fret.split_root = Some(root.clone());
                 return root;
             }
         }
@@ -1040,14 +1040,14 @@ impl Shell {
         } else {
             SplitNode::Leaf(active_view)
         };
-        self.riptide.shown_view = active_view;
-        self.riptide.split_root = Some(root.clone());
+        self.fret.shown_view = active_view;
+        self.fret.split_root = Some(root.clone());
         root
     }
 
     pub(super) fn sync_engine_settings(&mut self) {
         let patch = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             // The engine keeps dark mode by exact host, so each host that is open or named gets the value that the
             // patterns give it.
             const DARK: &str = "colors.webpage.darkmode.enabled";
@@ -1070,19 +1070,19 @@ impl Shell {
                     (host, enabled)
                 })
                 .collect();
-            self.riptide
+            self.fret
                 .page_bridge
                 .settings_sync
                 .build_full_patch(&app.config, &dark_per_host)
         };
         if !patch.is_empty() {
-            self.riptide.page_bridge.settings_sync.apply_to_hub(&self.hub, &patch);
+            self.fret.page_bridge.settings_sync.apply_to_hub(&self.hub, &patch);
         }
     }
 
     pub(super) fn auto_save_session_if_enabled(&mut self, force: bool) {
         let (enabled, name) = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             (
                 app.config.auto_save_session(),
                 app.config.session_default_name().to_owned(),
@@ -1093,7 +1093,7 @@ impl Shell {
         }
         let session = self.capture_session(&name);
         let result = self
-            .riptide
+            .fret
             .app
             .borrow()
             .sessions
@@ -1101,7 +1101,7 @@ impl Shell {
         if let Err(error) = result {
             self.push_status_message(MessageLevel::Warning, "session", format!("Save failed: {error}"));
         }
-        self.riptide.last_autosave = Instant::now();
+        self.fret.last_autosave = Instant::now();
     }
 
     fn capture_session(&self, name: &str) -> Session {
@@ -1124,17 +1124,17 @@ impl Shell {
             version: 1,
             name: name.to_owned(),
             windows: vec![SessionWindow {
-                active_workspace_id: self.riptide.active_workspace_id,
+                active_workspace_id: self.fret.active_workspace_id,
                 private: self.is_private,
                 tabs,
-                workspaces: self.riptide.workspaces.clone(),
-                split_layout: self.riptide.split_root.clone(),
+                workspaces: self.fret.workspaces.clone(),
+                split_layout: self.fret.split_root.clone(),
             }],
         }
     }
 
     /// Periodic 50 ms pump driving smooth scroll steps, modal/hint timeouts, Lua timers/async, watcher, and autosave.
-    pub(super) fn pump_riptide_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pump_fret_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let now_ms = unix_ms();
         let mut dirty = false;
@@ -1145,20 +1145,20 @@ impl Shell {
         // Tick modal partial-key / keyhint timeout.
         let url = self.active_url();
         let modal_changed = {
-            let app = self.riptide.app.borrow();
-            self.riptide.modal.tick_timeout(now, &app.config, &url)
+            let app = self.fret.app.borrow();
+            self.fret.modal.tick_timeout(now, &app.config, &url)
         };
         dirty |= modal_changed;
 
         // Tick hint auto-follow timeout.
-        if let Some(outcome) = self.riptide.page_bridge.hints.poll_timeout(now_ms) {
+        if let Some(outcome) = self.fret.page_bridge.hints.poll_timeout(now_ms) {
             self.handle_hint_outcome(outcome, window, cx);
             dirty = true;
         }
 
         // Poll Lua timers and async completions.
         let lua_actions = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             let mut actions = app.lua.poll_timers(now);
             actions.extend(app.lua.poll_async());
             actions
@@ -1169,11 +1169,11 @@ impl Shell {
         }
 
         // Poll config watcher roughly once per second.
-        if now.duration_since(self.riptide.last_watch_poll) >= WATCH_POLL_INTERVAL {
-            self.riptide.last_watch_poll = now;
-            let should_watch = self.riptide.app.borrow().config.config_watch();
+        if now.duration_since(self.fret.last_watch_poll) >= WATCH_POLL_INTERVAL {
+            self.fret.last_watch_poll = now;
+            let should_watch = self.fret.app.borrow().config.config_watch();
             if should_watch {
-                let events = self.riptide.app.borrow_mut().watcher.poll();
+                let events = self.fret.app.borrow_mut().watcher.poll();
                 if !events.is_empty() {
                     let reload_lua = events
                         .iter()
@@ -1185,29 +1185,29 @@ impl Shell {
         }
 
         // Expire transient status message.
-        if let Some((_, Some(deadline))) = &self.riptide.status_message
+        if let Some((_, Some(deadline))) = &self.fret.status_message
             && *deadline <= now
         {
-            self.riptide.status_message = None;
+            self.fret.status_message = None;
             dirty = true;
         }
 
         // Expire tabs.show = "switching" visibility window.
-        if let Some(deadline) = self.riptide.switching_until
+        if let Some(deadline) = self.fret.switching_until
             && deadline <= now
         {
-            self.riptide.switching_until = None;
-            self.riptide.is_switching_tabs = false;
+            self.fret.switching_until = None;
+            self.fret.is_switching_tabs = false;
             dirty = true;
         }
 
         // Expire tabs.autoshow hover reveal after pointer leaves the bar.
-        if let Some(deadline) = self.riptide.tab_bar_hide_at
+        if let Some(deadline) = self.fret.tab_bar_hide_at
             && deadline <= now
         {
-            self.riptide.tab_bar_hide_at = None;
-            if !self.riptide.tab_bar_focus.active && self.riptide.tab_bar_hover_revealed {
-                self.riptide.tab_bar_hover_revealed = false;
+            self.fret.tab_bar_hide_at = None;
+            if !self.fret.tab_bar_focus.active && self.fret.tab_bar_hover_revealed {
+                self.fret.tab_bar_hover_revealed = false;
                 self.sync_views(window);
                 dirty = true;
             }
@@ -1215,7 +1215,7 @@ impl Shell {
 
         // Periodic session autosave.
         let (autosave_enabled, interval_ms, auto_unload_minutes) = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             (
                 app.config.auto_save_session(),
                 app.config.auto_save_interval_ms(),
@@ -1224,7 +1224,7 @@ impl Shell {
         };
         if autosave_enabled
             && interval_ms > 0
-            && now.duration_since(self.riptide.last_autosave) >= Duration::from_millis(interval_ms as u64)
+            && now.duration_since(self.fret.last_autosave) >= Duration::from_millis(interval_ms as u64)
         {
             self.auto_save_session_if_enabled(false);
         }
@@ -1233,7 +1233,7 @@ impl Shell {
         if auto_unload_minutes > 0 {
             let threshold = Duration::from_secs(auto_unload_minutes as u64 * 60);
             let split_views = self
-                .riptide
+                .fret
                 .split_root
                 .as_ref()
                 .map(chrome::all_views)
@@ -1268,7 +1268,7 @@ impl Shell {
 
     pub(super) fn reload_configuration(&mut self, reload_lua: bool, window: &mut Window, cx: &mut Context<Self>) {
         let lua_actions = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             if let Err(error) = app.config.reload() {
                 app.push_log(MessageLevel::Warning, "config", format!("Reload failed: {error}"));
             }
@@ -1292,8 +1292,8 @@ impl Shell {
             self.apply_lua_actions(lua_actions, window, cx);
         }
         let mut next_modal = ModalEngine::new();
-        self.riptide.app.borrow().sync_modal(&mut next_modal);
-        self.riptide.modal = next_modal;
+        self.fret.app.borrow().sync_modal(&mut next_modal);
+        self.fret.modal = next_modal;
         self.sync_engine_settings();
         self.emit_lua_event(LuaEvent::ThemeChanged, BTreeMap::new(), window, cx);
         self.push_status_message(MessageLevel::Info, "config", "Configuration reloaded");
@@ -1301,8 +1301,8 @@ impl Shell {
     }
 
     pub(super) fn should_forward_key_up(&mut self, event: &KeyUpEvent) -> bool {
-        let mode = self.riptide.modal.mode();
-        matches!(mode, Mode::Insert | Mode::Passthrough) || self.riptide.forwarded_keys.remove(&event.keystroke.key)
+        let mode = self.fret.modal.mode();
+        matches!(mode, Mode::Insert | Mode::Passthrough) || self.fret.forwarded_keys.remove(&event.keystroke.key)
     }
 
     /// Routes pane key-down events through active overlays, Lua hooks, and `ModalEngine`.
@@ -1323,9 +1323,9 @@ impl Shell {
 
         if let Some(shortcut) = canonical_extension_shortcut(event) {
             let matches = if self.is_private {
-                self.riptide.extension_private_shortcuts.iter().any(|s| s == &shortcut)
+                self.fret.extension_private_shortcuts.iter().any(|s| s == &shortcut)
             } else {
-                self.riptide.extension_shortcuts.iter().any(|s| s == &shortcut)
+                self.fret.extension_shortcuts.iter().any(|s| s == &shortcut)
             };
             if matches && let Some(view) = self.panes.get(self.active).map(|p| p.view) {
                 self.hub.extension_command_activated(view, &shortcut);
@@ -1334,17 +1334,17 @@ impl Shell {
         }
 
         let key_spec = format_gpui_key_spec(event);
-        let mode = self.riptide.modal.mode();
+        let mode = self.fret.modal.mode();
         if mode == Mode::Normal
-            && self.riptide.modal.pending_keypress_display().is_empty()
-            && self.riptide.search_highlighted
+            && self.fret.modal.pending_keypress_display().is_empty()
+            && self.fret.search_highlighted
         {
             let key_lower = event.keystroke.key.to_ascii_lowercase();
             if key_lower == "escape" {
                 self.with_active_view(crate::hub::Hub::find_in_page_end);
-                self.riptide.search_highlighted = false;
-                self.riptide.search_match_index = None;
-                self.riptide.search_match_total = None;
+                self.fret.search_highlighted = false;
+                self.fret.search_match_index = None;
+                self.fret.search_match_total = None;
                 cx.notify();
                 return false;
             }
@@ -1354,7 +1354,7 @@ impl Shell {
             }
         }
         let lazy_actions = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             if app.lua.has_lazy_key(mode, &key_spec) {
                 app.lua.trigger_lazy_key(mode, &key_spec).unwrap_or_default()
             } else {
@@ -1377,8 +1377,8 @@ impl Shell {
 
         let url = self.active_url();
         let outcome = {
-            let app = self.riptide.app.borrow();
-            self.riptide
+            let app = self.fret.app.borrow();
+            self.fret
                 .modal
                 .handle_gpui_keystroke(&event.keystroke, window.modifiers().shift, &url, &app.config)
         };
@@ -1392,7 +1392,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = event.keystroke.key.as_str();
-        if let Some(select) = self.riptide.select_overlay.clone() {
+        if let Some(select) = self.fret.select_overlay.clone() {
             if key == "escape" {
                 self.dismiss_prompt_overlay(window, cx);
                 return true;
@@ -1416,7 +1416,7 @@ impl Shell {
             }
             return true;
         }
-        if let Some(picker) = self.riptide.file_picker.as_mut() {
+        if let Some(picker) = self.fret.file_picker.as_mut() {
             let picker_id = picker.id;
             match key {
                 "escape" => self.dismiss_prompt_overlay(window, cx),
@@ -1442,11 +1442,11 @@ impl Shell {
             }
             return true;
         }
-        if let Some(float_id) = self.riptide.floats.last().map(|float| float.id) {
+        if let Some(float_id) = self.fret.floats.last().map(|float| float.id) {
             if key == "escape" || key == "q" {
-                self.riptide.floats.pop();
+                self.fret.floats.pop();
                 let actions = self
-                    .riptide
+                    .fret
                     .app
                     .borrow_mut()
                     .lua
@@ -1458,7 +1458,7 @@ impl Shell {
                 return true;
             }
             let actions = {
-                let mut app = self.riptide.app.borrow_mut();
+                let mut app = self.fret.app.borrow_mut();
                 if app.lua.float_has_key(float_id, key) {
                     app.lua.invoke_float_key(float_id, key).unwrap_or_default()
                 } else {
@@ -1470,31 +1470,31 @@ impl Shell {
             }
             return true;
         }
-        if let Some(panel_idx) = self.riptide.panels.iter().position(|panel| panel.is_focused) {
+        if let Some(panel_idx) = self.fret.panels.iter().position(|panel| panel.is_focused) {
             let (panel_id, line_count, cursor_line) = {
-                let panel = &self.riptide.panels[panel_idx];
+                let panel = &self.fret.panels[panel_idx];
                 (panel.id, panel.lines.len(), panel.cursor_line)
             };
             if key == "escape" {
-                self.riptide.panels[panel_idx].is_focused = false;
+                self.fret.panels[panel_idx].is_focused = false;
                 self.sync_views(window);
                 cx.notify();
                 return true;
             }
             if key == "j" || key == "down" {
                 if line_count > 0 {
-                    self.riptide.panels[panel_idx].cursor_line = (cursor_line + 1).min(line_count - 1);
+                    self.fret.panels[panel_idx].cursor_line = (cursor_line + 1).min(line_count - 1);
                     cx.notify();
                 }
                 return true;
             }
             if key == "k" || key == "up" {
-                self.riptide.panels[panel_idx].cursor_line = cursor_line.saturating_sub(1);
+                self.fret.panels[panel_idx].cursor_line = cursor_line.saturating_sub(1);
                 cx.notify();
                 return true;
             }
             let actions = {
-                let mut app = self.riptide.app.borrow_mut();
+                let mut app = self.fret.app.borrow_mut();
                 if app.lua.panel_has_key(panel_id, key) {
                     app.lua.invoke_panel_key(panel_id, key, cursor_line).unwrap_or_default()
                 } else {
@@ -1518,7 +1518,7 @@ impl Shell {
     ) -> bool {
         match outcome {
             ModalOutcome::ForwardToPage => {
-                self.riptide.forwarded_keys.insert(key_name.to_owned());
+                self.fret.forwarded_keys.insert(key_name.to_owned());
                 true
             }
             ModalOutcome::Swallow | ModalOutcome::Pending => {
@@ -1563,10 +1563,10 @@ impl Shell {
                         self.dismiss_prompt_overlay(window, cx);
                     }
                     PromptKeyAction::Accept | PromptKeyAction::Yes => {
-                        if self.riptide.input_overlay.is_some() {
+                        if self.fret.input_overlay.is_some() {
                             self.submit_input_overlay(window, cx);
                         } else {
-                            let _ = self.riptide.modal.leave_mode();
+                            let _ = self.fret.modal.leave_mode();
                         }
                     }
                     _ => {}
@@ -1578,7 +1578,7 @@ impl Shell {
                 if let Some(pane) = self.panes.get(self.active) {
                     let url = pane.state.url.clone();
                     let tab_id = pane.view;
-                    if let Err(error) = self.riptide.modal.marks_mut().set(tab_id, reg, url, 0.0, 0.0) {
+                    if let Err(error) = self.fret.modal.marks_mut().set(tab_id, reg, url, 0.0, 0.0) {
                         self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
                     } else {
                         self.push_status_message(MessageLevel::Info, "marks", format!("Mark '{reg}' set"));
@@ -1591,7 +1591,7 @@ impl Shell {
                 if let Some(pane) = self.panes.get(self.active) {
                     let tab_id = pane.view;
                     let current_url = pane.state.url.clone();
-                    match self.riptide.modal.marks_mut().jump(tab_id, reg, &current_url, 0.0, 0.0) {
+                    match self.fret.modal.marks_mut().jump(tab_id, reg, &current_url, 0.0, 0.0) {
                         Ok(crate::modal::MarkTarget::Local(mark)) => {
                             let url = mark.url;
                             self.load_url(tab_id, &url);
@@ -1625,8 +1625,8 @@ impl Shell {
             ModalOutcome::MacroRun(reg) => {
                 let url = self.active_url();
                 let replayed = {
-                    let app = self.riptide.app.borrow();
-                    self.riptide.modal.replay_macro(reg, &url, &app.config)
+                    let app = self.fret.app.borrow();
+                    self.fret.modal.replay_macro(reg, &url, &app.config)
                 };
                 match replayed {
                     Ok(outcomes) => {
@@ -1655,23 +1655,23 @@ impl Shell {
 
     fn handle_mode_transition(&mut self, from: Mode, to: Mode, window: &mut Window, cx: &mut Context<Self>) {
         if from == Mode::Hint && to != Mode::Hint {
-            self.riptide.page_bridge.hints.cancel();
-            self.riptide.active_hint_request_id = None;
+            self.fret.page_bridge.hints.cancel();
+            self.fret.active_hint_request_id = None;
         }
         if from == Mode::Caret && to != Mode::Caret {
-            self.riptide.page_bridge.caret.exit();
+            self.fret.page_bridge.caret.exit();
         }
         if from == Mode::Insert && to != Mode::Insert {
             self.blur_active_page_focus();
         }
         if from == Mode::Command && to != Mode::Command {
-            self.riptide.command_field = None;
-            self.riptide._command_sub = None;
-            self.riptide.completion_state.set_items(Vec::new());
-            self.riptide.last_command_text.clear();
-            self.riptide.command_is_search = false;
+            self.fret.command_field = None;
+            self.fret._command_sub = None;
+            self.fret.completion_state.set_items(Vec::new());
+            self.fret.last_command_text.clear();
+            self.fret.command_is_search = false;
         }
-        if to == Mode::Caret && !self.riptide.page_bridge.caret.is_active() {
+        if to == Mode::Caret && !self.fret.page_bridge.caret.is_active() {
             self.enter_caret_now(false, window, cx);
         }
         let mut fields = BTreeMap::new();
@@ -1686,7 +1686,7 @@ impl Shell {
     }
 
     pub(super) fn run_command_line(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.riptide.modal.take_count();
+        let count = self.fret.modal.take_count();
         self.run_command_line_with_count(line, count, window, cx);
     }
 
@@ -1709,14 +1709,14 @@ impl Shell {
 
         let url = self.active_url();
         let max_hist = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             CommandHistory::max_items_from_config(&app.config, &url)
         };
-        self.riptide.modal.command_history_mut().push(trimmed, max_hist);
+        self.fret.modal.command_history_mut().push(trimmed, max_hist);
 
         let parsed = {
-            let app = self.riptide.app.borrow();
-            self.riptide.modal.parse_command_line(trimmed, count, &url, &app.config)
+            let app = self.fret.app.borrow();
+            self.fret.modal.parse_command_line(trimmed, count, &url, &app.config)
         };
         let repeat_count = count.unwrap_or(1).max(1);
         match parsed {
@@ -1776,56 +1776,56 @@ impl Shell {
         let focus = field.read(cx).focus.clone();
         let sub = cx.observe(&field, |shell, field, cx| {
             let text = field.read(cx).text.clone();
-            if shell.riptide.command_is_search {
+            if shell.fret.command_is_search {
                 let url = shell.active_url();
                 let incremental = {
-                    let app = shell.riptide.app.borrow();
+                    let app = shell.fret.app.borrow();
                     crate::modal::SearchState::is_incremental(&app.config, &url)
                 };
                 if incremental && !text.is_empty() {
-                    let backward = shell.riptide.command_search_backward;
+                    let backward = shell.fret.command_search_backward;
                     let dir = if backward {
                         crate::modal::SearchDirection::Backward
                     } else {
                         crate::modal::SearchDirection::Forward
                     };
-                    let app = shell.riptide.app.borrow();
+                    let app = shell.fret.app.borrow();
                     let _ = shell
-                        .riptide
+                        .fret
                         .modal
                         .search_mut()
                         .incremental_preview(&text, dir, &app.config, &url);
-                    shell.riptide.search_highlighted = true;
-                    shell.riptide.search_match_index = Some(0);
+                    shell.fret.search_highlighted = true;
+                    shell.fret.search_match_index = Some(0);
                     shell.with_active_view(|hub, view| hub.find_in_page(view, &text));
                 }
             } else {
                 // GPUI delivers observer callbacks asynchronously after sync_command_field_text returns,
                 // so skip refreshes when the field matches the last programmatic or refreshed text.
-                if text == shell.riptide.last_command_text {
+                if text == shell.fret.last_command_text {
                     return;
                 }
-                shell.riptide.last_command_text = text.clone();
+                shell.fret.last_command_text = text.clone();
                 let cursor = text.len();
-                shell.riptide.modal.set_command_text(text.clone(), cursor);
+                shell.fret.modal.set_command_text(text.clone(), cursor);
                 shell.refresh_command_completions(&text);
             }
             cx.notify();
         });
-        self.riptide.command_prefix = prefix.to_owned();
-        self.riptide.command_is_search = is_search;
-        self.riptide.command_search_backward = backward;
-        self.riptide.last_command_text = initial.to_owned();
-        self.riptide.command_field = Some(field);
-        self.riptide._command_sub = Some(sub);
-        if self.riptide.modal.mode() != Mode::Command {
-            let _ = self.riptide.modal.enter_mode(Mode::Command);
+        self.fret.command_prefix = prefix.to_owned();
+        self.fret.command_is_search = is_search;
+        self.fret.command_search_backward = backward;
+        self.fret.last_command_text = initial.to_owned();
+        self.fret.command_field = Some(field);
+        self.fret._command_sub = Some(sub);
+        if self.fret.modal.mode() != Mode::Command {
+            let _ = self.fret.modal.enter_mode(Mode::Command);
         }
         if !is_search {
-            self.riptide.modal.set_command_text(initial, cursor_end);
+            self.fret.modal.set_command_text(initial, cursor_end);
             self.refresh_command_completions(initial);
         } else {
-            self.riptide.completion_state.set_items(Vec::new());
+            self.fret.completion_state.set_items(Vec::new());
         }
         window.focus(&focus, cx);
         self.sync_views(window);
@@ -1833,42 +1833,42 @@ impl Shell {
     }
 
     fn sync_command_field_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Some(field) = self.riptide.command_field.clone() {
-            self.riptide.last_command_text = text.to_owned();
+        if let Some(field) = self.fret.command_field.clone() {
+            self.fret.last_command_text = text.to_owned();
             let len = text.len();
             field.update(cx, |field, cx| field.set_text(text.to_owned(), len..len, cx));
         }
     }
 
     fn dismiss_command_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.riptide.command_field = None;
-        self.riptide._command_sub = None;
-        self.riptide.command_is_search = false;
-        self.riptide.last_command_text.clear();
-        self.riptide.completion_state.set_items(Vec::new());
-        let _ = self.riptide.modal.take_pending_command_count();
-        if self.riptide.modal.mode() == Mode::Command {
-            let _ = self.riptide.modal.leave_mode();
+        self.fret.command_field = None;
+        self.fret._command_sub = None;
+        self.fret.command_is_search = false;
+        self.fret.last_command_text.clear();
+        self.fret.completion_state.set_items(Vec::new());
+        let _ = self.fret.modal.take_pending_command_count();
+        if self.fret.modal.mode() == Mode::Command {
+            let _ = self.fret.modal.leave_mode();
         }
         self.focus_pane(self.active, window, cx);
     }
 
     fn submit_command_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.riptide.command_field.clone() else {
+        let Some(field) = self.fret.command_field.clone() else {
             return;
         };
         let text = field.read(cx).text.clone();
-        let is_search = self.riptide.command_is_search;
-        let backward = self.riptide.command_search_backward;
-        let pending_count = self.riptide.modal.take_pending_command_count();
+        let is_search = self.fret.command_is_search;
+        let backward = self.fret.command_search_backward;
+        let pending_count = self.fret.modal.take_pending_command_count();
         // Enter in :tab-select takes the top tab of the list when none is chosen.
         let picks_top = text.split_whitespace().next() == Some("tab-select");
         let selected_value = self
-            .riptide
+            .fret
             .completion_state
             .selected
             .or(picks_top.then_some(0))
-            .and_then(|idx| self.riptide.completion_state.items.get(idx))
+            .and_then(|idx| self.fret.completion_state.items.get(idx))
             .map(|item| item.value.clone());
         self.dismiss_command_overlay(window, cx);
         if is_search {
@@ -1892,7 +1892,7 @@ impl Shell {
             return;
         };
         let node_id = self
-            .riptide
+            .fret
             .page_bridge
             .trees
             .tree(view)
@@ -1901,7 +1901,7 @@ impl Shell {
             self.hub
                 .perform_accessibility_action(view, node_id, "blur", AccessibilityActionValue::Empty);
         } else {
-            self.riptide.pending_a11y = Some(PendingA11y::Blur);
+            self.fret.pending_a11y = Some(PendingA11y::Blur);
             self.hub.request_accessibility_tree(view);
         }
     }
@@ -1909,26 +1909,26 @@ impl Shell {
     fn move_command_completion(&mut self, next: bool, mark: bool, cx: &mut Context<Self>) {
         let url = self.active_url();
         let multi = self
-            .riptide
+            .fret
             .app
             .borrow()
             .config
             .get_bool_for_url("completion.multi_select", &url);
         let picked_value = if next {
-            self.riptide
+            self.fret
                 .completion_state
                 .focus_next(mark, multi)
                 .map(|item| item.value.clone())
         } else {
-            self.riptide
+            self.fret
                 .completion_state
                 .focus_prev(mark, multi)
                 .map(|item| item.value.clone())
         };
         if let Some(value) = picked_value {
-            self.riptide.command_scroll_to_selected.set(true);
+            self.fret.command_scroll_to_selected.set(true);
             let current = self
-                .riptide
+                .fret
                 .command_field
                 .as_ref()
                 .map(|f| f.read(cx).text.clone())
@@ -1946,30 +1946,30 @@ impl Shell {
     fn toggle_command_completion_mark(&mut self, cx: &mut Context<Self>) {
         let url = self.active_url();
         let multi = self
-            .riptide
+            .fret
             .app
             .borrow()
             .config
             .get_bool_for_url("completion.multi_select", &url);
-        self.riptide.completion_state.toggle_mark(multi);
+        self.fret.completion_state.toggle_mark(multi);
         cx.notify();
     }
 
     fn step_command_history(&mut self, older: bool, cx: &mut Context<Self>) {
         let current = self
-            .riptide
+            .fret
             .command_field
             .as_ref()
             .map(|f| f.read(cx).text.clone())
             .unwrap_or_default();
         let replacement = if older {
-            self.riptide
+            self.fret
                 .modal
                 .command_history_mut()
                 .prev(&current)
                 .map(str::to_owned)
         } else {
-            self.riptide.modal.command_history_mut().next().map(str::to_owned)
+            self.fret.modal.command_history_mut().next().map(str::to_owned)
         };
         if let Some(text) = replacement {
             self.sync_command_field_text(&text, cx);
@@ -2002,7 +2002,7 @@ impl Shell {
     }
 
     fn real_tab_indices(&self) -> Vec<usize> {
-        let ws_id = self.riptide.active_workspace_id;
+        let ws_id = self.fret.active_workspace_id;
         self.panes
             .iter()
             .enumerate()
@@ -2012,9 +2012,9 @@ impl Shell {
 
     /// Real tab indices for `J`/`K` navigation in the active workspace, skipping tabs in collapsed groups after the group's first tab.
     fn navigable_tab_indices(&self) -> Vec<usize> {
-        let ws_id = self.riptide.active_workspace_id;
+        let ws_id = self.fret.active_workspace_id;
         let collapsed: HashSet<u64> = self
-            .riptide
+            .fret
             .groups
             .iter()
             .filter(|g| g.collapsed)
@@ -2049,7 +2049,7 @@ impl Shell {
         let url = self.active_url();
         let history_limit = {
             let max_items = self
-                .riptide
+                .fret
                 .app
                 .borrow()
                 .config
@@ -2059,9 +2059,9 @@ impl Shell {
         let history = self.history_entries_for_completion(history_limit);
         let bookmarks = self.bookmarks_for_completion();
         let tabs = self.tabs_by_recent_use();
-        let commands = self.riptide.modal.commands().all_commands();
+        let commands = self.fret.modal.commands().all_commands();
         let items = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             let settings: Vec<ModalSettingEntry> = all_settings()
                 .iter()
                 .map(|meta| ModalSettingEntry {
@@ -2126,8 +2126,8 @@ impl Shell {
             };
             generate_completions(input, &data, &app.config, &url, true)
         };
-        self.riptide.completion_state.set_items(items);
-        self.riptide.command_scroll_to_selected.set(true);
+        self.fret.completion_state.set_items(items);
+        self.fret.command_scroll_to_selected.set(true);
     }
 
     fn run_search(&mut self, pattern: &str, backward: bool) {
@@ -2141,12 +2141,12 @@ impl Shell {
             crate::modal::SearchDirection::Forward
         };
         {
-            let app = self.riptide.app.borrow();
-            let _ = self.riptide.modal.search_mut().start(pattern, dir, &app.config, &url);
+            let app = self.fret.app.borrow();
+            let _ = self.fret.modal.search_mut().start(pattern, dir, &app.config, &url);
         }
-        self.riptide.search_highlighted = true;
-        self.riptide.search_match_index = Some(0);
-        self.riptide.search_match_total = None;
+        self.fret.search_highlighted = true;
+        self.fret.search_match_index = Some(0);
+        self.fret.search_match_total = None;
         self.with_active_view(|hub, view| {
             hub.find_in_page(view, pattern);
             if backward {
@@ -2158,7 +2158,7 @@ impl Shell {
     fn scroll_to_perc_with_tree(&mut self, perc: f64, horizontal: bool, cx: &mut Context<Self>) {
         let url = self.active_url();
         let scroll_cfg = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             ScrollConfig::from_config(&app.config, Some(&url))
         };
         let vp = self.active_viewport_css();
@@ -2189,11 +2189,11 @@ impl Shell {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
-        let query = self.riptide.modal.search().last_pattern().unwrap_or_default().to_owned();
+        let query = self.fret.modal.search().last_pattern().unwrap_or_default().to_owned();
         if query.is_empty() {
             return;
         }
-        let Some(match_index) = self.riptide.search_match_index else {
+        let Some(match_index) = self.fret.search_match_index else {
             return;
         };
         let Some(tree) = self.fresh_accessibility_tree(view, PendingA11y::FollowSearchMatch { open_in_new_tab }) else {
@@ -2262,12 +2262,12 @@ impl Shell {
     /// Returns the view's accessibility tree if it arrived for this request, or requests one and runs `pending` on arrival.
     /// Bounds in a kept tree go stale when the page scrolls, and scrolling sends no tree change.
     fn fresh_accessibility_tree(&mut self, view: ViewId, pending: PendingA11y) -> Option<A11yTree> {
-        if self.riptide.fresh_a11y_view.take() == Some(view)
-            && let Some(tree) = self.riptide.page_bridge.trees.tree(view)
+        if self.fret.fresh_a11y_view.take() == Some(view)
+            && let Some(tree) = self.fret.page_bridge.trees.tree(view)
         {
             return Some(tree.clone());
         }
-        self.riptide.pending_a11y = Some(pending);
+        self.fret.pending_a11y = Some(pending);
         self.hub.request_accessibility_tree(view);
         None
     }
@@ -2297,18 +2297,18 @@ impl Shell {
         };
         let url = self.active_url();
         let config = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             HintsConfig::from_config(&app.config, Some(&url))
         };
         let viewport = self.active_viewport_css();
-        self.riptide.page_bridge.hints = HintsSession::start(&tree, viewport, group, target, rapid, config);
-        self.riptide.active_hint_request_id = request_id;
-        if self.riptide.page_bridge.hints.is_active() {
-            let _ = self.riptide.modal.enter_mode(Mode::Hint);
+        self.fret.page_bridge.hints = HintsSession::start(&tree, viewport, group, target, rapid, config);
+        self.fret.active_hint_request_id = request_id;
+        if self.fret.page_bridge.hints.is_active() {
+            let _ = self.fret.modal.enter_mode(Mode::Hint);
             self.sync_views(window);
         } else {
             // The engine entered hint mode when the key was pressed; with nothing to pick, leave it.
-            let _ = self.riptide.modal.enter_mode(Mode::Normal);
+            let _ = self.fret.modal.enter_mode(Mode::Normal);
             self.push_status_message(MessageLevel::Info, "hints", "No matching hints on page");
         }
         cx.notify();
@@ -2317,11 +2317,11 @@ impl Shell {
     fn handle_hint_key_action(&mut self, action: HintKeyAction, window: &mut Window, cx: &mut Context<Self>) {
         let now_ms = unix_ms();
         let outcome = match action {
-            HintKeyAction::PushChar(ch) => self.riptide.page_bridge.hints.handle_char(ch, now_ms),
-            HintKeyAction::PopChar => self.riptide.page_bridge.hints.handle_backspace(),
-            HintKeyAction::FollowActive => self.riptide.page_bridge.hints.confirm(),
+            HintKeyAction::PushChar(ch) => self.fret.page_bridge.hints.handle_char(ch, now_ms),
+            HintKeyAction::PopChar => self.fret.page_bridge.hints.handle_backspace(),
+            HintKeyAction::FollowActive => self.fret.page_bridge.hints.confirm(),
             HintKeyAction::Cancel => {
-                self.riptide.page_bridge.hints.cancel();
+                self.fret.page_bridge.hints.cancel();
                 HintKeyOutcome::Cancelled
             }
         };
@@ -2332,10 +2332,10 @@ impl Shell {
         match outcome {
             HintKeyOutcome::Updated | HintKeyOutcome::NoMatch => {}
             HintKeyOutcome::Cancelled => {
-                let req_id = self.riptide.active_hint_request_id.take();
+                let req_id = self.fret.active_hint_request_id.take();
                 if let Some(request_id) = req_id {
                     let actions = self
-                        .riptide
+                        .fret
                         .app
                         .borrow_mut()
                         .lua
@@ -2343,17 +2343,17 @@ impl Shell {
                         .unwrap_or_default();
                     self.apply_lua_actions(actions, window, cx);
                 }
-                if self.riptide.modal.mode() == Mode::Hint {
-                    let _ = self.riptide.modal.leave_mode();
+                if self.fret.modal.mode() == Mode::Hint {
+                    let _ = self.fret.modal.leave_mode();
                 }
             }
             HintKeyOutcome::Resolved(resolution) => {
-                let is_rapid = self.riptide.page_bridge.hints.is_rapid();
+                let is_rapid = self.fret.page_bridge.hints.is_rapid();
                 self.apply_hint_resolution(resolution, window, cx);
-                if !is_rapid && self.riptide.modal.mode() == Mode::Hint {
-                    let _ = self.riptide.modal.leave_mode();
-                    self.riptide.page_bridge.hints.cancel();
-                    self.riptide.active_hint_request_id = None;
+                if !is_rapid && self.fret.modal.mode() == Mode::Hint {
+                    let _ = self.fret.modal.leave_mode();
+                    self.fret.page_bridge.hints.cancel();
+                    self.fret.active_hint_request_id = None;
                 }
             }
         }
@@ -2440,7 +2440,7 @@ impl Shell {
             HintResolution::FocusNode(node_id) => {
                 self.hub
                     .perform_accessibility_action(view, node_id, "focus", AccessibilityActionValue::Empty);
-                let _ = self.riptide.modal.enter_mode(Mode::Insert);
+                let _ = self.fret.modal.enter_mode(Mode::Insert);
             }
             HintResolution::OpenUrl(url, target) => self.open_url_with_target(&url, target, window, cx),
             HintResolution::Yank(text, primary) => {
@@ -2468,9 +2468,9 @@ impl Shell {
                 self.request_inspector(view, InspectorRequest::Inspect(node_id), window, cx)
             }
             HintResolution::LuaPicked { request_id, url, text } => {
-                self.riptide.active_hint_request_id = None;
+                self.fret.active_hint_request_id = None;
                 let actions = self
-                    .riptide
+                    .fret
                     .app
                     .borrow_mut()
                     .lua
@@ -2489,11 +2489,11 @@ impl Shell {
             return;
         };
         let viewport = self.active_viewport_css();
-        if self.riptide.page_bridge.caret.enter(&tree, viewport).is_some() {
+        if self.fret.page_bridge.caret.enter(&tree, viewport).is_some() {
             if line {
-                self.riptide.page_bridge.caret.toggle_line_selection();
+                self.fret.page_bridge.caret.toggle_line_selection();
             }
-            let _ = self.riptide.modal.enter_mode(Mode::Caret);
+            let _ = self.fret.modal.enter_mode(Mode::Caret);
             self.sync_views(window);
         } else {
             self.push_status_message(MessageLevel::Info, "caret", "No selectable text found");
@@ -2505,7 +2505,7 @@ impl Shell {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
-        let Some(tree) = self.riptide.page_bridge.trees.tree(view).cloned() else {
+        let Some(tree) = self.fret.page_bridge.trees.tree(view).cloned() else {
             return;
         };
         let move_motion = |motion, count| Some((motion, count));
@@ -2523,14 +2523,14 @@ impl Shell {
             CaretCommand::MoveDocEnd => move_motion(CaretMotion::DocumentEnd, 1),
             CaretCommand::ToggleSelection { line } => {
                 if line {
-                    self.riptide.page_bridge.caret.toggle_line_selection();
+                    self.fret.page_bridge.caret.toggle_line_selection();
                 } else {
-                    self.riptide.page_bridge.caret.toggle_selection();
+                    self.fret.page_bridge.caret.toggle_selection();
                 }
                 return;
             }
             CaretCommand::YankSelection => {
-                let text = self.riptide.page_bridge.caret.selected_text(&tree);
+                let text = self.fret.page_bridge.caret.selected_text(&tree);
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     self.push_status_message(
@@ -2539,24 +2539,24 @@ impl Shell {
                         format!("Yanked {} chars", text.chars().count()),
                     );
                 }
-                self.riptide.page_bridge.caret.exit();
-                let _ = self.riptide.modal.leave_mode();
+                self.fret.page_bridge.caret.exit();
+                let _ = self.fret.modal.leave_mode();
                 return;
             }
             CaretCommand::FollowLink => {
-                if let Some(url) = self.riptide.page_bridge.caret.enclosing_link_url(&tree) {
-                    self.riptide.page_bridge.caret.exit();
-                    let _ = self.riptide.modal.leave_mode();
+                if let Some(url) = self.fret.page_bridge.caret.enclosing_link_url(&tree) {
+                    self.fret.page_bridge.caret.exit();
+                    let _ = self.fret.modal.leave_mode();
                     self.open_url_with_target(&url, OpenTarget::Current, window, cx);
                 }
                 return;
             }
             CaretCommand::ClearSelectionOrLeave => {
-                if self.riptide.page_bridge.caret.is_selecting() {
-                    self.riptide.page_bridge.caret.toggle_selection();
+                if self.fret.page_bridge.caret.is_selecting() {
+                    self.fret.page_bridge.caret.toggle_selection();
                 } else {
-                    self.riptide.page_bridge.caret.exit();
-                    let _ = self.riptide.modal.leave_mode();
+                    self.fret.page_bridge.caret.exit();
+                    let _ = self.fret.modal.leave_mode();
                 }
                 return;
             }
@@ -2564,7 +2564,7 @@ impl Shell {
         if let Some((motion, count)) = motion {
             let viewport = self.active_viewport_css();
             if let Some(outcome) =
-                self.riptide
+                self.fret
                     .page_bridge
                     .caret
                     .move_caret(&tree, motion, count.max(1) as usize, viewport)
@@ -2581,30 +2581,30 @@ impl Shell {
     }
 
     fn flush_scroll_steps(&mut self, now: Instant) -> bool {
-        if self.riptide.active_scroll_steps.is_empty() {
+        if self.fret.active_scroll_steps.is_empty() {
             return false;
         }
         let mut due = Vec::new();
         let mut remaining = Vec::new();
-        for step in self.riptide.active_scroll_steps.drain(..) {
+        for step in self.fret.active_scroll_steps.drain(..) {
             if step.0 <= now {
                 due.push(step);
             } else {
                 remaining.push(step);
             }
         }
-        self.riptide.active_scroll_steps = remaining;
+        self.fret.active_scroll_steps = remaining;
         for (_, view, event) in due {
             self.hub.mouse_event(view, &event);
         }
-        !self.riptide.active_scroll_steps.is_empty()
+        !self.fret.active_scroll_steps.is_empty()
     }
 
     fn ensure_scroll_pump(&mut self, cx: &mut Context<Self>) {
-        if self.riptide.scroll_pump_active || self.riptide.active_scroll_steps.is_empty() {
+        if self.fret.scroll_pump_active || self.fret.active_scroll_steps.is_empty() {
             return;
         }
-        self.riptide.scroll_pump_active = true;
+        self.fret.scroll_pump_active = true;
         cx.spawn(async move |shell, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(8)).await;
@@ -2612,7 +2612,7 @@ impl Shell {
                     .update(cx, |shell, _| {
                         let more = shell.flush_scroll_steps(Instant::now());
                         if !more {
-                            shell.riptide.scroll_pump_active = false;
+                            shell.fret.scroll_pump_active = false;
                         }
                         more
                     })
@@ -2637,8 +2637,8 @@ impl Shell {
         let now = Instant::now();
         // Smoothly blend with any in-flight scroll for this view (accumulate same direction, cancel reversal).
         let (mut rem_x, mut rem_y) = (0.0, 0.0);
-        let mut keep = Vec::with_capacity(self.riptide.active_scroll_steps.len());
-        for step in self.riptide.active_scroll_steps.drain(..) {
+        let mut keep = Vec::with_capacity(self.fret.active_scroll_steps.len());
+        for step in self.fret.active_scroll_steps.drain(..) {
             if step.1 == view {
                 rem_x += step.2.wheel_delta_x;
                 rem_y += step.2.wheel_delta_y;
@@ -2646,7 +2646,7 @@ impl Shell {
                 keep.push(step);
             }
         }
-        self.riptide.active_scroll_steps = keep;
+        self.fret.active_scroll_steps = keep;
         let final_steps = if rem_x != 0.0 || rem_y != 0.0 {
             let new_x: f64 = steps.iter().map(|s| s.event.wheel_delta_x).sum();
             let new_y: f64 = steps.iter().map(|s| s.event.wheel_delta_y).sum();
@@ -2673,7 +2673,7 @@ impl Shell {
             if step.delay_ms == 0 {
                 self.hub.mouse_event(view, &step.event);
             } else {
-                self.riptide
+                self.fret
                     .active_scroll_steps
                     .push((now + Duration::from_millis(step.delay_ms), view, step.event));
             }
@@ -2702,7 +2702,7 @@ impl Shell {
     }
 
     fn strip_yank_url(&self, url: &str) -> String {
-        let app = self.riptide.app.borrow();
+        let app = self.fret.app.borrow();
         let ignored = app.config.get_string_list("url.yank_ignored_parameters").to_vec();
         strip_ignored_params(url, &ignored)
     }
@@ -2712,7 +2712,7 @@ impl Shell {
         match cmd {
             BrowserCommand::Open { url, target } => {
                 let resolved = {
-                    let app = self.riptide.app.borrow();
+                    let app = self.fret.app.borrow();
                     resolve_open_url(&app.config, &url)
                 };
                 self.open_url_with_target(&resolved, target, window, cx);
@@ -2752,7 +2752,7 @@ impl Shell {
             BrowserCommand::UrlIncDec { delta, target } => {
                 let url = self.active_url();
                 let segments = self
-                    .riptide
+                    .fret
                     .app
                     .borrow()
                     .config
@@ -2765,7 +2765,7 @@ impl Shell {
             BrowserCommand::Scroll { direction, count } => {
                 let url = self.active_url();
                 let scroll_cfg = {
-                    let app = self.riptide.app.borrow();
+                    let app = self.fret.app.borrow();
                     ScrollConfig::from_config(&app.config, Some(&url))
                 };
                 let vp = self.active_viewport_css();
@@ -2785,7 +2785,7 @@ impl Shell {
             BrowserCommand::ScrollPage { dx, dy } => {
                 let url = self.active_url();
                 let scroll_cfg = {
-                    let app = self.riptide.app.borrow();
+                    let app = self.fret.app.borrow();
                     ScrollConfig::from_config(&app.config, Some(&url))
                 };
                 let vp = self.active_viewport_css();
@@ -2801,7 +2801,7 @@ impl Shell {
             BrowserCommand::ScrollToPx { x, y } => {
                 let url = self.active_url();
                 let scroll_cfg = {
-                    let app = self.riptide.app.borrow();
+                    let app = self.fret.app.borrow();
                     ScrollConfig::from_config(&app.config, Some(&url))
                 };
                 let vp = self.active_viewport_css();
@@ -2820,7 +2820,7 @@ impl Shell {
                 if private {
                     let openings = url
                         .map(|raw| {
-                            let resolved = resolve_open_url(&self.riptide.app.borrow().config, &raw);
+                            let resolved = resolve_open_url(&self.fret.app.borrow().config, &raw);
                             vec![Opening::Url(resolved)]
                         })
                         .unwrap_or_default();
@@ -2828,7 +2828,7 @@ impl Shell {
                 } else {
                     let openings = url
                         .map(|raw| {
-                            let resolved = resolve_open_url(&self.riptide.app.borrow().config, &raw);
+                            let resolved = resolve_open_url(&self.fret.app.borrow().config, &raw);
                             vec![Opening::Url(resolved)]
                         })
                         .unwrap_or_default();
@@ -2855,7 +2855,7 @@ impl Shell {
                     return;
                 }
                 let real_indices = self.real_tab_indices();
-                let pinned_close = self.riptide.app.borrow().config.get_str("tabs.pinned.close").to_owned();
+                let pinned_close = self.fret.app.borrow().config.get_str("tabs.pinned.close").to_owned();
                 if index.is_none()
                     && let Some(pane) = self.panes.get(self.active)
                     && pane.split_clone_of.is_some()
@@ -2897,7 +2897,7 @@ impl Shell {
                         self.push_status_message(MessageLevel::Info, "tabs", "Pinned tab ignored (use --force to close)");
                         return;
                     }
-                    let last_close = self.riptide.app.borrow().config.get_str("tabs.last_close").to_owned();
+                    let last_close = self.fret.app.borrow().config.get_str("tabs.last_close").to_owned();
                     match last_close.as_str() {
                         "ignore" => return,
                         "blank" => {
@@ -2905,7 +2905,7 @@ impl Shell {
                             return;
                         }
                         "startpage" | "default-page" => {
-                            let url = self.riptide.app.borrow().config.default_page().to_owned();
+                            let url = self.fret.app.borrow().config.default_page().to_owned();
                             let url = if url.is_empty() {
                                 super::BLANK_PAGE.to_owned()
                             } else {
@@ -2976,7 +2976,7 @@ impl Shell {
                     TabFocusTarget::Next => {
                         let nav = self.navigable_tab_indices();
                         let cur = self.current_navigable_pos(&nav);
-                        if !self.riptide.app.borrow().config.tab_wrap() {
+                        if !self.fret.app.borrow().config.tab_wrap() {
                             nav[(cur + 1).min(nav.len() - 1)]
                         } else {
                             nav[(cur + 1) % nav.len()]
@@ -2985,7 +2985,7 @@ impl Shell {
                     TabFocusTarget::Prev => {
                         let nav = self.navigable_tab_indices();
                         let cur = self.current_navigable_pos(&nav);
-                        if !self.riptide.app.borrow().config.tab_wrap() {
+                        if !self.fret.app.borrow().config.tab_wrap() {
                             nav[cur.saturating_sub(1)]
                         } else {
                             nav[(cur + nav.len() - 1) % nav.len()]
@@ -3098,7 +3098,7 @@ impl Shell {
                 }
                 if let Some(next_root) = chrome::close_pane(root, active_view) {
                     let focus_view = chrome::all_views(&next_root).first().copied();
-                    self.riptide.split_root = Some(next_root.clone());
+                    self.fret.split_root = Some(next_root.clone());
                     self.is_split = chrome::leaf_count(&next_root) > 1;
                     self.discard_split_clone(active_view);
                     if let Some(target) = focus_view.and_then(|v| self.pane_of(v)) {
@@ -3111,7 +3111,7 @@ impl Shell {
             BrowserCommand::SplitOnly => {
                 if let Some(active_view) = self.panes.get(self.active).map(|pane| pane.view) {
                     let removed: Vec<ViewId> = self
-                        .riptide
+                        .fret
                         .split_root
                         .as_ref()
                         .map(chrome::all_views)
@@ -3119,7 +3119,7 @@ impl Shell {
                         .into_iter()
                         .filter(|&v| v != active_view)
                         .collect();
-                    self.riptide.split_root = Some(SplitNode::Leaf(active_view));
+                    self.fret.split_root = Some(SplitNode::Leaf(active_view));
                     self.is_split = false;
                     for view in removed {
                         self.discard_split_clone(view);
@@ -3133,23 +3133,23 @@ impl Shell {
                 self.focus_split_direction(direction, window, cx);
             }
             BrowserCommand::WorkspaceSwitch { target } => {
-                let len = self.riptide.workspaces.len();
+                let len = self.fret.workspaces.len();
                 if len == 0 {
                     return;
                 }
                 let current_pos = self
-                    .riptide
+                    .fret
                     .workspaces
                     .iter()
-                    .position(|ws| ws.id == self.riptide.active_workspace_id)
+                    .position(|ws| ws.id == self.fret.active_workspace_id)
                     .unwrap_or(0);
                 let id = match target.trim().to_ascii_lowercase().as_str() {
-                    "next" => Some(self.riptide.workspaces[(current_pos + 1) % len].id),
-                    "prev" => Some(self.riptide.workspaces[(current_pos + len - 1) % len].id),
+                    "next" => Some(self.fret.workspaces[(current_pos + 1) % len].id),
+                    "prev" => Some(self.fret.workspaces[(current_pos + len - 1) % len].id),
                     _ => self.resolve_workspace_id(&target),
                 };
                 if let Some(id) = id {
-                    self.riptide.active_workspace_id = id;
+                    self.fret.active_workspace_id = id;
                     if let Some(idx) = self
                         .panes
                         .iter()
@@ -3172,8 +3172,8 @@ impl Shell {
             },
             BrowserCommand::WorkspaceRename { name } => match name {
                 Some(name) => {
-                    let ws_id = self.riptide.active_workspace_id;
-                    if let Some(ws) = self.riptide.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                    let ws_id = self.fret.active_workspace_id;
+                    if let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id) {
                         let trimmed = name.trim();
                         ws.name = if trimmed.is_empty() {
                             default_workspace_name(ws.id)
@@ -3184,7 +3184,7 @@ impl Shell {
                     }
                 }
                 None => {
-                    let ws_id = self.riptide.active_workspace_id;
+                    let ws_id = self.fret.active_workspace_id;
                     self.prompt_workspace_rename(ws_id, window, cx);
                 }
             },
@@ -3197,7 +3197,7 @@ impl Shell {
                     Some(name) => {
                         let trimmed = name.trim();
                         if !trimmed.is_empty()
-                            && let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id)
+                            && let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id)
                         {
                             group.name = trimmed.to_owned();
                             cx.notify();
@@ -3213,7 +3213,7 @@ impl Shell {
                 };
                 match icon {
                     Some(icon) => {
-                        if let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id) {
+                        if let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id) {
                             let trimmed = icon.trim();
                             group.icon = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                             cx.notify();
@@ -3229,9 +3229,9 @@ impl Shell {
                 };
                 match color {
                     Some(color) => {
-                        let theme = self.riptide.app.borrow().config.theme();
+                        let theme = self.fret.app.borrow().config.theme();
                         if let Some(rgba) = parse_accent_color(&color, &theme) {
-                            if let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id) {
+                            if let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id) {
                                 group.accent = rgba;
                                 cx.notify();
                             }
@@ -3267,8 +3267,8 @@ impl Shell {
                 cx.notify();
             }
             BrowserCommand::WorkspaceIcon { icon } => {
-                let ws_id = self.riptide.active_workspace_id;
-                if let Some(ws) = self.riptide.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                let ws_id = self.fret.active_workspace_id;
+                if let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id) {
                     let trimmed = icon.trim();
                     ws.icon = if trimmed.is_empty() {
                         ws.id.to_string()
@@ -3279,10 +3279,10 @@ impl Shell {
                 }
             }
             BrowserCommand::WorkspaceColor { color } => {
-                let ws_id = self.riptide.active_workspace_id;
-                let theme = self.riptide.app.borrow().config.theme();
+                let ws_id = self.fret.active_workspace_id;
+                let theme = self.fret.app.borrow().config.theme();
                 if let Some(rgba) = parse_accent_color(&color, &theme) {
-                    if let Some(ws) = self.riptide.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                    if let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id) {
                         ws.accent = rgba;
                         cx.notify();
                     }
@@ -3295,7 +3295,7 @@ impl Shell {
                 }
             }
             BrowserCommand::WorkspaceDelete { target } => {
-                if self.riptide.workspaces.len() <= 1 {
+                if self.fret.workspaces.len() <= 1 {
                     self.push_status_message(
                         MessageLevel::Warning,
                         "workspaces",
@@ -3305,7 +3305,7 @@ impl Shell {
                 }
                 let delete_id = match target.as_deref() {
                     Some(raw) => self.resolve_workspace_id(raw),
-                    None => Some(self.riptide.active_workspace_id),
+                    None => Some(self.fret.active_workspace_id),
                 };
                 let Some(delete_id) = delete_id else {
                     self.push_status_message(
@@ -3315,18 +3315,18 @@ impl Shell {
                     );
                     return;
                 };
-                let Some(del_pos) = self.riptide.workspaces.iter().position(|ws| ws.id == delete_id) else {
+                let Some(del_pos) = self.fret.workspaces.iter().position(|ws| ws.id == delete_id) else {
                     return;
                 };
-                let removed = self.riptide.workspaces.remove(del_pos);
-                let fallback_id = self.riptide.workspaces[del_pos.saturating_sub(1)].id;
+                let removed = self.fret.workspaces.remove(del_pos);
+                let fallback_id = self.fret.workspaces[del_pos.saturating_sub(1)].id;
                 for pane in &mut self.panes {
                     if pane.workspace_id == delete_id {
                         pane.workspace_id = fallback_id;
                     }
                 }
-                if self.riptide.active_workspace_id == delete_id {
-                    self.riptide.active_workspace_id = fallback_id;
+                if self.fret.active_workspace_id == delete_id {
+                    self.fret.active_workspace_id = fallback_id;
                     if let Some(idx) = self
                         .panes
                         .iter()
@@ -3343,12 +3343,12 @@ impl Shell {
                 cx.notify();
             }
             BrowserCommand::ToggleCompact => {
-                self.riptide.compact = !self.riptide.compact;
+                self.fret.compact = !self.fret.compact;
                 self.sync_views(window);
                 cx.notify();
             }
             BrowserCommand::ToggleSidebarCollapsed => {
-                self.riptide.sidebar_collapsed = !self.riptide.sidebar_collapsed;
+                self.fret.sidebar_collapsed = !self.fret.sidebar_collapsed;
                 self.sync_views(window);
                 cx.notify();
             }
@@ -3356,7 +3356,7 @@ impl Shell {
             BrowserCommand::WindowNew { url, private } => {
                 let openings = url
                     .map(|raw| {
-                        let resolved = resolve_open_url(&self.riptide.app.borrow().config, &raw);
+                        let resolved = resolve_open_url(&self.fret.app.borrow().config, &raw);
                         vec![Opening::Url(resolved)]
                     })
                     .unwrap_or_default();
@@ -3382,15 +3382,15 @@ impl Shell {
                 Mode::Caret => self.enter_caret_now(line, window, cx),
                 Mode::Hint => self.start_hints_now(HintGroup::All, HintTarget::Normal, false, None, window, cx),
                 other => {
-                    let from = self.riptide.modal.mode();
-                    let _ = self.riptide.modal.enter_mode(other);
+                    let from = self.fret.modal.mode();
+                    let _ = self.fret.modal.enter_mode(other);
                     self.handle_mode_transition(from, other, window, cx);
                 }
             },
             BrowserCommand::ModeLeave => {
-                let from = self.riptide.modal.mode();
-                let _ = self.riptide.modal.leave_mode();
-                let to = self.riptide.modal.mode();
+                let from = self.fret.modal.mode();
+                let _ = self.fret.modal.leave_mode();
+                let to = self.fret.modal.mode();
                 self.handle_mode_transition(from, to, window, cx);
             }
             BrowserCommand::Hint { group, target, rapid } => {
@@ -3403,13 +3403,13 @@ impl Shell {
             BrowserCommand::SearchNext { count } => {
                 let url = self.active_url();
                 let query = {
-                    let app = self.riptide.app.borrow();
-                    self.riptide.modal.search().next(&app.config, &url).map(|q| q.pattern)
+                    let app = self.fret.app.borrow();
+                    self.fret.modal.search().next(&app.config, &url).map(|q| q.pattern)
                 };
                 if let Some(pattern) = query {
-                    if !self.riptide.search_highlighted {
-                        self.riptide.search_highlighted = true;
-                        self.riptide.search_match_index = Some(0);
+                    if !self.fret.search_highlighted {
+                        self.fret.search_highlighted = true;
+                        self.fret.search_match_index = Some(0);
                         self.with_active_view(|hub, view| hub.find_in_page(view, &pattern));
                         for _ in 1..count.max(1) {
                             self.with_active_view(crate::hub::Hub::find_in_page_next_match);
@@ -3424,13 +3424,13 @@ impl Shell {
             BrowserCommand::SearchPrev { count } => {
                 let url = self.active_url();
                 let query = {
-                    let app = self.riptide.app.borrow();
-                    self.riptide.modal.search().prev(&app.config, &url).map(|q| q.pattern)
+                    let app = self.fret.app.borrow();
+                    self.fret.modal.search().prev(&app.config, &url).map(|q| q.pattern)
                 };
                 if let Some(pattern) = query {
-                    if !self.riptide.search_highlighted {
-                        self.riptide.search_highlighted = true;
-                        self.riptide.search_match_index = Some(0);
+                    if !self.fret.search_highlighted {
+                        self.fret.search_highlighted = true;
+                        self.fret.search_match_index = Some(0);
                         self.with_active_view(|hub, view| hub.find_in_page(view, &pattern));
                     }
                     for _ in 0..count.max(1) {
@@ -3441,7 +3441,7 @@ impl Shell {
             BrowserCommand::SetMark { register } => {
                 if let Some(pane) = self.panes.get(self.active) {
                     let (view, url) = (pane.view, pane.state.url.clone());
-                    if let Err(error) = self.riptide.modal.marks_mut().set(view, register, url, 0.0, 0.0) {
+                    if let Err(error) = self.fret.modal.marks_mut().set(view, register, url, 0.0, 0.0) {
                         self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
                     }
                 }
@@ -3452,17 +3452,17 @@ impl Shell {
             }
             BrowserCommand::MacroRecord { register } => match register {
                 Some(reg) => {
-                    if let Err(error) = self.riptide.modal.macros_mut().start_recording(reg) {
+                    if let Err(error) = self.fret.modal.macros_mut().start_recording(reg) {
                         self.push_status_message(MessageLevel::Warning, "macro", error.to_string());
                     } else {
                         self.push_status_message(MessageLevel::Info, "macro", format!("Recording macro @{reg}"));
                     }
                 }
                 None => {
-                    if let Some((reg, _)) = self.riptide.modal.macros_mut().stop_recording() {
+                    if let Some((reg, _)) = self.fret.modal.macros_mut().stop_recording() {
                         self.push_status_message(MessageLevel::Info, "macro", format!("Stopped macro @{reg}"));
                     } else {
-                        let _ = self.riptide.modal.enter_mode(Mode::RecordMacro);
+                        let _ = self.fret.modal.enter_mode(Mode::RecordMacro);
                     }
                 }
             },
@@ -3474,7 +3474,7 @@ impl Shell {
             BrowserCommand::QuickmarkAdd { name, url } => {
                 let url = url.unwrap_or_else(|| self.active_url());
                 if let Some(name) = name {
-                    let res = self.riptide.app.borrow_mut().quickmarks.add(&name, &url);
+                    let res = self.fret.app.borrow_mut().quickmarks.add(&name, &url);
                     if let Err(error) = res {
                         self.push_status_message(MessageLevel::Error, "quickmarks", error.to_string());
                     } else {
@@ -3485,7 +3485,7 @@ impl Shell {
                 }
             }
             BrowserCommand::QuickmarkDel { name, all } => {
-                let mut app = self.riptide.app.borrow_mut();
+                let mut app = self.fret.app.borrow_mut();
                 let res = if all {
                     app.quickmarks.replace(Vec::new())
                 } else if let Some(name) = name {
@@ -3499,7 +3499,7 @@ impl Shell {
                 }
             }
             BrowserCommand::QuickmarkLoad { name, target } => {
-                let url = self.riptide.app.borrow().quickmarks.get(&name).map(str::to_owned);
+                let url = self.fret.app.borrow().quickmarks.get(&name).map(str::to_owned);
                 match url {
                     Some(url) => self.open_url_with_target(&url, target, window, cx),
                     None => self.push_status_message(
@@ -3512,7 +3512,7 @@ impl Shell {
             BrowserCommand::BookmarkAdd { url, title } => {
                 let url = url.unwrap_or_else(|| self.active_url());
                 let title = title.unwrap_or_else(|| self.active_title());
-                let res = self.riptide.app.borrow_mut().plain_bookmarks.add(&url, &title);
+                let res = self.fret.app.borrow_mut().plain_bookmarks.add(&url, &title);
                 self.add_bookmark_direct(&url, &title);
                 match res {
                     Ok(()) => self.push_status_message(MessageLevel::Info, "bookmarks", format!("Bookmarked {url}")),
@@ -3522,7 +3522,7 @@ impl Shell {
             BrowserCommand::BookmarkDel { url, all } => {
                 let target_url = url.unwrap_or_else(|| self.active_url());
                 let res = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     if all {
                         app.plain_bookmarks.replace(Vec::new())
                     } else {
@@ -3538,7 +3538,7 @@ impl Shell {
             }
             BrowserCommand::BookmarkLoad { url, target } => {
                 let resolved = {
-                    let app = self.riptide.app.borrow();
+                    let app = self.fret.app.borrow();
                     resolve_open_url(&app.config, &url)
                 };
                 self.open_url_with_target(&resolved, target, window, cx);
@@ -3574,7 +3574,7 @@ impl Shell {
                 };
                 if let Some(text) = item.and_then(|item| item.text()) {
                     let resolved = {
-                        let app = self.riptide.app.borrow();
+                        let app = self.fret.app.borrow();
                         resolve_open_url(&app.config, &text)
                     };
                     self.open_url_with_target(&resolved, target, window, cx);
@@ -3582,10 +3582,10 @@ impl Shell {
             }
             BrowserCommand::SessionSave { name, force } => {
                 let session_name =
-                    name.unwrap_or_else(|| self.riptide.app.borrow().config.session_default_name().to_owned());
+                    name.unwrap_or_else(|| self.fret.app.borrow().config.session_default_name().to_owned());
                 let session = self.capture_session(&session_name);
                 let save_res = self
-                    .riptide
+                    .fret
                     .app
                     .borrow()
                     .sessions
@@ -3609,7 +3609,7 @@ impl Shell {
                 }
             }
             BrowserCommand::SessionLoad { name, replace } => {
-                let loaded = self.riptide.app.borrow().sessions.load(&name);
+                let loaded = self.fret.app.borrow().sessions.load(&name);
                 match loaded {
                     Ok(session) => {
                         let urls: Vec<Opening> = session
@@ -3634,7 +3634,7 @@ impl Shell {
                 }
             }
             BrowserCommand::SessionDelete { name } => {
-                let delete_res = self.riptide.app.borrow().sessions.delete(&name);
+                let delete_res = self.fret.app.borrow().sessions.delete(&name);
                 match delete_res {
                     Ok(true) => {
                         self.push_status_message(MessageLevel::Info, "session", format!("Deleted session '{name}'"))
@@ -3678,8 +3678,8 @@ impl Shell {
                 self.open_builtin_page(BuiltinView::Messages, None, target, window, cx)
             }
             BrowserCommand::ClearMessages => {
-                self.riptide.app.borrow_mut().messages.clear();
-                self.riptide.status_message = None;
+                self.fret.app.borrow_mut().messages.clear();
+                self.fret.status_message = None;
             }
             BrowserCommand::Map { mode } => {
                 let filter = mode.map(|mode| mode.as_str().to_owned());
@@ -3692,7 +3692,7 @@ impl Shell {
                 self.open_builtin_page(BuiltinView::Plugins, None, OpenTarget::Current, window, cx);
             }
             BrowserCommand::PackAdd { spec } => {
-                let data_dir = self.riptide.app.borrow().config.paths().data_dir.clone();
+                let data_dir = self.fret.app.borrow().config.paths().data_dir.clone();
                 let res = lua_rt::git_install_plugin(&spec, &data_dir.join("plugins"), None);
                 match res {
                     Ok(commit) => {
@@ -3702,7 +3702,7 @@ impl Shell {
                 }
             }
             BrowserCommand::PackUpdate { name } => {
-                let dir = self.riptide.app.borrow().config.paths().data_dir.join("plugins");
+                let dir = self.fret.app.borrow().config.paths().data_dir.join("plugins");
                 let targets: Vec<PathBuf> = match name {
                     Some(name) => vec![dir.join(name)],
                     None => fs::read_dir(&dir)
@@ -3721,7 +3721,7 @@ impl Shell {
             }
             BrowserCommand::PackRemove { name } => {
                 let path = self
-                    .riptide
+                    .fret
                     .app
                     .borrow()
                     .config
@@ -3741,7 +3741,7 @@ impl Shell {
                 };
                 let Some(value) = value else {
                     let current = self
-                        .riptide
+                        .fret
                         .app
                         .borrow()
                         .config
@@ -3752,7 +3752,7 @@ impl Shell {
                     return;
                 };
                 let result = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     let res = app.config.set_from_str(&option, &value, pattern.as_deref());
                     if res.is_ok() {
                         let _ = app.config.save_autoconfig();
@@ -3772,7 +3772,7 @@ impl Shell {
             } => {
                 let refs: Vec<&str> = values.iter().map(String::as_str).collect();
                 let result = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     let res = app.config.cycle_setting_strs(&option, &refs, pattern.as_deref());
                     if res.is_ok() {
                         let _ = app.config.save_autoconfig();
@@ -3794,7 +3794,7 @@ impl Shell {
             }
             BrowserCommand::ConfigUnset { option, pattern } => {
                 let result = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     let res = app.config.unset_setting(&option, pattern.as_deref());
                     if res.is_ok() {
                         let _ = app.config.save_autoconfig();
@@ -3817,7 +3817,7 @@ impl Shell {
                 pattern,
             } => {
                 let res = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     let r = app.config.dict_add(&option, &key, &value, pattern.as_deref());
                     if r.is_ok() {
                         let _ = app.config.save_autoconfig();
@@ -3833,7 +3833,7 @@ impl Shell {
             }
             BrowserCommand::ConfigDictRemove { option, key, pattern } => {
                 let res = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     let r = app.config.dict_remove(&option, &key, pattern.as_deref());
                     if r.is_ok() {
                         let _ = app.config.save_autoconfig();
@@ -3849,7 +3849,7 @@ impl Shell {
             }
             BrowserCommand::ConfigListAdd { option, value, pattern } => {
                 let res = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     let r = app.config.list_add(&option, &value, pattern.as_deref());
                     if r.is_ok() {
                         let _ = app.config.save_autoconfig();
@@ -3865,7 +3865,7 @@ impl Shell {
             }
             BrowserCommand::ConfigListRemove { option, value, pattern } => {
                 let res = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     let r = app.config.list_remove(&option, &value, pattern.as_deref());
                     if r.is_ok() {
                         let _ = app.config.save_autoconfig();
@@ -3882,7 +3882,7 @@ impl Shell {
             BrowserCommand::ConfigWriteToml { path, force } => {
                 let _ = force;
                 let res = {
-                    let app = self.riptide.app.borrow();
+                    let app = self.fret.app.borrow();
                     match path {
                         Some(path) => {
                             let target = PathBuf::from(&path);
@@ -3902,7 +3902,7 @@ impl Shell {
                 if let Some(path) = path {
                     let target = PathBuf::from(path);
                     let actions = self
-                        .riptide
+                        .fret
                         .app
                         .borrow_mut()
                         .lua
@@ -3921,28 +3921,28 @@ impl Shell {
                 desc,
             } => {
                 if let Err(error) =
-                    self.riptide
+                    self.fret
                         .modal
                         .keymap_mut()
                         .bind(mode, &keys, &command, desc, pattern, BindingOrigin::Config)
                 {
                     self.push_status_message(MessageLevel::Error, "bind", error.to_string());
                 } else {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     app.config.bind(mode, keys, command);
                     let _ = app.config.save_autoconfig();
                 }
             }
             BrowserCommand::Unbind { keys, mode, pattern } => {
-                let _ = self.riptide.modal.keymap_mut().unbind(mode, &keys, pattern.as_deref());
-                let mut app = self.riptide.app.borrow_mut();
+                let _ = self.fret.modal.keymap_mut().unbind(mode, &keys, pattern.as_deref());
+                let mut app = self.fret.app.borrow_mut();
                 app.config.unbind(mode, keys);
                 let _ = app.config.save_autoconfig();
             }
             BrowserCommand::Theme { name } => match name {
                 Some(name) => {
                     let res = {
-                        let mut app = self.riptide.app.borrow_mut();
+                        let mut app = self.fret.app.borrow_mut();
                         let r = app.config.set("ui.theme", SettingValue::String(name.clone()), None);
                         if r.is_ok() {
                             let _ = app.config.save_autoconfig();
@@ -3968,7 +3968,7 @@ impl Shell {
             // Updates both the cached filter lists (used immediately on startup) and uBlock Origin.
             BrowserCommand::AdblockUpdate => {
                 let (file, cache_dir, urls) = {
-                    let app = self.riptide.app.borrow();
+                    let app = self.fret.app.borrow();
                     let data_dir = &app.config.paths().data_dir;
                     (
                         super::extensions::ublock_origin_file(data_dir),
@@ -4044,7 +4044,7 @@ impl Shell {
                 );
             }
             BrowserCommand::Lua { code } => {
-                let res = self.riptide.app.borrow_mut().lua.eval_chunk("command", &code);
+                let res = self.fret.app.borrow_mut().lua.eval_chunk("command", &code);
                 match res {
                     Ok(actions) => self.apply_lua_actions(actions, window, cx),
                     Err(error) => self.push_status_message(MessageLevel::Error, "lua", error.to_string()),
@@ -4052,9 +4052,9 @@ impl Shell {
             }
             BrowserCommand::LuaCall { name, args } => {
                 let res = if let Ok(id) = name.parse::<u64>() {
-                    self.riptide.app.borrow_mut().lua.invoke_lua_call(id)
+                    self.fret.app.borrow_mut().lua.invoke_lua_call(id)
                 } else {
-                    self.riptide.app.borrow_mut().lua.invoke_command(&name, &args.join(" "))
+                    self.fret.app.borrow_mut().lua.invoke_command(&name, &args.join(" "))
                 };
                 match res {
                     Ok(actions) => self.apply_lua_actions(actions, window, cx),
@@ -4062,7 +4062,7 @@ impl Shell {
                 }
             }
             BrowserCommand::CustomLua { name, args } => {
-                let res = self.riptide.app.borrow_mut().lua.invoke_command(&name, &args.join(" "));
+                let res = self.fret.app.borrow_mut().lua.invoke_command(&name, &args.join(" "));
                 match res {
                     Ok(actions) => self.apply_lua_actions(actions, window, cx),
                     Err(error) => self.push_status_message(MessageLevel::Error, "lua", error.to_string()),
@@ -4092,7 +4092,7 @@ impl Shell {
         }
         let url = self.active_url();
         let next = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             // A pattern flips its own override when present; for a new wildcard domain override it flips the global
             // default so a narrower per-site override stays intact and keeps taking precedence.
             let current = match pattern {
@@ -4144,7 +4144,7 @@ impl Shell {
         if name == "tabs.collapsed"
             && let Some(collapsed) = value.as_bool()
         {
-            self.riptide.sidebar_collapsed = collapsed;
+            self.fret.sidebar_collapsed = collapsed;
             self.sync_views(window);
             cx.notify();
         }
@@ -4160,7 +4160,7 @@ impl Shell {
         let open: Vec<(ViewId, BuiltinView)> = self
             .panes
             .iter()
-            .filter(|pane| Some(pane.view) != self.riptide.answering_view)
+            .filter(|pane| Some(pane.view) != self.fret.answering_view)
             .filter_map(|pane| BuiltinView::for_url(&pane.state.url).map(|(page, _)| (pane.view, page)))
             .collect();
         for (view, page) in open {
@@ -4182,7 +4182,7 @@ impl Shell {
         };
         let is_clone = url.is_none();
         let opening = match url {
-            Some(raw) => Opening::Url(resolve_open_url(&self.riptide.app.borrow().config, &raw)),
+            Some(raw) => Opening::Url(resolve_open_url(&self.fret.app.borrow().config, &raw)),
             None => {
                 let current = self.active_url();
                 Opening::Url(if current.is_empty() {
@@ -4201,7 +4201,7 @@ impl Shell {
         let new_view = self.panes[new_index].view;
         let root = self.ensure_split_sync();
         let next_root = chrome::split_pane(root, active_view, new_view, direction);
-        self.riptide.split_root = Some(next_root);
+        self.fret.split_root = Some(next_root);
         self.tabs.split = [active_view, new_view];
         self.is_split = true;
         self.focus_pane(new_index, window, cx);
@@ -4218,7 +4218,7 @@ impl Shell {
         };
         let layout: Vec<(ViewId, LayoutRect)> = views
             .iter()
-            .filter_map(|v| Some((*v, *self.riptide.pane_rects.get(v)?)))
+            .filter_map(|v| Some((*v, *self.fret.pane_rects.get(v)?)))
             .collect();
         let target_view = match direction {
             FocusDirection::Next => views
@@ -4247,7 +4247,7 @@ impl Shell {
             return;
         };
         let regexes = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             let key = if next {
                 "hints.next_regexes"
             } else {
@@ -4281,7 +4281,7 @@ impl Shell {
         if let Some(node_id) = nth_editable_input(&tree, count.max(1) as usize, viewport) {
             self.hub
                 .perform_accessibility_action(view, node_id, "focus", AccessibilityActionValue::Empty);
-            let _ = self.riptide.modal.enter_mode(Mode::Insert);
+            let _ = self.fret.modal.enter_mode(Mode::Insert);
             self.sync_views(window);
             cx.notify();
         }
@@ -4293,7 +4293,7 @@ impl Shell {
             match action {
                 LuaAction::SetSetting { name, value, pattern } => {
                     let res = {
-                        let mut app = self.riptide.app.borrow_mut();
+                        let mut app = self.fret.app.borrow_mut();
                         let r = match pattern.as_deref() {
                             Some(pat) => app.config.set_for_pattern(&name, value.clone(), pat),
                             None => app.config.set(&name, value.clone(), None),
@@ -4310,7 +4310,7 @@ impl Shell {
                     }
                 }
                 LuaAction::DefineTheme { name, spec } => {
-                    self.riptide.app.borrow_mut().config.define_theme(name, spec);
+                    self.fret.app.borrow_mut().config.define_theme(name, spec);
                     cx.notify();
                 }
                 LuaAction::BindKey {
@@ -4320,7 +4320,7 @@ impl Shell {
                     desc,
                     pattern,
                 } => {
-                    let _ = self.riptide.modal.keymap_mut().bind(
+                    let _ = self.fret.modal.keymap_mut().bind(
                         mode,
                         &keys,
                         &command,
@@ -4328,40 +4328,40 @@ impl Shell {
                         pattern.clone(),
                         BindingOrigin::Lua,
                     );
-                    self.riptide
+                    self.fret
                         .app
                         .borrow_mut()
                         .lua_bindings
                         .push((mode, keys, command, desc, pattern));
                 }
                 LuaAction::UnbindKey { mode, keys } => {
-                    let _ = self.riptide.modal.keymap_mut().unbind(mode, &keys, None);
-                    self.riptide
+                    let _ = self.fret.modal.keymap_mut().unbind(mode, &keys, None);
+                    self.fret
                         .app
                         .borrow_mut()
                         .lua_bindings
                         .retain(|(m, k, _, _, _)| !(*m == mode && k == &keys));
                 }
                 LuaAction::RegisterCommand { name, desc } => {
-                    self.riptide
+                    self.fret
                         .modal
                         .commands_mut()
                         .register_lua_command(name.clone(), desc.clone());
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     app.lua_commands.retain(|(existing, _)| existing != &name);
                     app.lua_commands.push((name, desc));
                 }
                 LuaAction::RunCommand(command) => self.run_command_line(&command, window, cx),
                 LuaAction::OpenUrl { url, target } => {
                     let resolved = {
-                        let app = self.riptide.app.borrow();
+                        let app = self.fret.app.borrow();
                         resolve_open_url(&app.config, &url)
                     };
                     self.open_url_with_target(&resolved, target, window, cx);
                 }
                 LuaAction::EnterMode { mode, .. } => {
-                    let from = self.riptide.modal.mode();
-                    let _ = self.riptide.modal.enter_mode(mode);
+                    let from = self.fret.modal.mode();
+                    let _ = self.fret.modal.enter_mode(mode);
                     self.handle_mode_transition(from, mode, window, cx);
                 }
                 LuaAction::SelectTab(index) => self.select_tab(index, window, cx),
@@ -4374,7 +4374,7 @@ impl Shell {
                 LuaAction::Notify { text, level } => self.push_status_message(level, "lua", text),
                 LuaAction::AnswerFileselect { .. } => {}
                 LuaAction::UiSelect { id, prompt, items } => {
-                    self.riptide.select_overlay = Some(SelectOverlay {
+                    self.fret.select_overlay = Some(SelectOverlay {
                         id,
                         prompt,
                         items: items.into_iter().map(|label| (label, String::new())).collect(),
@@ -4395,13 +4395,13 @@ impl Shell {
                         f
                     });
                     let focus = field.read(cx).focus.clone();
-                    self.riptide.input_overlay = Some(InputOverlay {
+                    self.fret.input_overlay = Some(InputOverlay {
                         id,
                         prompt,
                         text: default,
                         secret,
                     });
-                    self.riptide.input_field = Some(field);
+                    self.fret.input_field = Some(field);
                     window.focus(&focus, cx);
                     self.sync_views(window);
                     cx.notify();
@@ -4430,7 +4430,7 @@ impl Shell {
                         }
                     }
                     entries.sort();
-                    self.riptide.file_picker = Some(FilePickerOverlay {
+                    self.fret.file_picker = Some(FilePickerOverlay {
                         id,
                         prompt,
                         dir: dir_path.to_string_lossy().into_owned(),
@@ -4444,45 +4444,45 @@ impl Shell {
                     cx.notify();
                 }
                 LuaAction::UiFloatOpen(float) => {
-                    self.riptide.floats.retain(|existing| existing.id != float.id);
-                    self.riptide.floats.push(float);
+                    self.fret.floats.retain(|existing| existing.id != float.id);
+                    self.fret.floats.push(float);
                     self.sync_views(window);
                     cx.notify();
                 }
                 LuaAction::UiFloatUpdate(float) => {
-                    if let Some(existing) = self.riptide.floats.iter_mut().find(|f| f.id == float.id) {
+                    if let Some(existing) = self.fret.floats.iter_mut().find(|f| f.id == float.id) {
                         *existing = float;
                     } else {
-                        self.riptide.floats.push(float);
+                        self.fret.floats.push(float);
                     }
                     cx.notify();
                 }
                 LuaAction::UiFloatClose(id) => {
-                    self.riptide.floats.retain(|f| f.id != id);
+                    self.fret.floats.retain(|f| f.id != id);
                     self.sync_views(window);
                     cx.notify();
                 }
                 LuaAction::UiPanelOpen(panel) => {
-                    self.riptide.panels.retain(|existing| existing.id != panel.id);
-                    self.riptide.panels.push(panel);
+                    self.fret.panels.retain(|existing| existing.id != panel.id);
+                    self.fret.panels.push(panel);
                     cx.notify();
                 }
                 LuaAction::UiPanelUpdate(panel) => {
-                    if let Some(existing) = self.riptide.panels.iter_mut().find(|p| p.id == panel.id) {
+                    if let Some(existing) = self.fret.panels.iter_mut().find(|p| p.id == panel.id) {
                         *existing = panel;
                     } else {
-                        self.riptide.panels.push(panel);
+                        self.fret.panels.push(panel);
                     }
                     cx.notify();
                 }
                 LuaAction::UiPanelFocus(id) => {
-                    for panel in &mut self.riptide.panels {
+                    for panel in &mut self.fret.panels {
                         panel.is_focused = panel.id == id;
                     }
                     cx.notify();
                 }
                 LuaAction::UiPanelClose(id) => {
-                    self.riptide.panels.retain(|p| p.id != id);
+                    self.fret.panels.retain(|p| p.id != id);
                     cx.notify();
                 }
                 LuaAction::UiPageOpen { .. }
@@ -4495,7 +4495,7 @@ impl Shell {
                     self.with_active_view(|hub, view| hub.commit_text(view, &text));
                 }
                 LuaAction::PageKey(key_name) => {
-                    if let Some(ev) = riptide_key_to_hub_event(&key_name) {
+                    if let Some(ev) = fret_key_to_hub_event(&key_name) {
                         self.with_active_view(|hub, view| {
                             hub.key_event(view, &ev);
                             hub.key_event(view, &crate::types::KeyEvent { is_down: false, ..ev });
@@ -4523,7 +4523,7 @@ impl Shell {
                         );
                     } else {
                         let follow_up = self
-                            .riptide
+                            .fret
                             .app
                             .borrow_mut()
                             .lua
@@ -4539,7 +4539,7 @@ impl Shell {
                         .and_then(|pane| self.hub.request_selected_text(pane.view).ok())
                         .unwrap_or_default();
                     let follow_up = self
-                        .riptide
+                        .fret
                         .app
                         .borrow_mut()
                         .lua
@@ -4560,7 +4560,7 @@ impl Shell {
                 LuaAction::QueryHistory { request_id, pattern } => {
                     let items = self.query_history_for_lua(&pattern);
                     let follow_up = self
-                        .riptide
+                        .fret
                         .app
                         .borrow_mut()
                         .lua
@@ -4571,7 +4571,7 @@ impl Shell {
                 LuaAction::QueryBookmarks { request_id } => {
                     let items = self.query_bookmarks_for_lua();
                     let follow_up = self
-                        .riptide
+                        .fret
                         .app
                         .borrow_mut()
                         .lua
@@ -4580,9 +4580,9 @@ impl Shell {
                     self.apply_lua_actions(follow_up, window, cx);
                 }
                 LuaAction::QueryQuickmarks { request_id } => {
-                    let items = self.riptide.app.borrow().quickmarks.list();
+                    let items = self.fret.app.borrow().quickmarks.list();
                     let follow_up = self
-                        .riptide
+                        .fret
                         .app
                         .borrow_mut()
                         .lua
@@ -4592,14 +4592,14 @@ impl Shell {
                 }
                 LuaAction::SetBookmarks { request_id, items } => {
                     self.replace_bookmarks_from_lua(&items);
-                    let res = self.riptide.app.borrow_mut().plain_bookmarks.replace(items);
+                    let res = self.fret.app.borrow_mut().plain_bookmarks.replace(items);
                     if let Some(req) = request_id {
                         let (ok, err) = match res {
                             Ok(()) => (true, None),
                             Err(e) => (false, Some(e.to_string())),
                         };
                         let follow_up = self
-                            .riptide
+                            .fret
                             .app
                             .borrow_mut()
                             .lua
@@ -4609,14 +4609,14 @@ impl Shell {
                     }
                 }
                 LuaAction::SetQuickmarks { request_id, items } => {
-                    let res = self.riptide.app.borrow_mut().quickmarks.replace(items);
+                    let res = self.fret.app.borrow_mut().quickmarks.replace(items);
                     if let Some(req) = request_id {
                         let (ok, err) = match res {
                             Ok(()) => (true, None),
                             Err(e) => (false, Some(e.to_string())),
                         };
                         let follow_up = self
-                            .riptide
+                            .fret
                             .app
                             .borrow_mut()
                             .lua
@@ -4633,7 +4633,7 @@ impl Shell {
         let Some(view) = self.panes.get(self.active).map(|pane| pane.view) else {
             return;
         };
-        let Some(tree) = self.riptide.page_bridge.trees.tree(view) else {
+        let Some(tree) = self.fret.page_bridge.trees.tree(view) else {
             return;
         };
         let inputs = tree.editable_inputs();
@@ -4657,7 +4657,7 @@ impl Shell {
                 AccessibilityActionValue::Text(pass.to_owned()),
             );
         }
-        if submit && let Some(ev) = riptide_key_to_hub_event("<Enter>") {
+        if submit && let Some(ev) = fret_key_to_hub_event("<Enter>") {
             self.hub.key_event(view, &ev);
             self.hub
                 .key_event(view, &crate::types::KeyEvent { is_down: false, ..ev });
@@ -4665,9 +4665,9 @@ impl Shell {
     }
 
     fn resolve_select_overlay(&mut self, id: u64, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        self.riptide.select_overlay = None;
+        self.fret.select_overlay = None;
         let actions = self
-            .riptide
+            .fret
             .app
             .borrow_mut()
             .lua
@@ -4678,23 +4678,23 @@ impl Shell {
     }
 
     fn submit_input_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.riptide.input_overlay.take() else {
+        let Some(input) = self.fret.input_overlay.take() else {
             return;
         };
         let text = self
-            .riptide
+            .fret
             .input_field
             .take()
             .map_or(input.text, |field| field.read(cx).text.clone());
         if input.id == TAB_GROUP_INPUT_ID {
-            let views = self.riptide.pending_group_views.take().unwrap_or_default();
+            let views = self.fret.pending_group_views.take().unwrap_or_default();
             self.create_tab_group_with_name(&views, &text, cx);
             self.focus_tab_bar(window, cx);
             return;
         }
         if input.id == TAB_GROUP_ICON_INPUT_ID {
-            if let Some(group_id) = self.riptide.pending_icon_group_id.take()
-                && let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id)
+            if let Some(group_id) = self.fret.pending_icon_group_id.take()
+                && let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id)
             {
                 let trimmed = text.trim();
                 group.icon = (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -4703,8 +4703,8 @@ impl Shell {
             return;
         }
         if input.id == GROUP_RENAME_INPUT_ID {
-            if let Some(group_id) = self.riptide.pending_group_rename_id.take()
-                && let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id)
+            if let Some(group_id) = self.fret.pending_group_rename_id.take()
+                && let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id)
                 && !text.trim().is_empty()
             {
                 group.name = text.trim().to_owned();
@@ -4713,10 +4713,10 @@ impl Shell {
             return;
         }
         if input.id == GROUP_COLOR_INPUT_ID {
-            if let Some(group_id) = self.riptide.pending_group_color_id.take() {
-                let theme = self.riptide.app.borrow().config.theme();
+            if let Some(group_id) = self.fret.pending_group_color_id.take() {
+                let theme = self.fret.app.borrow().config.theme();
                 if let Some(rgba) = parse_accent_color(&text, &theme) {
-                    if let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id) {
+                    if let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id) {
                         group.accent = rgba;
                     }
                 } else {
@@ -4736,8 +4736,8 @@ impl Shell {
             return;
         }
         if input.id == WS_RENAME_INPUT_ID {
-            if let Some(ws_id) = self.riptide.pending_ws_rename_id.take()
-                && let Some(ws) = self.riptide.workspaces.iter_mut().find(|w| w.id == ws_id)
+            if let Some(ws_id) = self.fret.pending_ws_rename_id.take()
+                && let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id)
             {
                 let trimmed = text.trim();
                 ws.name = if trimmed.is_empty() {
@@ -4750,8 +4750,8 @@ impl Shell {
             return;
         }
         if input.id == WS_ICON_INPUT_ID {
-            if let Some(ws_id) = self.riptide.pending_ws_icon_id.take()
-                && let Some(ws) = self.riptide.workspaces.iter_mut().find(|w| w.id == ws_id)
+            if let Some(ws_id) = self.fret.pending_ws_icon_id.take()
+                && let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id)
             {
                 let trimmed = text.trim();
                 ws.icon = if trimmed.is_empty() {
@@ -4764,10 +4764,10 @@ impl Shell {
             return;
         }
         if input.id == WS_COLOR_INPUT_ID {
-            if let Some(ws_id) = self.riptide.pending_ws_color_id.take() {
-                let theme = self.riptide.app.borrow().config.theme();
+            if let Some(ws_id) = self.fret.pending_ws_color_id.take() {
+                let theme = self.fret.app.borrow().config.theme();
                 if let Some(rgba) = parse_accent_color(&text, &theme) {
-                    if let Some(ws) = self.riptide.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                    if let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id) {
                         ws.accent = rgba;
                     }
                 } else {
@@ -4782,7 +4782,7 @@ impl Shell {
             return;
         }
         let actions = self
-            .riptide
+            .fret
             .app
             .borrow_mut()
             .lua
@@ -4793,11 +4793,11 @@ impl Shell {
     }
 
     fn confirm_file_picker(&mut self, picker_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(picker) = self.riptide.file_picker.take() else {
+        let Some(picker) = self.fret.file_picker.take() else {
             return;
         };
         if picker.id != picker_id {
-            self.riptide.file_picker = Some(picker);
+            self.fret.file_picker = Some(picker);
             return;
         }
         let dir = PathBuf::from(&picker.dir);
@@ -4814,7 +4814,7 @@ impl Shell {
             Vec::new()
         };
         let actions = self
-            .riptide
+            .fret
             .app
             .borrow_mut()
             .lua
@@ -4825,9 +4825,9 @@ impl Shell {
     }
 
     fn dismiss_prompt_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(select) = self.riptide.select_overlay.take() {
+        if let Some(select) = self.fret.select_overlay.take() {
             let actions = self
-                .riptide
+                .fret
                 .app
                 .borrow_mut()
                 .lua
@@ -4835,15 +4835,15 @@ impl Shell {
                 .unwrap_or_default();
             self.apply_lua_actions(actions, window, cx);
         }
-        if let Some(input) = self.riptide.input_overlay.take() {
-            self.riptide.input_field = None;
+        if let Some(input) = self.fret.input_overlay.take() {
+            self.fret.input_field = None;
             if input.id == TAB_GROUP_INPUT_ID {
-                self.riptide.pending_group_views = None;
+                self.fret.pending_group_views = None;
                 self.focus_tab_bar(window, cx);
                 return;
             }
             if input.id == TAB_GROUP_ICON_INPUT_ID {
-                self.riptide.pending_icon_group_id = None;
+                self.fret.pending_icon_group_id = None;
                 self.focus_tab_bar(window, cx);
                 return;
             }
@@ -4851,16 +4851,16 @@ impl Shell {
                 input.id,
                 GROUP_RENAME_INPUT_ID | GROUP_COLOR_INPUT_ID | WS_NEW_INPUT_ID | WS_RENAME_INPUT_ID | WS_ICON_INPUT_ID | WS_COLOR_INPUT_ID
             ) {
-                self.riptide.pending_group_rename_id = None;
-                self.riptide.pending_group_color_id = None;
-                self.riptide.pending_ws_rename_id = None;
-                self.riptide.pending_ws_icon_id = None;
-                self.riptide.pending_ws_color_id = None;
+                self.fret.pending_group_rename_id = None;
+                self.fret.pending_group_color_id = None;
+                self.fret.pending_ws_rename_id = None;
+                self.fret.pending_ws_icon_id = None;
+                self.fret.pending_ws_color_id = None;
                 self.focus_pane(self.active, window, cx);
                 return;
             }
             let actions = self
-                .riptide
+                .fret
                 .app
                 .borrow_mut()
                 .lua
@@ -4868,9 +4868,9 @@ impl Shell {
                 .unwrap_or_default();
             self.apply_lua_actions(actions, window, cx);
         }
-        if let Some(picker) = self.riptide.file_picker.take() {
+        if let Some(picker) = self.fret.file_picker.take() {
             let actions = self
-                .riptide
+                .fret
                 .app
                 .borrow_mut()
                 .lua
@@ -4878,8 +4878,8 @@ impl Shell {
                 .unwrap_or_default();
             self.apply_lua_actions(actions, window, cx);
         }
-        if self.riptide.modal.mode() == Mode::Prompt || self.riptide.modal.mode() == Mode::YesNo {
-            let _ = self.riptide.modal.leave_mode();
+        if self.fret.modal.mode() == Mode::Prompt || self.fret.modal.mode() == Mode::YesNo {
+            let _ = self.fret.modal.leave_mode();
         }
         self.focus_pane(self.active, window, cx);
     }
@@ -4910,7 +4910,7 @@ impl Shell {
 
     /// Where the browser's pages are written for the engine to load.
     fn pages_dir(&self) -> PathBuf {
-        self.riptide.app.borrow().config.paths().data_dir.join("pages")
+        self.fret.app.borrow().config.paths().data_dir.join("pages")
     }
 
     /// Loads `url` in `view`; the address of one of the browser's pages loads that page.
@@ -4932,7 +4932,7 @@ impl Shell {
 
     fn write_builtin_page(&mut self, page: BuiltinView, filter: Option<&str>) -> Option<PathBuf> {
         let data = self.builtin_page_data(page);
-        let theme = self.riptide.app.borrow().config.theme();
+        let theme = self.fret.app.borrow().config.theme();
         let html = render_page(page, &data, filter, &theme, page_token());
         let dir = self.pages_dir();
         let file = page.file(&dir);
@@ -4963,11 +4963,11 @@ impl Shell {
             links: self.builtin_links(page),
             ..PageData::default()
         };
-        let app = self.riptide.app.borrow();
+        let app = self.fret.app.borrow();
         match page {
             BuiltinView::Help => {
                 data.help_entries = self
-                    .riptide
+                    .fret
                     .modal
                     .commands()
                     .all_commands()
@@ -4982,7 +4982,7 @@ impl Shell {
             }
             BuiltinView::KeyMap => {
                 data.keybindings = self
-                    .riptide
+                    .fret
                     .modal
                     .keymap()
                     .list_bindings(None)
@@ -5085,7 +5085,7 @@ impl Shell {
                 if request.name == "url.searchengines" {
                     if request.op == "set" {
                         let result = {
-                            let mut app = self.riptide.app.borrow_mut();
+                            let mut app = self.fret.app.borrow_mut();
                             let res = app.config.set_search_engines_from_settings_text(&request.value);
                             if res.is_ok() {
                                 let _ = app.config.save_autoconfig();
@@ -5106,13 +5106,13 @@ impl Shell {
                             Err(error) => return fail(error.to_string()),
                         }
                     } else {
-                        let mut app = self.riptide.app.borrow_mut();
+                        let mut app = self.fret.app.borrow_mut();
                         app.config.clear_structured_search_engines();
                         let _ = app.config.set_search_rules_text("");
                     }
                 }
                 let result = {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     let result = if request.op == "set" {
                         app.config.set_from_str(&request.name, &request.value, None).map(|_| ())
                     } else {
@@ -5131,18 +5131,18 @@ impl Shell {
                     return fail(format!("no setting {}", request.name));
                 };
                 let value = self
-                    .riptide
+                    .fret
                     .app
                     .borrow()
                     .config
                     .get(&request.name)
                     .unwrap_or_else(|| meta.default.clone());
-                self.riptide.answering_view = Some(view);
+                self.fret.answering_view = Some(view);
                 self.after_setting_changed(&request.name, &value, window, cx);
-                self.riptide.answering_view = None;
+                self.fret.answering_view = None;
                 self.write_builtin_page(BuiltinView::Settings, None);
                 let (theme, base_theme) = {
-                    let app = self.riptide.app.borrow();
+                    let app = self.fret.app.borrow();
                     (app.config.theme(), app.config.base_theme())
                 };
                 let mut answer = serde_json::json!({
@@ -5168,7 +5168,7 @@ impl Shell {
                 answer
             }
             "reload-plugin" => {
-                let result = self.riptide.app.borrow_mut().lua.reload_plugin(&request.name);
+                let result = self.fret.app.borrow_mut().lua.reload_plugin(&request.name);
                 match result {
                     Ok(actions) => {
                         self.apply_lua_actions(actions, window, cx);
@@ -5198,7 +5198,7 @@ impl Shell {
                 }
                 let desc = (!request.desc.trim().is_empty()).then(|| request.desc.trim().to_owned());
                 if let Err(error) =
-                    self.riptide
+                    self.fret
                         .modal
                         .keymap_mut()
                         .bind(mode, keys, command, desc, None, BindingOrigin::Config)
@@ -5206,7 +5206,7 @@ impl Shell {
                     return fail(error.to_string());
                 }
                 {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     app.config.bind(mode, keys.to_owned(), command.to_owned());
                     let _ = app.config.save_autoconfig();
                 }
@@ -5221,9 +5221,9 @@ impl Shell {
                 if keys.is_empty() {
                     return fail("keys are required".to_owned());
                 }
-                let _ = self.riptide.modal.keymap_mut().unbind(mode, keys, None);
+                let _ = self.fret.modal.keymap_mut().unbind(mode, keys, None);
                 {
-                    let mut app = self.riptide.app.borrow_mut();
+                    let mut app = self.fret.app.borrow_mut();
                     app.config.unbind(mode, keys.to_owned());
                     let _ = app.config.save_autoconfig();
                 }
@@ -5246,18 +5246,18 @@ impl Shell {
             }
             ChromeAction::ResetZoom => self.with_active_view(crate::hub::Hub::reset_zoom),
             ChromeAction::ToggleSidebarCollapsed => {
-                self.riptide.sidebar_collapsed = !self.riptide.sidebar_collapsed;
+                self.fret.sidebar_collapsed = !self.fret.sidebar_collapsed;
                 cx.notify();
             }
             ChromeAction::ToggleCompact => {
-                self.riptide.compact = !self.riptide.compact;
+                self.fret.compact = !self.fret.compact;
                 self.sync_views(window);
                 cx.notify();
             }
             ChromeAction::NewTab => self.new_tab(window, cx),
             ChromeAction::SelectTab(view) => {
-                if self.riptide.tab_bar_focus.active {
-                    self.riptide.tab_bar_focus.leave();
+                if self.fret.tab_bar_focus.active {
+                    self.fret.tab_bar_focus.leave();
                 }
                 if let Some(index) = self.pane_of(view) {
                     self.select_tab(index, window, cx);
@@ -5266,10 +5266,10 @@ impl Shell {
             ChromeAction::SelectTabRange(view) => {
                 let active_view = self.panes.get(self.active).map(|p| p.view);
                 let anchor = active_view.unwrap_or(view);
-                self.riptide.tab_bar_focus.select_range(anchor, view);
+                self.fret.tab_bar_focus.select_range(anchor, view);
                 let visible = self.visible_tab_views();
-                self.riptide.tab_bar_focus.sync_with_visible(&visible, active_view);
-                if let Some(handle) = self.riptide.tab_bar_focus_handle.clone() {
+                self.fret.tab_bar_focus.sync_with_visible(&visible, active_view);
+                if let Some(handle) = self.fret.tab_bar_focus_handle.clone() {
                     window.focus(&handle, cx);
                 }
                 self.sync_views(window);
@@ -5337,7 +5337,7 @@ impl Shell {
                         }
                     }
                 }
-                self.riptide.tab_bar_focus.cancel_caret();
+                self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();
             }
             ChromeAction::MoveTab { from, to_index } => self.move_tab(from, to_index, cx),
@@ -5368,28 +5368,28 @@ impl Shell {
             ChromeAction::FocusTabBar => {
                 if !self.overlay_has_keyboard()
                     && !self.omnibox_has_keyboard()
-                    && self.riptide.context_menu.is_none()
-                    && self.riptide.picker_overlay.is_none()
+                    && self.fret.context_menu.is_none()
+                    && self.fret.picker_overlay.is_none()
                 {
                     self.focus_tab_bar(window, cx);
                 }
             }
             ChromeAction::RestorePaneFocus => {
-                if !self.riptide.tab_bar_focus.active
+                if !self.fret.tab_bar_focus.active
                     && !self.overlay_has_keyboard()
                     && !self.omnibox_has_keyboard()
-                    && self.riptide.context_menu.is_none()
-                    && self.riptide.picker_overlay.is_none()
+                    && self.fret.context_menu.is_none()
+                    && self.fret.picker_overlay.is_none()
                 {
                     self.focus_pane(self.active, window, cx);
                 }
             }
             ChromeAction::ApplyPickerValue { target, value } => {
-                self.riptide.picker_overlay = None;
-                let theme = self.riptide.app.borrow().config.theme();
+                self.fret.picker_overlay = None;
+                let theme = self.fret.app.borrow().config.theme();
                 match target {
                     PickerTarget::WorkspaceIcon(ws_id) => {
-                        if let Some(ws) = self.riptide.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                        if let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id) {
                             let trimmed = value.trim();
                             ws.icon = if trimmed.is_empty() {
                                 ws.id.to_string()
@@ -5400,32 +5400,32 @@ impl Shell {
                     }
                     PickerTarget::WorkspaceColor(ws_id) => {
                         if let Some(rgba) = parse_accent_color(&value, &theme)
-                            && let Some(ws) = self.riptide.workspaces.iter_mut().find(|w| w.id == ws_id)
+                            && let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id)
                         {
                             ws.accent = rgba;
                         }
                     }
                     PickerTarget::GroupIcon(group_id) => {
-                        if let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id) {
+                        if let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id) {
                             let trimmed = value.trim();
                             group.icon = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                         }
                     }
                     PickerTarget::GroupColor(group_id) => {
                         if let Some(rgba) = parse_accent_color(&value, &theme)
-                            && let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id)
+                            && let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id)
                         {
                             group.accent = rgba;
                         }
                     }
                 }
-                if !self.riptide.tab_bar_focus.active {
+                if !self.fret.tab_bar_focus.active {
                     self.focus_pane(self.active, window, cx);
                 }
                 cx.notify();
             }
             ChromeAction::OpenPickerCustomPrompt(target) => {
-                self.riptide.picker_overlay = None;
+                self.fret.picker_overlay = None;
                 match target {
                     PickerTarget::WorkspaceIcon(id) => self.prompt_workspace_icon(id, window, cx),
                     PickerTarget::WorkspaceColor(id) => self.prompt_workspace_color(id, window, cx),
@@ -5434,8 +5434,8 @@ impl Shell {
                 }
             }
             ChromeAction::ClosePickerOverlay => {
-                if self.riptide.picker_overlay.take().is_some() {
-                    if !self.riptide.tab_bar_focus.active {
+                if self.fret.picker_overlay.take().is_some() {
+                    if !self.fret.tab_bar_focus.active {
                         self.focus_pane(self.active, window, cx);
                     }
                     cx.notify();
@@ -5443,11 +5443,11 @@ impl Shell {
             }
             ChromeAction::MoveWorkspace { from, to } => {
                 if from != to
-                    && let Some(from_pos) = self.riptide.workspaces.iter().position(|w| w.id == from)
-                    && let Some(to_pos) = self.riptide.workspaces.iter().position(|w| w.id == to)
+                    && let Some(from_pos) = self.fret.workspaces.iter().position(|w| w.id == from)
+                    && let Some(to_pos) = self.fret.workspaces.iter().position(|w| w.id == to)
                 {
-                    let ws = self.riptide.workspaces.remove(from_pos);
-                    self.riptide.workspaces.insert(to_pos, ws);
+                    let ws = self.fret.workspaces.remove(from_pos);
+                    self.fret.workspaces.insert(to_pos, ws);
                     cx.notify();
                 }
             }
@@ -5498,7 +5498,7 @@ impl Shell {
                 }
             }
             ChromeAction::SwitchWorkspace(id) => {
-                self.riptide.active_workspace_id = id;
+                self.fret.active_workspace_id = id;
                 if let Some(index) = self
                     .panes
                     .iter()
@@ -5517,7 +5517,7 @@ impl Shell {
             }
             ChromeAction::SetWorkspaceColor(ws_id) => {
                 let current = self
-                    .riptide
+                    .fret
                     .workspaces
                     .iter()
                     .find(|w| w.id == ws_id)
@@ -5534,9 +5534,9 @@ impl Shell {
                 );
             }
             ChromeAction::ToggleTabGroup(group_id) => {
-                if let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id) {
+                if let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id) {
                     group.collapsed = !group.collapsed;
-                    if !self.riptide.tab_bar_focus.active {
+                    if !self.fret.tab_bar_focus.active {
                         self.focus_pane(self.active, window, cx);
                     }
                     cx.notify();
@@ -5548,7 +5548,7 @@ impl Shell {
             }
             ChromeAction::SetTabGroupColor(group_id) => {
                 let current = self
-                    .riptide
+                    .fret
                     .groups
                     .iter()
                     .find(|g| g.id == group_id)
@@ -5569,10 +5569,10 @@ impl Shell {
                     return;
                 };
                 let visible = self.visible_tab_views();
-                let selected = if self.riptide.tab_bar_focus.active
-                    && self.riptide.tab_bar_focus.selection_anchor.is_some()
+                let selected = if self.fret.tab_bar_focus.active
+                    && self.fret.tab_bar_focus.selection_anchor.is_some()
                 {
-                    self.riptide.tab_bar_focus.selected_views(&visible)
+                    self.fret.tab_bar_focus.selected_views(&visible)
                 } else {
                     Vec::new()
                 };
@@ -5720,13 +5720,13 @@ impl Shell {
                         },
                     ]
                 };
-                self.riptide.last_menu_position = position;
-                self.riptide.context_menu = Some(ChromeContextMenu { position, entries });
+                self.fret.last_menu_position = position;
+                self.fret.context_menu = Some(ChromeContextMenu { position, entries });
                 cx.notify();
             }
             ChromeAction::OpenGroupMenu { group_id, position } => {
                 let collapsed = self
-                    .riptide
+                    .fret
                     .groups
                     .iter()
                     .find(|g| g.id == group_id)
@@ -5763,8 +5763,8 @@ impl Shell {
                         is_separator_before: true,
                     },
                 ];
-                self.riptide.last_menu_position = position;
-                self.riptide.context_menu = Some(ChromeContextMenu { position, entries });
+                self.fret.last_menu_position = position;
+                self.fret.context_menu = Some(ChromeContextMenu { position, entries });
                 cx.notify();
             }
             ChromeAction::OpenWorkspaceMenu { workspace_id, position } => {
@@ -5800,16 +5800,16 @@ impl Shell {
                         is_separator_before: false,
                     },
                 ];
-                self.riptide.last_menu_position = position;
-                self.riptide.context_menu = Some(ChromeContextMenu { position, entries });
+                self.fret.last_menu_position = position;
+                self.fret.context_menu = Some(ChromeContextMenu { position, entries });
                 cx.notify();
             }
             ChromeAction::CloseContextMenu => {
-                if self.riptide.context_menu.take().is_some() {
-                    if !self.riptide.tab_bar_focus.active
+                if self.fret.context_menu.take().is_some() {
+                    if !self.fret.tab_bar_focus.active
                         && !self.overlay_has_keyboard()
                         && !self.omnibox_has_keyboard()
-                        && self.riptide.picker_overlay.is_none()
+                        && self.fret.picker_overlay.is_none()
                     {
                         self.focus_pane(self.active, window, cx);
                     }
@@ -5830,11 +5830,11 @@ impl Shell {
                 }
             }
             ChromeAction::SelectCompletion(index) => {
-                self.riptide.completion_state.selected = Some(index);
+                self.fret.completion_state.selected = Some(index);
                 self.submit_command_overlay(window, cx);
             }
             ChromeAction::ToggleCompletionMark(index) => {
-                self.riptide.completion_state.selected = Some(index);
+                self.fret.completion_state.selected = Some(index);
                 self.toggle_command_completion_mark(cx);
             }
             ChromeAction::DismissOverlay => self.dismiss_command_overlay(window, cx),
@@ -5842,8 +5842,8 @@ impl Shell {
                 if let Ok(key) = parse_key(&suffix) {
                     let url = self.active_url();
                     let outcome = {
-                        let app = self.riptide.app.borrow();
-                        self.riptide.modal.handle_key(key, &url, &app.config)
+                        let app = self.fret.app.borrow();
+                        self.fret.modal.handle_key(key, &url, &app.config)
                     };
                     self.handle_modal_outcome(outcome, &suffix, window, cx);
                 }
@@ -5852,38 +5852,38 @@ impl Shell {
                 if let Some(view) = self.panes.get(self.active).map(|pane| pane.view) {
                     self.hub
                         .perform_accessibility_action(view, node_id, "click", AccessibilityActionValue::Empty);
-                    self.riptide.page_bridge.hints.cancel();
-                    if self.riptide.modal.mode() == Mode::Hint {
-                        let _ = self.riptide.modal.leave_mode();
+                    self.fret.page_bridge.hints.cancel();
+                    if self.fret.modal.mode() == Mode::Hint {
+                        let _ = self.fret.modal.leave_mode();
                     }
                     cx.notify();
                 }
             }
             ChromeAction::CloseFloat(id) => {
-                self.riptide.floats.retain(|float| float.id != id);
-                let actions = self.riptide.app.borrow_mut().lua.close_float(id).unwrap_or_default();
+                self.fret.floats.retain(|float| float.id != id);
+                let actions = self.fret.app.borrow_mut().lua.close_float(id).unwrap_or_default();
                 self.apply_lua_actions(actions, window, cx);
                 self.sync_views(window);
                 cx.notify();
             }
             ChromeAction::FocusPanel(id) => {
-                for panel in &mut self.riptide.panels {
+                for panel in &mut self.fret.panels {
                     panel.is_focused = panel.id == id;
                 }
                 cx.notify();
             }
             ChromeAction::ClosePanel(id) => {
-                self.riptide.panels.retain(|panel| panel.id != id);
-                let actions = self.riptide.app.borrow_mut().lua.close_panel(id).unwrap_or_default();
+                self.fret.panels.retain(|panel| panel.id != id);
+                let actions = self.fret.app.borrow_mut().lua.close_panel(id).unwrap_or_default();
                 self.apply_lua_actions(actions, window, cx);
                 cx.notify();
             }
             ChromeAction::SelectPanelLine { panel_id, line } => {
-                if let Some(panel) = self.riptide.panels.iter_mut().find(|p| p.id == panel_id) {
+                if let Some(panel) = self.fret.panels.iter_mut().find(|p| p.id == panel_id) {
                     panel.cursor_line = line;
                 }
                 let actions = self
-                    .riptide
+                    .fret
                     .app
                     .borrow_mut()
                     .lua
@@ -5894,10 +5894,10 @@ impl Shell {
             }
             ChromeAction::SelectOverlayItem { id, index } => self.resolve_select_overlay(id, Some(index), window, cx),
             ChromeAction::SubmitInputOverlay { id, text } => {
-                self.riptide.input_overlay = None;
-                self.riptide.input_field = None;
+                self.fret.input_overlay = None;
+                self.fret.input_field = None;
                 let actions = self
-                    .riptide
+                    .fret
                     .app
                     .borrow_mut()
                     .lua
@@ -5907,7 +5907,7 @@ impl Shell {
                 self.focus_pane(self.active, window, cx);
             }
             ChromeAction::ToggleFilePickerMark { id, index } => {
-                if let Some(picker) = &mut self.riptide.file_picker
+                if let Some(picker) = &mut self.fret.file_picker
                     && picker.id == id
                 {
                     if let Some(pos) = picker.marked.iter().position(|m| *m == index) {
@@ -5931,10 +5931,10 @@ impl Shell {
     ) {
         match event {
             PageBridgeEvent::AccessibilityTreeReceived { view, sequence, nodes } => {
-                self.riptide.page_bridge.trees.update_tree(view, nodes, sequence);
-                self.riptide.fresh_a11y_view = Some(view);
+                self.fret.page_bridge.trees.update_tree(view, nodes, sequence);
+                self.fret.fresh_a11y_view = Some(view);
                 if self.panes.get(self.active).is_some_and(|pane| pane.view == view)
-                    && let Some(pending) = self.riptide.pending_a11y.take()
+                    && let Some(pending) = self.fret.pending_a11y.take()
                 {
                     match pending {
                         PendingA11y::Hint {
@@ -5964,7 +5964,7 @@ impl Shell {
                 delta,
             } => {
                 if matches!(
-                    self.riptide
+                    self.fret
                         .page_bridge
                         .trees
                         .apply_delta(view, delta, base_sequence, sequence),
@@ -5981,15 +5981,15 @@ impl Shell {
                 if let Some(bitmap) = &favicon
                     && let Some(image) = convert_favicon_to_render_image(bitmap)
                 {
-                    self.riptide.favicon_cache.insert(view, image);
+                    self.fret.favicon_cache.insert(view, image);
                 } else {
-                    self.riptide.favicon_cache.remove(&view);
+                    self.fret.favicon_cache.remove(&view);
                 }
-                self.riptide.page_bridge.favicons.insert(view, favicon);
+                self.fret.page_bridge.favicons.insert(view, favicon);
                 cx.notify();
             }
             PageBridgeEvent::ContentBlockingChanged { view, snapshot } => {
-                self.riptide.page_bridge.content_blocking.insert(view, snapshot);
+                self.fret.page_bridge.content_blocking.insert(view, snapshot);
                 cx.notify();
             }
             PageBridgeEvent::NavigationLoadStart { view, url } => {
@@ -6007,7 +6007,7 @@ impl Shell {
                 }
                 if self.panes.get(self.active).is_some_and(|pane| pane.view == view) {
                     let (leave_insert, leave_hints, mode_override) = {
-                        let app = self.riptide.app.borrow();
+                        let app = self.fret.app.borrow();
                         (
                             app.config.get_bool_for_url("input.insert_mode.leave_on_load", &url),
                             app.config.get_bool_for_url("hints.leave_on_load", &url),
@@ -6016,19 +6016,19 @@ impl Shell {
                                 .and_then(|v| v.as_str().and_then(Mode::from_name)),
                         )
                     };
-                    let mode = self.riptide.modal.mode();
+                    let mode = self.fret.modal.mode();
                     if mode == Mode::Insert && leave_insert {
-                        let _ = self.riptide.modal.leave_mode();
+                        let _ = self.fret.modal.leave_mode();
                         self.handle_mode_transition(Mode::Insert, Mode::Normal, window, cx);
                     } else if mode == Mode::Hint && leave_hints {
-                        self.riptide.page_bridge.hints.cancel();
-                        let _ = self.riptide.modal.leave_mode();
+                        self.fret.page_bridge.hints.cancel();
+                        let _ = self.fret.modal.leave_mode();
                         self.handle_mode_transition(Mode::Hint, Mode::Normal, window, cx);
                     }
                     if let Some(override_mode) = mode_override {
-                        let from = self.riptide.modal.mode();
+                        let from = self.fret.modal.mode();
                         if from != override_mode {
-                            let _ = self.riptide.modal.enter_mode(override_mode);
+                            let _ = self.fret.modal.enter_mode(override_mode);
                             self.handle_mode_transition(from, override_mode, window, cx);
                         }
                     }
@@ -6040,8 +6040,8 @@ impl Shell {
             }
             PageBridgeEvent::UrlChanged { view, url } => {
                 let url = self.shown_url(&url);
-                if self.panes.get(self.active).is_some_and(|pane| pane.view == view) && self.riptide.last_url != url {
-                    self.riptide.last_url = url.clone();
+                if self.panes.get(self.active).is_some_and(|pane| pane.view == view) && self.fret.last_url != url {
+                    self.fret.last_url = url.clone();
                     let mut fields = BTreeMap::new();
                     fields.insert("url".to_owned(), url);
                     self.emit_lua_event(LuaEvent::UrlChanged, fields, window, cx);
@@ -6077,10 +6077,10 @@ impl Shell {
         let active_state = self.panes.get(self.active).map(|pane| pane.state.clone());
 
         let (config, adblock_enabled, force_dark, lua_widgets) = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             let cfg = &app.config;
             let theme = cfg.theme();
-            let tab_show = if self.riptide.is_switching_tabs && cfg.tab_show() == TabShow::Switching {
+            let tab_show = if self.fret.is_switching_tabs && cfg.tab_show() == TabShow::Switching {
                 TabShow::Switching
             } else {
                 cfg.tab_show()
@@ -6142,14 +6142,14 @@ impl Shell {
                 hints_padding,
                 statusbar_padding,
                 sidebar_width: cfg.tab_width() as f32,
-                sidebar_collapsed: self.riptide.sidebar_collapsed,
+                sidebar_collapsed: self.fret.sidebar_collapsed,
                 tab_autoshow: cfg.get_bool("tabs.autoshow"),
                 tab_autoshow_edge_px: cfg.get_int("tabs.autoshow_edge_px").clamp(2, 100) as f32,
-                tab_bar_revealed: self.riptide.tab_bar_focus.active || self.riptide.tab_bar_hover_revealed,
+                tab_bar_revealed: self.fret.tab_bar_focus.active || self.fret.tab_bar_hover_revealed,
                 is_app_mode: self.is_app_mode,
-                compact: self.riptide.compact,
+                compact: self.fret.compact,
                 is_fullscreen: self.is_fullscreen(),
-                is_switching_tabs: self.riptide.is_switching_tabs,
+                is_switching_tabs: self.fret.is_switching_tabs,
                 split_gap: crate::ui::theme::PANE_GAP,
                 statusbar_position: cfg.statusbar_position(),
                 statusbar_show: cfg.statusbar_show(),
@@ -6191,26 +6191,26 @@ impl Shell {
                 is_private: self.is_private,
                 has_error: false,
                 is_asking: false,
-                blocked_count: self.riptide.page_bridge.blocked_count(pane.view),
+                blocked_count: self.fret.page_bridge.blocked_count(pane.view),
                 zoom_percent: (pane.state.zoom_level * 100.0).round() as u32,
                 memory_bytes: pane.memory_bytes,
                 workspace_id: pane.workspace_id,
                 group_id: pane.group_id,
-                favicon: self.riptide.page_bridge.favicon(pane.view).cloned(),
+                favicon: self.fret.page_bridge.favicon(pane.view).cloned(),
             })
             .collect();
 
         let statusbar = StatusbarData {
-            status_message: self.riptide.status_message.as_ref().map(|(msg, _)| msg.clone()),
+            status_message: self.fret.status_message.as_ref().map(|(msg, _)| msg.clone()),
             hovered_url: self.hovered_link_for(active_view).map(str::to_owned),
             active_url: active_url.clone(),
             active_title,
             has_error: false,
-            recording_macro: self.riptide.modal.recording_register(),
+            recording_macro: self.fret.modal.recording_register(),
             count: None,
-            partial_keys: self.riptide.modal.pending_keypress_display(),
+            partial_keys: self.fret.modal.pending_keypress_display(),
             downloads_text: self.downloads_summary(),
-            blocked_count: self.riptide.page_bridge.blocked_count(active_view),
+            blocked_count: self.fret.page_bridge.blocked_count(active_view),
             is_muted: self.panes.get(self.active).is_some_and(|pane| pane.is_muted),
             is_playing_audio: self.panes.get(self.active).is_some_and(|pane| pane.is_playing_audio),
             is_sharing: false,
@@ -6232,7 +6232,7 @@ impl Shell {
 
         let max_visible_rows = {
             let raw = self
-                .riptide
+                .fret
                 .app
                 .borrow()
                 .config
@@ -6251,42 +6251,42 @@ impl Shell {
             };
             ((max_px / 28.0).floor() as usize).clamp(1, 40)
         };
-        let command_overlay = self.riptide.command_field.as_ref().map(|field| CommandOverlayState {
-            prefix: self.riptide.command_prefix.clone(),
-            prompt_hint: if self.riptide.command_is_search {
+        let command_overlay = self.fret.command_field.as_ref().map(|field| CommandOverlayState {
+            prefix: self.fret.command_prefix.clone(),
+            prompt_hint: if self.fret.command_is_search {
                 Some("Incremental search".to_owned())
             } else {
                 None
             },
             field: field.clone(),
             query: field.read(cx).text.clone(),
-            items: self.riptide.completion_state.items.clone(),
-            selected: self.riptide.completion_state.selected.unwrap_or(0),
+            items: self.fret.completion_state.items.clone(),
+            selected: self.fret.completion_state.selected.unwrap_or(0),
             multi_select: false,
             max_visible_rows,
-            scroll_handle: self.riptide.command_overlay_scroll.clone(),
-            scroll_to_selected: self.riptide.command_scroll_to_selected.replace(false),
+            scroll_handle: self.fret.command_overlay_scroll.clone(),
+            scroll_to_selected: self.fret.command_scroll_to_selected.replace(false),
         });
 
-        let hint_badges = if self.riptide.page_bridge.hints.is_active() {
-            self.riptide.page_bridge.hints.badges()
+        let hint_badges = if self.fret.page_bridge.hints.is_active() {
+            self.fret.page_bridge.hints.badges()
         } else {
             Vec::new()
         };
-        let caret = if self.riptide.page_bridge.caret.is_active() {
-            self.riptide
+        let caret = if self.fret.page_bridge.caret.is_active() {
+            self.fret
                 .page_bridge
                 .trees
                 .tree(active_view)
-                .map(|tree| self.riptide.page_bridge.caret.overlay(tree))
+                .map(|tree| self.fret.page_bridge.caret.overlay(tree))
         } else {
             None
         };
 
         let visible_views = self.visible_tab_views();
-        let tab_bar_focus = self.riptide.tab_bar_focus.snapshot(&visible_views);
+        let tab_bar_focus = self.fret.tab_bar_focus.snapshot(&visible_views);
         let extension_actions: Vec<ExtensionActionChip> = self
-            .riptide
+            .fret
             .extension_actions
             .iter()
             .filter(|action| !self.is_private || action.runs_in_private_windows)
@@ -6296,7 +6296,7 @@ impl Shell {
                     extension_id: action.extension_id.clone(),
                     display_name: action.display_name.clone(),
                     title: state.title.clone(),
-                    icon: self.riptide.extension_icon_cache.get(&action.extension_id).cloned(),
+                    icon: self.fret.extension_icon_cache.get(&action.extension_id).cloned(),
                     badge_text: state.badge_text.clone(),
                     badge_bg: state.badge_background_color,
                     badge_fg: state.badge_text_color,
@@ -6308,22 +6308,22 @@ impl Shell {
 
         ChromeModel {
             config,
-            mode: self.riptide.modal.mode(),
+            mode: self.fret.modal.mode(),
             is_private: self.is_private,
             can_go_back: active_state.as_ref().is_some_and(|state| state.can_navigate_back),
             can_go_forward: active_state.as_ref().is_some_and(|state| state.can_navigate_forward),
             adblock_enabled,
             force_dark,
-            workspaces: self.riptide.workspaces.clone(),
-            active_workspace_id: Some(self.riptide.active_workspace_id),
-            groups: self.riptide.groups.clone(),
+            workspaces: self.fret.workspaces.clone(),
+            active_workspace_id: Some(self.fret.active_workspace_id),
+            groups: self.fret.groups.clone(),
             tabs,
             extension_actions,
             tab_bar_focus,
-            tab_bar_focus_handle: self.riptide.tab_bar_focus_handle.clone(),
-            tab_bar_scroll: Some(self.riptide.tab_bar_scroll.clone()),
-            favicon_cache: self.riptide.favicon_cache.clone(),
-            preview_cache: self.riptide.preview_cache.clone(),
+            tab_bar_focus_handle: self.fret.tab_bar_focus_handle.clone(),
+            tab_bar_scroll: Some(self.fret.tab_bar_scroll.clone()),
+            favicon_cache: self.fret.favicon_cache.clone(),
+            preview_cache: self.fret.preview_cache.clone(),
             location_field: self.omnibox_location_field(),
             location_bounds: Some(self.omnibox.location_bounds.clone()),
             split_root,
@@ -6331,18 +6331,18 @@ impl Shell {
             page_bounds: None,
             statusbar,
             command_overlay,
-            keyhint_prefix: self.riptide.modal.pending_keypress_display(),
-            keyhints: self.riptide.modal.keyhint_entries().to_vec(),
+            keyhint_prefix: self.fret.modal.pending_keypress_display(),
+            keyhints: self.fret.modal.keyhint_entries().to_vec(),
             hint_badges,
             caret,
-            floats: self.riptide.floats.clone(),
-            panels: self.riptide.panels.clone(),
-            select_overlay: self.riptide.select_overlay.clone(),
-            input_overlay: self.riptide.input_overlay.clone(),
-            input_field: self.riptide.input_field.clone(),
-            file_picker: self.riptide.file_picker.clone(),
-            context_menu: self.riptide.context_menu.clone(),
-            picker_overlay: self.riptide.picker_overlay.clone(),
+            floats: self.fret.floats.clone(),
+            panels: self.fret.panels.clone(),
+            select_overlay: self.fret.select_overlay.clone(),
+            input_overlay: self.fret.input_overlay.clone(),
+            input_field: self.fret.input_field.clone(),
+            file_picker: self.fret.file_picker.clone(),
+            context_menu: self.fret.context_menu.clone(),
+            picker_overlay: self.fret.picker_overlay.clone(),
         }
     }
 }
@@ -6439,8 +6439,8 @@ impl Shell {
                 shortcuts,
                 private_shortcuts,
             } => {
-                self.riptide.extension_shortcuts = shortcuts;
-                self.riptide.extension_private_shortcuts = private_shortcuts;
+                self.fret.extension_shortcuts = shortcuts;
+                self.fret.extension_private_shortcuts = private_shortcuts;
             }
             ExtensionsEvent::ActionsChanged { actions, .. } => {
                 let mut icons = BTreeMap::new();
@@ -6451,8 +6451,8 @@ impl Shell {
                         icons.insert(action.extension_id.clone(), image);
                     }
                 }
-                self.riptide.extension_icon_cache = icons;
-                self.riptide.extension_actions = actions;
+                self.fret.extension_icon_cache = icons;
+                self.fret.extension_actions = actions;
                 cx.notify();
             }
             ExtensionsEvent::PopupOpen {
@@ -6462,7 +6462,7 @@ impl Shell {
                 size,
             } => {
                 let title = self
-                    .riptide
+                    .fret
                     .extension_actions
                     .iter()
                     .find(|a| a.extension_id == extension_id)
@@ -6489,7 +6489,7 @@ impl Shell {
     }
     /// Returns the views currently shown in the active workspace's tab bar in display order.
     pub(super) fn visible_tab_views(&self) -> Vec<ViewId> {
-        let ws_id = self.riptide.active_workspace_id;
+        let ws_id = self.fret.active_workspace_id;
         let mut pinned = Vec::new();
         let mut regular = Vec::new();
         for pane in &self.panes {
@@ -6501,7 +6501,7 @@ impl Shell {
                 continue;
             }
             if let Some(group_id) = pane.group_id
-                && self.riptide.groups.iter().any(|g| g.id == group_id && g.collapsed)
+                && self.fret.groups.iter().any(|g| g.id == group_id && g.collapsed)
             {
                 continue;
             }
@@ -6515,18 +6515,18 @@ impl Shell {
     pub(super) fn focus_tab_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_view = self.panes.get(self.active).map(|p| p.view);
         let visible = self.visible_tab_views();
-        if !self.riptide.tab_bar_focus.active {
-            self.riptide.tab_bar_focus.enter(active_view);
+        if !self.fret.tab_bar_focus.active {
+            self.fret.tab_bar_focus.enter(active_view);
         }
-        self.riptide.tab_bar_focus.sync_with_visible(&visible, active_view);
-        self.riptide.tab_bar_hide_at = None;
-        if let Some(cursor) = self.riptide.tab_bar_focus.cursor_view {
+        self.fret.tab_bar_focus.sync_with_visible(&visible, active_view);
+        self.fret.tab_bar_hide_at = None;
+        if let Some(cursor) = self.fret.tab_bar_focus.cursor_view {
             if let Some(pos) = visible.iter().position(|&v| v == cursor) {
-                self.riptide.tab_bar_scroll.scroll_to_item(pos);
+                self.fret.tab_bar_scroll.scroll_to_item(pos);
             }
             self.ensure_preview_for_view(cursor, cx);
         }
-        if let Some(handle) = self.riptide.tab_bar_focus_handle.clone() {
+        if let Some(handle) = self.fret.tab_bar_focus_handle.clone() {
             window.focus(&handle, cx);
         }
         self.sync_views(window);
@@ -6535,12 +6535,12 @@ impl Shell {
 
     /// Exits tab bar keyboard focus and hides an auto-shown bar if appropriate.
     pub(super) fn leave_tab_bar_focus(&mut self, focus_page: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.riptide.tab_bar_focus.active && !self.riptide.tab_bar_hover_revealed {
+        if !self.fret.tab_bar_focus.active && !self.fret.tab_bar_hover_revealed {
             return;
         }
-        self.riptide.tab_bar_focus.leave();
-        self.riptide.tab_bar_hover_revealed = false;
-        self.riptide.tab_bar_hide_at = None;
+        self.fret.tab_bar_focus.leave();
+        self.fret.tab_bar_hover_revealed = false;
+        self.fret.tab_bar_hide_at = None;
         if focus_page && let Some(pane) = self.panes.get(self.active) {
             let focus = self.dialog_focus(pane.view, cx).unwrap_or_else(|| pane.focus.clone());
             window.focus(&focus, cx);
@@ -6551,7 +6551,7 @@ impl Shell {
 
     fn ensure_preview_for_view(&self, view: ViewId, cx: &mut Context<Self>) {
         let is_active = self.panes.get(self.active).is_some_and(|p| p.view == view);
-        if !is_active && !self.riptide.preview_cache.contains_key(&view) {
+        if !is_active && !self.fret.preview_cache.contains_key(&view) {
             self.capture_tab_preview(view, cx);
         }
     }
@@ -6567,7 +6567,7 @@ impl Shell {
             return;
         }
         let (autoshow, edge_px, tab_position, tab_show, sidebar_width) = {
-            let cfg = &self.riptide.app.borrow().config;
+            let cfg = &self.fret.app.borrow().config;
             (
                 cfg.get_bool("tabs.autoshow"),
                 cfg.get_int("tabs.autoshow_edge_px").clamp(2, 100) as f32,
@@ -6576,20 +6576,20 @@ impl Shell {
                 cfg.tab_width() as f32,
             )
         };
-        let is_normally_hidden = self.riptide.compact
+        let is_normally_hidden = self.fret.compact
             || tab_show == TabShow::Never
             || (tab_show == TabShow::Multiple && self.panes.len() <= 1);
         if !autoshow || !is_normally_hidden {
-            if self.riptide.tab_bar_hover_revealed {
-                self.riptide.tab_bar_hover_revealed = false;
-                self.riptide.tab_bar_hide_at = None;
+            if self.fret.tab_bar_hover_revealed {
+                self.fret.tab_bar_hover_revealed = false;
+                self.fret.tab_bar_hide_at = None;
                 self.sync_views(window);
                 cx.notify();
             }
             return;
         }
-        if self.riptide.tab_bar_focus.active {
-            self.riptide.tab_bar_hide_at = None;
+        if self.fret.tab_bar_focus.active {
+            self.fret.tab_bar_hide_at = None;
             return;
         }
         let viewport = window.viewport_size();
@@ -6598,10 +6598,10 @@ impl Shell {
         let x = f32::from(position.x);
         let y = f32::from(position.y);
 
-        if !self.riptide.tab_bar_hover_revealed {
+        if !self.fret.tab_bar_hover_revealed {
             if is_pointer_near_tab_edge(tab_position, x, y, vw, vh, edge_px) {
-                self.riptide.tab_bar_hover_revealed = true;
-                self.riptide.tab_bar_hide_at = None;
+                self.fret.tab_bar_hover_revealed = true;
+                self.fret.tab_bar_hide_at = None;
                 self.sync_views(window);
                 cx.notify();
             }
@@ -6610,7 +6610,7 @@ impl Shell {
 
         let bar_extent = match tab_position {
             crate::contract::TabPosition::Left | crate::contract::TabPosition::Right => {
-                if self.riptide.sidebar_collapsed || sidebar_width < chrome::SIDEBAR_RAIL_THRESHOLD {
+                if self.fret.sidebar_collapsed || sidebar_width < chrome::SIDEBAR_RAIL_THRESHOLD {
                     sidebar_width.clamp(48.0, 60.0)
                 } else {
                     sidebar_width.max(chrome::SIDEBAR_EXPANDED_THRESHOLD)
@@ -6619,22 +6619,22 @@ impl Shell {
             crate::contract::TabPosition::Top | crate::contract::TabPosition::Bottom => 36.0,
         };
         if is_pointer_in_tab_bar_zone(tab_position, x, y, vw, vh, bar_extent, 24.0) {
-            self.riptide.tab_bar_hide_at = None;
-        } else if self.riptide.tab_bar_hide_at.is_none() {
+            self.fret.tab_bar_hide_at = None;
+        } else if self.fret.tab_bar_hide_at.is_none() {
             let delay_ms = self
-                .riptide
+                .fret
                 .app
                 .borrow()
                 .config
                 .get_int("tabs.autoshow_hide_delay_ms")
                 .max(0) as u64;
-            self.riptide.tab_bar_hide_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+            self.fret.tab_bar_hide_at = Some(Instant::now() + Duration::from_millis(delay_ms));
         }
     }
 
     fn tab_bar_items(&self) -> Vec<TabBarItem> {
-        let ws_id = self.riptide.active_workspace_id;
-        let is_collapsed = self.riptide.sidebar_collapsed;
+        let ws_id = self.fret.active_workspace_id;
+        let is_collapsed = self.fret.sidebar_collapsed;
         let mut items = Vec::new();
         let mut regular = Vec::new();
         for pane in &self.panes {
@@ -6650,7 +6650,7 @@ impl Shell {
         let mut seen_groups: HashSet<u64> = HashSet::new();
         for pane in regular {
             if let Some(group_id) = pane.group_id
-                && let Some(group) = self.riptide.groups.iter().find(|g| g.id == group_id)
+                && let Some(group) = self.fret.groups.iter().find(|g| g.id == group_id)
             {
                 if (!is_collapsed || group.collapsed) && seen_groups.insert(group_id) {
                     items.push(TabBarItem::Group(group_id));
@@ -6665,16 +6665,16 @@ impl Shell {
     }
 
     fn focused_tab_group_id(&self) -> Option<u64> {
-        if let Some(group_id) = self.riptide.tab_bar_focus.focused_group_id {
+        if let Some(group_id) = self.fret.tab_bar_focus.focused_group_id {
             return Some(group_id);
         }
-        let cursor = self.riptide.tab_bar_focus.cursor_view?;
+        let cursor = self.fret.tab_bar_focus.cursor_view?;
         let index = self.pane_of(cursor)?;
         self.panes[index].group_id
     }
 
     fn focused_or_active_tab_group_id(&self) -> Option<u64> {
-        if self.riptide.tab_bar_focus.active
+        if self.fret.tab_bar_focus.active
             && let Some(group_id) = self.focused_tab_group_id()
         {
             return Some(group_id);
@@ -6683,7 +6683,7 @@ impl Shell {
     }
 
     fn tab_group_member_views(&self, group_id: u64) -> Vec<ViewId> {
-        let ws_id = self.riptide.active_workspace_id;
+        let ws_id = self.fret.active_workspace_id;
         self.panes
             .iter()
             .filter(|p| p.workspace_id == ws_id && p.split_clone_of.is_none() && p.group_id == Some(group_id))
@@ -6694,15 +6694,15 @@ impl Shell {
     /// Returns the views targeted by tab-bar actions: every member when a group header is focused,
     /// otherwise the selected range or focused tab.
     fn tab_bar_target_views(&self, visible: &[ViewId]) -> Vec<ViewId> {
-        if let Some(group_id) = self.riptide.tab_bar_focus.focused_group_id {
+        if let Some(group_id) = self.fret.tab_bar_focus.focused_group_id {
             self.tab_group_member_views(group_id)
         } else {
-            self.riptide.tab_bar_focus.selected_views(visible)
+            self.fret.tab_bar_focus.selected_views(visible)
         }
     }
 
     fn move_tab_group_step(&mut self, group_id: u64, delta: isize, cx: &mut Context<Self>) {
-        let ws_id = self.riptide.active_workspace_id;
+        let ws_id = self.fret.active_workspace_id;
         let regular: Vec<(ViewId, Option<u64>)> = self
             .panes
             .iter()
@@ -6773,7 +6773,7 @@ impl Shell {
     }
 
     fn set_group_collapsed(&mut self, group_id: u64, collapsed: Option<bool>, cx: &mut Context<Self>) {
-        let Some(group) = self.riptide.groups.iter_mut().find(|g| g.id == group_id) else {
+        let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id) else {
             return;
         };
         let next = collapsed.unwrap_or(!group.collapsed);
@@ -6782,52 +6782,52 @@ impl Shell {
         }
         group.collapsed = next;
         if next {
-            self.riptide.tab_bar_focus.focus_item(TabBarItem::Group(group_id));
-        } else if self.riptide.sidebar_collapsed
+            self.fret.tab_bar_focus.focus_item(TabBarItem::Group(group_id));
+        } else if self.fret.sidebar_collapsed
             && let Some(first_member) = self
                 .panes
                 .iter()
                 .find(|p| p.group_id == Some(group_id) && p.split_clone_of.is_none())
                 .map(|p| p.view)
         {
-            self.riptide.tab_bar_focus.focus_item(TabBarItem::Tab(first_member));
+            self.fret.tab_bar_focus.focus_item(TabBarItem::Tab(first_member));
         }
         cx.notify();
     }
 
     fn prompt_tab_group_icon(&mut self, group_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let current = self
-            .riptide
+            .fret
             .groups
             .iter()
             .find(|g| g.id == group_id)
             .and_then(|g| g.icon.clone())
             .unwrap_or_default();
-        self.riptide.pending_icon_group_id = Some(group_id);
+        self.fret.pending_icon_group_id = Some(group_id);
         self.open_simple_input_prompt(TAB_GROUP_ICON_INPUT_ID, "Set tab group icon (blank for initial):", current, window, cx);
     }
 
     fn prompt_tab_group_rename(&mut self, group_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let current = self
-            .riptide
+            .fret
             .groups
             .iter()
             .find(|g| g.id == group_id)
             .map(|g| g.name.clone())
             .unwrap_or_default();
-        self.riptide.pending_group_rename_id = Some(group_id);
+        self.fret.pending_group_rename_id = Some(group_id);
         self.open_simple_input_prompt(GROUP_RENAME_INPUT_ID, "Rename tab group:", current, window, cx);
     }
 
     fn prompt_tab_group_color(&mut self, group_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let current = self
-            .riptide
+            .fret
             .groups
             .iter()
             .find(|g| g.id == group_id)
             .map(|g| format!("#{:06x}", g.accent >> 8))
             .unwrap_or_default();
-        self.riptide.pending_group_color_id = Some(group_id);
+        self.fret.pending_group_color_id = Some(group_id);
         self.open_simple_input_prompt(
             GROUP_COLOR_INPUT_ID,
             "Tab group color (#rrggbb or blue/green/yellow/orange/red/accent):",
@@ -6848,14 +6848,14 @@ impl Shell {
     }
 
     fn create_workspace_with_name(&mut self, raw_name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let next_id = self.riptide.workspaces.iter().map(|ws| ws.id).max().unwrap_or(0) + 1;
+        let next_id = self.fret.workspaces.iter().map(|ws| ws.id).max().unwrap_or(0) + 1;
         let trimmed = raw_name.trim();
         let ws_name = if trimmed.is_empty() {
             default_workspace_name(next_id)
         } else {
             trimmed.to_owned()
         };
-        let palette = self.riptide.app.borrow().config.theme().palette;
+        let palette = self.fret.app.borrow().config.theme().palette;
         let accents = [
             palette.accent,
             palette.blue,
@@ -6865,16 +6865,16 @@ impl Shell {
             palette.red,
         ];
         let accent = accents[(next_id as usize - 1) % accents.len()];
-        self.riptide.workspaces.push(WorkspaceInfo {
+        self.fret.workspaces.push(WorkspaceInfo {
             id: next_id,
             name: ws_name,
             icon: next_id.to_string(),
             accent,
         });
-        self.riptide.active_workspace_id = next_id;
+        self.fret.active_workspace_id = next_id;
         // New workspaces always open with `url.start_pages` (falling back to default page, then blank).
         let start_urls: Vec<String> = {
-            let app = self.riptide.app.borrow();
+            let app = self.fret.app.borrow();
             let pages = app.config.start_pages();
             if !pages.is_empty() {
                 pages.to_vec()
@@ -6931,10 +6931,10 @@ impl Shell {
             "🏠", "🌐", "💻", "⚡", "📚", "💼", "📁", "⭐", "🎵", "✉️", "💬", "🎮", "📷", "🔍", "🎨", "❤️",
             "🧭", "🔒", "🔧", "☕", "✈️", "☁️", "🔥", "🛡️", "🧪", "🗂️", "🌿", "📌", "🎯", "🧠",
         ];
-        self.riptide.picker_overlay = Some(ChromePickerOverlay {
+        self.fret.picker_overlay = Some(ChromePickerOverlay {
             target,
             title: title.to_owned(),
-            position: self.riptide.last_menu_position,
+            position: self.fret.last_menu_position,
             current_color: 0,
             colors: Vec::new(),
             icons: ICONS.to_vec(),
@@ -6943,7 +6943,7 @@ impl Shell {
     }
 
     fn open_color_picker(&mut self, target: PickerTarget, title: &str, current: u32, cx: &mut Context<Self>) {
-        let palette = self.riptide.app.borrow().config.theme().palette;
+        let palette = self.fret.app.borrow().config.theme().palette;
         let colors = vec![
             ("accent", palette.accent),
             ("blue", palette.blue),
@@ -6964,10 +6964,10 @@ impl Shell {
             ("sand", 0xc9a8_7cff),
             ("muted", palette.muted),
         ];
-        self.riptide.picker_overlay = Some(ChromePickerOverlay {
+        self.fret.picker_overlay = Some(ChromePickerOverlay {
             target,
             title: title.to_owned(),
-            position: self.riptide.last_menu_position,
+            position: self.fret.last_menu_position,
             current_color: current,
             colors,
             icons: Vec::new(),
@@ -6977,13 +6977,13 @@ impl Shell {
 
     fn prompt_workspace_rename(&mut self, ws_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let current = self
-            .riptide
+            .fret
             .workspaces
             .iter()
             .find(|w| w.id == ws_id)
             .map(|w| w.name.clone())
             .unwrap_or_default();
-        self.riptide.pending_ws_rename_id = Some(ws_id);
+        self.fret.pending_ws_rename_id = Some(ws_id);
         self.open_simple_input_prompt(
             WS_RENAME_INPUT_ID,
             "Rename workspace (blank for default):",
@@ -6995,13 +6995,13 @@ impl Shell {
 
     fn prompt_workspace_icon(&mut self, ws_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let current = self
-            .riptide
+            .fret
             .workspaces
             .iter()
             .find(|w| w.id == ws_id)
             .map(|w| w.icon.clone())
             .unwrap_or_default();
-        self.riptide.pending_ws_icon_id = Some(ws_id);
+        self.fret.pending_ws_icon_id = Some(ws_id);
         self.open_simple_input_prompt(
             WS_ICON_INPUT_ID,
             "Workspace icon (emoji or text, blank for number):",
@@ -7013,13 +7013,13 @@ impl Shell {
 
     fn prompt_workspace_color(&mut self, ws_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let current = self
-            .riptide
+            .fret
             .workspaces
             .iter()
             .find(|w| w.id == ws_id)
             .map(|w| format!("#{:06x}", w.accent >> 8))
             .unwrap_or_default();
-        self.riptide.pending_ws_color_id = Some(ws_id);
+        self.fret.pending_ws_color_id = Some(ws_id);
         self.open_simple_input_prompt(
             WS_COLOR_INPUT_ID,
             "Workspace color (#rrggbb or blue/green/yellow/orange/red/accent):",
@@ -7040,8 +7040,8 @@ impl Shell {
         let field = cx.new(|cx| TextField::new(initial.clone(), cx));
         let focus = field.read(cx).focus.clone();
         window.focus(&focus, cx);
-        self.riptide.input_field = Some(field);
-        self.riptide.input_overlay = Some(InputOverlay {
+        self.fret.input_field = Some(field);
+        self.fret.input_overlay = Some(InputOverlay {
             id,
             prompt: prompt.to_owned(),
             text: initial,
@@ -7078,15 +7078,15 @@ impl Shell {
             return;
         }
         let current = self
-            .riptide
+            .fret
             .tab_bar_focus
             .focused_item()
             .and_then(|item| items.iter().position(|&entry| entry == item))
             .unwrap_or(0);
         let next = move_cursor_index(current, delta, items.len(), wrap);
         let item = items[next];
-        self.riptide.tab_bar_focus.focus_item(item);
-        self.riptide.tab_bar_scroll.scroll_to_item(next);
+        self.fret.tab_bar_focus.focus_item(item);
+        self.fret.tab_bar_scroll.scroll_to_item(next);
         if let TabBarItem::Tab(view) = item {
             self.ensure_preview_for_view(view, cx);
         }
@@ -7094,15 +7094,15 @@ impl Shell {
     }
 
     fn reorder_focused_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(group_id) = self.riptide.tab_bar_focus.focused_group_id {
+        if let Some(group_id) = self.fret.tab_bar_focus.focused_group_id {
             self.move_tab_group_step(group_id, delta, cx);
             let items = self.tab_bar_items();
             if let Some(pos) = items.iter().position(|&i| i == TabBarItem::Group(group_id)) {
-                self.riptide.tab_bar_scroll.scroll_to_item(pos);
+                self.fret.tab_bar_scroll.scroll_to_item(pos);
             }
             return;
         }
-        let Some(cursor_view) = self.riptide.tab_bar_focus.cursor_view else {
+        let Some(cursor_view) = self.fret.tab_bar_focus.cursor_view else {
             return;
         };
         let Some(from_idx) = self.pane_of(cursor_view) else {
@@ -7116,7 +7116,7 @@ impl Shell {
         self.move_tab(cursor_view, to_idx, cx);
         let visible = self.visible_tab_views();
         if let Some(pos) = visible.iter().position(|&v| v == cursor_view) {
-            self.riptide.tab_bar_scroll.scroll_to_item(pos);
+            self.fret.tab_bar_scroll.scroll_to_item(pos);
         }
     }
 
@@ -7124,18 +7124,18 @@ impl Shell {
         let trimmed = target.trim();
         if let Ok(num) = trimmed.parse::<usize>() {
             if num >= 1
-                && let Some(ws) = self.riptide.workspaces.get(num - 1)
+                && let Some(ws) = self.fret.workspaces.get(num - 1)
             {
                 return Some(ws.id);
             }
             return self
-                .riptide
+                .fret
                 .workspaces
                 .iter()
                 .find(|ws| ws.id == num as u64)
                 .map(|ws| ws.id);
         }
-        self.riptide
+        self.fret
             .workspaces
             .iter()
             .find(|ws| ws.name.eq_ignore_ascii_case(trimmed))
@@ -7144,19 +7144,19 @@ impl Shell {
 
     pub(super) fn prune_empty_tab_groups(&mut self) {
         let used: HashSet<u64> = self.panes.iter().filter_map(|p| p.group_id).collect();
-        self.riptide.groups.retain(|g| used.contains(&g.id));
+        self.fret.groups.retain(|g| used.contains(&g.id));
     }
 
     fn prompt_new_tab_group(&mut self, views: Vec<ViewId>, window: &mut Window, cx: &mut Context<Self>) {
         if views.is_empty() {
             return;
         }
-        self.riptide.pending_group_views = Some(views);
+        self.fret.pending_group_views = Some(views);
         let field = cx.new(|cx| TextField::new(String::new(), cx));
         let focus = field.read(cx).focus.clone();
         window.focus(&focus, cx);
-        self.riptide.input_field = Some(field);
-        self.riptide.input_overlay = Some(InputOverlay {
+        self.fret.input_field = Some(field);
+        self.fret.input_overlay = Some(InputOverlay {
             id: TAB_GROUP_INPUT_ID,
             prompt: "Join tabs into group (blank for default name):".to_owned(),
             text: String::new(),
@@ -7170,7 +7170,7 @@ impl Shell {
         if views.is_empty() {
             return;
         }
-        let next_id = self.riptide.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        let next_id = self.fret.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
         let name = {
             let trimmed = raw_name.trim();
             if trimmed.is_empty() {
@@ -7179,7 +7179,7 @@ impl Shell {
                 trimmed.to_owned()
             }
         };
-        let palette = self.riptide.app.borrow().config.theme().palette;
+        let palette = self.fret.app.borrow().config.theme().palette;
         let accents = [
             palette.accent,
             palette.green,
@@ -7189,7 +7189,7 @@ impl Shell {
             palette.red,
         ];
         let accent = accents[(next_id as usize - 1) % accents.len()];
-        self.riptide.groups.push(TabGroupInfo {
+        self.fret.groups.push(TabGroupInfo {
             id: next_id,
             name,
             icon: None,
@@ -7202,7 +7202,7 @@ impl Shell {
             }
         }
         self.prune_empty_tab_groups();
-        self.riptide.tab_bar_focus.cancel_caret();
+        self.fret.tab_bar_focus.cancel_caret();
         cx.notify();
     }
 
@@ -7229,9 +7229,9 @@ impl Shell {
         indices.sort_unstable();
         for idx in indices.into_iter().rev() {
             let pane = self.panes.remove(idx);
-            self.riptide.pane_rects.remove(&pane.view);
-            self.riptide.split_root = self
-                .riptide
+            self.fret.pane_rects.remove(&pane.view);
+            self.fret.split_root = self
+                .fret
                 .split_root
                 .take()
                 .and_then(|root| chrome::close_pane(root, pane.view));
@@ -7254,8 +7254,8 @@ impl Shell {
         self.prune_empty_tab_groups();
         let visible = self.visible_tab_views();
         let fallback = self.panes.get(self.active).map(|p| p.view);
-        self.riptide.tab_bar_focus.cancel_caret();
-        self.riptide.tab_bar_focus.sync_with_visible(&visible, fallback);
+        self.fret.tab_bar_focus.cancel_caret();
+        self.fret.tab_bar_focus.sync_with_visible(&visible, fallback);
 
         let task = super::tabs::open_window_with_views(
             self.hub.clone(),
@@ -7281,7 +7281,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.riptide.tab_bar_focus.active || self.overlay_has_keyboard() || self.omnibox_has_keyboard() {
+        if !self.fret.tab_bar_focus.active || self.overlay_has_keyboard() || self.omnibox_has_keyboard() {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -7291,13 +7291,13 @@ impl Shell {
         let visible = self.visible_tab_views();
         let items = self.tab_bar_items();
         let active_view = self.panes.get(self.active).map(|p| p.view);
-        self.riptide.tab_bar_focus.sync_with_items(&items, active_view);
-        let wrap = self.riptide.app.borrow().config.get_bool("tabs.wrap");
+        self.fret.tab_bar_focus.sync_with_items(&items, active_view);
+        let wrap = self.fret.app.borrow().config.get_bool("tabs.wrap");
 
         if mods.control {
-            self.riptide.tab_bar_focus.pending_g = false;
-            self.riptide.tab_bar_focus.pending_z = false;
-            self.riptide.tab_bar_focus.pending_count = None;
+            self.fret.tab_bar_focus.pending_g = false;
+            self.fret.tab_bar_focus.pending_z = false;
+            self.fret.tab_bar_focus.pending_count = None;
             match key_lower.as_str() {
                 "d" => {
                     let step = half_page_step(items.len()) as isize;
@@ -7318,9 +7318,9 @@ impl Shell {
             return;
         }
 
-        if self.riptide.tab_bar_focus.pending_z {
-            self.riptide.tab_bar_focus.pending_z = false;
-            self.riptide.tab_bar_focus.pending_count = None;
+        if self.fret.tab_bar_focus.pending_z {
+            self.fret.tab_bar_focus.pending_z = false;
+            self.fret.tab_bar_focus.pending_count = None;
             if let Some(group_id) = self.focused_tab_group_id() {
                 match (key_lower.as_str(), is_shift) {
                     ("c", false) => self.set_group_collapsed(group_id, Some(true), cx),
@@ -7334,9 +7334,9 @@ impl Shell {
         }
 
         if key_lower == "z" && !is_shift && !mods.alt {
-            self.riptide.tab_bar_focus.pending_g = false;
-            self.riptide.tab_bar_focus.pending_count = None;
-            self.riptide.tab_bar_focus.pending_z = true;
+            self.fret.tab_bar_focus.pending_g = false;
+            self.fret.tab_bar_focus.pending_count = None;
+            self.fret.tab_bar_focus.pending_z = true;
             cx.stop_propagation();
             return;
         }
@@ -7345,41 +7345,41 @@ impl Shell {
             && !is_shift
             && key.len() == 1
             && let Some(ch) = key.chars().next()
-            && (('1'..='9').contains(&ch) || (ch == '0' && self.riptide.tab_bar_focus.pending_count.is_some()))
+            && (('1'..='9').contains(&ch) || (ch == '0' && self.fret.tab_bar_focus.pending_count.is_some()))
         {
             let digit = (ch as u8 - b'0') as usize;
             let next = self
-                .riptide
+                .fret
                 .tab_bar_focus
                 .pending_count
                 .unwrap_or(0)
                 .saturating_mul(10)
                 .saturating_add(digit);
-            self.riptide.tab_bar_focus.pending_count = Some(next);
+            self.fret.tab_bar_focus.pending_count = Some(next);
             cx.stop_propagation();
             return;
         }
 
         if key_lower == "g" && !is_shift {
-            self.riptide.tab_bar_focus.pending_count = None;
-            if self.riptide.tab_bar_focus.pending_g {
-                self.riptide.tab_bar_focus.pending_g = false;
+            self.fret.tab_bar_focus.pending_count = None;
+            if self.fret.tab_bar_focus.pending_g {
+                self.fret.tab_bar_focus.pending_g = false;
                 if let Some(&first) = items.first() {
-                    self.riptide.tab_bar_focus.focus_item(first);
-                    self.riptide.tab_bar_scroll.scroll_to_item(0);
+                    self.fret.tab_bar_focus.focus_item(first);
+                    self.fret.tab_bar_scroll.scroll_to_item(0);
                     if let TabBarItem::Tab(view) = first {
                         self.ensure_preview_for_view(view, cx);
                     }
                     cx.notify();
                 }
             } else {
-                self.riptide.tab_bar_focus.pending_g = true;
+                self.fret.tab_bar_focus.pending_g = true;
             }
             cx.stop_propagation();
             return;
         }
-        self.riptide.tab_bar_focus.pending_g = false;
-        let pending_count = self.riptide.tab_bar_focus.pending_count.take();
+        self.fret.tab_bar_focus.pending_g = false;
+        let pending_count = self.fret.tab_bar_focus.pending_count.take();
 
         match (key_lower.as_str(), is_shift) {
             ("j", false) | ("down", _) | ("l", false) | ("right", _) => {
@@ -7423,8 +7423,8 @@ impl Shell {
                         None => *items.last().unwrap(),
                     };
                     if let Some(pos) = items.iter().position(|&item| item == target_item) {
-                        self.riptide.tab_bar_focus.focus_item(target_item);
-                        self.riptide.tab_bar_scroll.scroll_to_item(pos);
+                        self.fret.tab_bar_focus.focus_item(target_item);
+                        self.fret.tab_bar_scroll.scroll_to_item(pos);
                         if let TabBarItem::Tab(view) = target_item {
                             self.ensure_preview_for_view(view, cx);
                         }
@@ -7434,12 +7434,12 @@ impl Shell {
                 cx.stop_propagation();
             }
             ("v", false) => {
-                self.riptide.tab_bar_focus.toggle_caret(false);
+                self.fret.tab_bar_focus.toggle_caret(false);
                 cx.notify();
                 cx.stop_propagation();
             }
             ("v", true) => {
-                self.riptide.tab_bar_focus.toggle_caret(true);
+                self.fret.tab_bar_focus.toggle_caret(true);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -7459,9 +7459,9 @@ impl Shell {
                 for view in targets {
                     self.hub.request_close(view);
                 }
-                self.riptide.tab_bar_focus.focused_group_id = None;
-                self.riptide.tab_bar_focus.cancel_caret();
-                self.riptide.tab_bar_focus.cursor_view = next_cursor;
+                self.fret.tab_bar_focus.focused_group_id = None;
+                self.fret.tab_bar_focus.cancel_caret();
+                self.fret.tab_bar_focus.cursor_view = next_cursor;
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -7472,7 +7472,7 @@ impl Shell {
                     }
                     self.hub.reload(view);
                 }
-                self.riptide.tab_bar_focus.cancel_caret();
+                self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -7502,7 +7502,7 @@ impl Shell {
                         self.unload_tab_at(index, warn_on_active);
                     }
                 }
-                self.riptide.tab_bar_focus.cancel_caret();
+                self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -7513,8 +7513,8 @@ impl Shell {
                     }
                 }
                 self.prune_empty_tab_groups();
-                self.riptide.tab_bar_focus.focused_group_id = None;
-                self.riptide.tab_bar_focus.cancel_caret();
+                self.fret.tab_bar_focus.focused_group_id = None;
+                self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -7525,7 +7525,7 @@ impl Shell {
                         self.toggle_pinned_at(index, cx);
                     }
                 }
-                self.riptide.tab_bar_focus.cancel_caret();
+                self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -7536,7 +7536,7 @@ impl Shell {
                         self.hub.toggle_mute(view);
                     }
                 }
-                self.riptide.tab_bar_focus.cancel_caret();
+                self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -7557,12 +7557,12 @@ impl Shell {
                 cx.stop_propagation();
             }
             ("enter", _) | ("return", _) => {
-                if let Some(group_id) = self.riptide.tab_bar_focus.focused_group_id {
+                if let Some(group_id) = self.fret.tab_bar_focus.focused_group_id {
                     self.set_group_collapsed(group_id, None, cx);
                     cx.stop_propagation();
                     return;
                 }
-                if let Some(cursor) = self.riptide.tab_bar_focus.cursor_view
+                if let Some(cursor) = self.fret.tab_bar_focus.cursor_view
                     && let Some(index) = self.pane_of(cursor)
                 {
                     self.select_tab(index, window, cx);
@@ -7571,7 +7571,7 @@ impl Shell {
                 cx.stop_propagation();
             }
             ("escape", _) => {
-                if self.riptide.tab_bar_focus.cancel_caret() {
+                if self.fret.tab_bar_focus.cancel_caret() {
                     cx.notify();
                 } else {
                     self.leave_tab_bar_focus(true, window, cx);
@@ -7589,19 +7589,19 @@ impl Shell {
 }
 
 #[cfg(test)]
-mod riptide_tests;
+mod fret_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::contract::CssRect;
-    use crate::modal::RiptideKey;
+    use crate::modal::FretKey;
     use crate::page_bridge::a11y::{
         A11yTree, AccessibilityNodeData, AccessibilityNodeDetails, AccessibilityTextGeometry,
     };
 
     fn temp_basedir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("fret-riptide-int-{label}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fret-fret-int-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("config")).unwrap();
         fs::create_dir_all(dir.join("data")).unwrap();
@@ -7619,18 +7619,18 @@ mod tests {
     }
 
     #[test]
-    fn loads_riptide_config_precedence_lua_and_plugin() {
+    fn loads_fret_config_precedence_lua_and_plugin() {
         let basedir = temp_basedir("config-lua");
         let plugin_dir = basedir.join("plugins").join("demo");
         fs::create_dir_all(plugin_dir.join("lua/demo")).unwrap();
         fs::write(
-            plugin_dir.join("riptide-plugin.toml"),
+            plugin_dir.join("plugin.toml"),
             "name = \"demo\"\ndescription = \"Demo plugin\"\n",
         )
         .unwrap();
         fs::write(
             plugin_dir.join("lua/demo/init.lua"),
-            "local M = {}\nfunction M.setup()\n  rt.command('demo-hello', function() rt.notify('hi') end, { desc = 'Say hello' })\nend\nreturn M\n",
+            "local M = {}\nfunction M.setup()\n  fret.command('demo-hello', function() fret.notify('hi') end, { desc = 'Say hello' })\nend\nreturn M\n",
         )
         .unwrap();
 
@@ -7642,7 +7642,7 @@ mod tests {
         fs::write(basedir.join("config/config.toml"), "\"tabs.width\" = 240\n").unwrap();
         fs::write(
             basedir.join("config/config.lua"),
-            "c.ui.theme = 'catppuccin'\nrt.bind('ge', 'demo-hello', 'normal')\n",
+            "c.ui.theme = 'catppuccin'\nfret.bind('ge', 'demo-hello', 'normal')\n",
         )
         .unwrap();
         fs::write(
@@ -7688,14 +7688,14 @@ mod tests {
 
         // Enter Insert and leave with Escape.
         assert!(matches!(
-            modal.handle_key(RiptideKey::from_char('i'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('i'), "https://example.com", cfg),
             ModalOutcome::ModeChanged {
                 from: Mode::Normal,
                 to: Mode::Insert
             }
         ));
         assert_eq!(
-            modal.handle_key(RiptideKey::from_char('a'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('a'), "https://example.com", cfg),
             ModalOutcome::ForwardToPage
         );
         assert!(matches!(
@@ -7732,14 +7732,14 @@ mod tests {
 
         // Enter Command mode with ':'.
         assert!(matches!(
-            modal.handle_key(RiptideKey::from_char(':'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char(':'), "https://example.com", cfg),
             ModalOutcome::EnterCommand { .. }
         ));
         let _ = modal.leave_mode();
 
         // Enter Caret mode with 'v' and leave.
         assert!(matches!(
-            modal.handle_key(RiptideKey::from_char('v'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('v'), "https://example.com", cfg),
             ModalOutcome::ModeChanged {
                 from: Mode::Normal,
                 to: Mode::Caret
@@ -7749,44 +7749,44 @@ mod tests {
 
         // Enter Hint mode with 'f'.
         assert!(matches!(
-            modal.handle_key(RiptideKey::from_char('f'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('f'), "https://example.com", cfg),
             ModalOutcome::Run(_)
         ));
         let _ = modal.leave_mode();
 
         // SetMark / JumpMark flow.
         assert!(matches!(
-            modal.handle_key(RiptideKey::from_char('`'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('`'), "https://example.com", cfg),
             ModalOutcome::ModeChanged { to: Mode::SetMark, .. }
         ));
         assert_eq!(
-            modal.handle_key(RiptideKey::from_char('a'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('a'), "https://example.com", cfg),
             ModalOutcome::MarkSet('a')
         );
         assert!(matches!(
-            modal.handle_key(RiptideKey::from_char('\''), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('\''), "https://example.com", cfg),
             ModalOutcome::ModeChanged { to: Mode::JumpMark, .. }
         ));
         assert_eq!(
-            modal.handle_key(RiptideKey::from_char('a'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('a'), "https://example.com", cfg),
             ModalOutcome::MarkJump('a')
         );
 
         // Macro record / stop / replay.
         assert!(matches!(
-            modal.handle_key(RiptideKey::from_char('q'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('q'), "https://example.com", cfg),
             ModalOutcome::ModeChanged {
                 to: Mode::RecordMacro,
                 ..
             }
         ));
         assert_eq!(
-            modal.handle_key(RiptideKey::from_char('r'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('r'), "https://example.com", cfg),
             ModalOutcome::MacroStart('r')
         );
-        let _ = modal.handle_key(RiptideKey::from_char('j'), "https://example.com", cfg);
+        let _ = modal.handle_key(FretKey::from_char('j'), "https://example.com", cfg);
         assert_eq!(
-            modal.handle_key(RiptideKey::from_char('q'), "https://example.com", cfg),
+            modal.handle_key(FretKey::from_char('q'), "https://example.com", cfg),
             ModalOutcome::MacroStop('r')
         );
         let replayed = modal

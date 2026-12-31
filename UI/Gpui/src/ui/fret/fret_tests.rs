@@ -12,14 +12,14 @@ use std::path::PathBuf;
 use super::*;
 
 fn temp_basedir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("fret-riptide-shell-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("fret-fret-shell-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("config")).unwrap();
     dir
 }
 
 fn default_config() -> Config {
-    let base = std::env::temp_dir().join("fret-riptide-shell-never-written");
+    let base = std::env::temp_dir().join("fret-fret-shell-never-written");
     let mut config = Config::new(ConfigPaths::from_dirs(base.join("config"), base.join("data")));
     config
         .set_from_str(
@@ -285,10 +285,10 @@ fn url_segment_ranges_split_every_part() {
     assert!(bare[1..].iter().all(|(_, text)| text.is_empty()));
 }
 
-// Riptide keys sent to the page
+// Fret keys sent to the page
 
 fn hub_event(name: &str) -> crate::types::KeyEvent {
-    riptide_key_to_hub_event(name).unwrap_or_else(|| panic!("{name} maps to a key event"))
+    fret_key_to_hub_event(name).unwrap_or_else(|| panic!("{name} maps to a key event"))
 }
 
 #[test]
@@ -349,9 +349,9 @@ fn key_events_carry_text_and_modifiers() {
 
 #[test]
 fn unknown_keys_send_nothing() {
-    assert!(riptide_key_to_hub_event("<Bogus>").is_none());
-    assert!(riptide_key_to_hub_event("").is_none());
-    assert!(riptide_key_to_hub_event("<Enter").is_none());
+    assert!(fret_key_to_hub_event("<Bogus>").is_none());
+    assert!(fret_key_to_hub_event("").is_none());
+    assert!(fret_key_to_hub_event("<Enter").is_none());
 }
 
 // App runtime and startup
@@ -361,7 +361,7 @@ fn startup_runs_lua_commands_then_cli_commands_and_logs_lua_notices() {
     let basedir = temp_basedir("startup-commands");
     fs::write(
         basedir.join("config/config.lua"),
-        "rt.run('set tabs.width 300')\nrt.notify('loaded')\n",
+        "fret.run('set tabs.width 300')\nfret.notify('loaded')\n",
     )
     .unwrap();
     let cli = CliOptions::parse_args([

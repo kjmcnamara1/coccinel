@@ -98,7 +98,7 @@ const LADYBIRD_FLAG_OPTIONS: &[&str] = &[
 /// Flags of the Ladybird browser that may carry a value after `=`.
 const LADYBIRD_OPTIONAL_VALUE_OPTIONS: &[&str] = &["headless", "devtools"];
 
-/// Parsed CLI options supporting Riptide flags, `:command` invocations, URLs, and Hub passthrough args.
+/// Parsed CLI options supporting Fret flags, `:command` invocations, URLs, and Hub passthrough args.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliOptions {
     pub basedir: Option<PathBuf>,

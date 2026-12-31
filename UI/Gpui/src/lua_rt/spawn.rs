@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Asynchronous process execution (`rt.spawn`), `PATH` lookup (`rt.which`), and keyring secret lookup.
+//! Asynchronous process execution (`fret.spawn`), `PATH` lookup (`fret.which`), and keyring secret lookup.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
 
-/// Result delivered to the callback of `rt.spawn`.
+/// Result delivered to the callback of `fret.spawn`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnResult {
     pub code: Option<i32>,

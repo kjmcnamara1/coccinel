@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! JSON-backed persistent key-value stores (`rt.store`) with per-plugin isolation.
+//! JSON-backed persistent key-value stores (`fret.store`) with per-plugin isolation.
 
 use std::cell::RefCell;
 use std::fs;
@@ -75,7 +75,7 @@ pub fn create_store_table(
 ) -> mlua::Result<Table> {
     let store_name = match (plugin.as_deref(), name) {
         (Some(_), None) => "data".to_owned(),
-        (None, None) => return Err(lua_err("rt.store(name): name is required in config.lua")),
+        (None, None) => return Err(lua_err("fret.store(name): name is required in config.lua")),
         (_, Some(n)) => n,
     };
     validate_identifier(&store_name, "store name")?;

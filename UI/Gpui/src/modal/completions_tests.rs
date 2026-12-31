@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Coverage of Riptide command-line completion: per-command argument categories, the `completion.*` settings,
+//! Coverage of Fret command-line completion: per-command argument categories, the `completion.*` settings,
 //! ranking, selection and marking, and command history.
 
 use std::collections::HashMap;
@@ -248,7 +248,7 @@ fn search_lines_have_no_completion() {
 // --- :open and friends ---
 
 #[test]
-fn open_lists_default_categories_in_riptide_order() {
+fn open_lists_default_categories_in_fret_order() {
     for cmd in ["open", "o", "tab-new", "split", "vsplit", "OPEN"] {
         let items = complete(&format!(":{cmd} "));
         assert_eq!(

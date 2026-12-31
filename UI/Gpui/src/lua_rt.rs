@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Embedded Lua 5.4 runtime, `rt.*` / `hb` / `c.*` API, and sandboxed Riptide plugin system.
+//! Embedded Lua 5.4 runtime, `fret.*` / `c.*` API, and sandboxed Fret plugin system.
 
 #![allow(dead_code)]
 
@@ -20,7 +20,7 @@ mod store;
 mod timers;
 
 #[cfg(test)]
-mod riptide_tests;
+mod fret_tests;
 #[cfg(test)]
 mod tests;
 
@@ -36,7 +36,7 @@ use serde_json::Value as JsonValue;
 
 use crate::contract::{ConfigAccess, LuaAction, LuaEvent, LuaHostSnapshot, Mode, SettingValue};
 
-use self::api::{build_rt_table, make_float_handle, make_page_handle, make_panel_handle};
+use self::api::{build_fret_table, make_float_handle, make_page_handle, make_panel_handle};
 use self::config_proxy::ConfigProxy;
 use self::events::event_is_cancellable;
 use self::pack::{load_plugins_with_deps, toml_plugin_to_spec};
@@ -62,7 +62,7 @@ fn map_lua_err(err: mlua::Error) -> anyhow::Error {
     anyhow::anyhow!("{err}")
 }
 
-/// Embedded Lua 5.4 runtime implementing the Riptide configuration and plugin API.
+/// Embedded Lua 5.4 runtime implementing the Fret configuration and plugin API.
 pub struct LuaRuntime {
     lua: Lua,
     state: Rc<RefCell<SharedState>>,
@@ -73,13 +73,12 @@ impl LuaRuntime {
         let lua = Lua::new();
         let state = Rc::new(RefCell::new(SharedState::new(config)));
 
-        let rt = build_rt_table(&lua, Rc::clone(&state), None).map_err(map_lua_err)?;
+        let fret = build_fret_table(&lua, Rc::clone(&state), None).map_err(map_lua_err)?;
         let c_proxy = lua
             .create_userdata(ConfigProxy::root(Rc::clone(&state), None))
             .map_err(map_lua_err)?;
         let globals = lua.globals();
-        globals.set("rt", rt.clone()).map_err(map_lua_err)?;
-        globals.set("hb", rt).map_err(map_lua_err)?;
+        globals.set("fret", fret).map_err(map_lua_err)?;
         globals.set("c", c_proxy).map_err(map_lua_err)?;
 
         Ok(Self { lua, state })
@@ -433,7 +432,7 @@ impl LuaRuntime {
                 }
             },
         );
-        // Riptide ignores widget side effects such as rt.notify, so drop anything the widget queued.
+        // Fret ignores widget side effects such as fret.notify, so drop anything the widget queued.
         let queued = self.state.borrow().actions.len();
         let result = func.call::<Value>(());
         self.lua.remove_hook();
@@ -476,7 +475,7 @@ impl LuaRuntime {
         };
         let _ = self.lua.remove_registry_value(entry.items);
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|err| anyhow::anyhow!("rt.ui.select callback error: {err}"))?;
+        res.map_err(|err| anyhow::anyhow!("fret.ui.select callback error: {err}"))?;
         Ok(self.drain_actions())
     }
 
@@ -488,7 +487,7 @@ impl LuaRuntime {
         let callback: Function = self.lua.registry_value(&entry.callback).map_err(map_lua_err)?;
         let res = callback.call::<()>(text);
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|err| anyhow::anyhow!("rt.ui.input callback error: {err}"))?;
+        res.map_err(|err| anyhow::anyhow!("fret.ui.input callback error: {err}"))?;
         Ok(self.drain_actions())
     }
 
@@ -513,7 +512,7 @@ impl LuaRuntime {
         };
         let res = callback.call::<()>(arg);
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|err| anyhow::anyhow!("rt.ui.pick_files callback error: {err}"))?;
+        res.map_err(|err| anyhow::anyhow!("fret.ui.pick_files callback error: {err}"))?;
         Ok(self.drain_actions())
     }
 
@@ -695,7 +694,7 @@ impl LuaRuntime {
         };
         let res = callback.call::<()>((val, err_val, frame_val));
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|e| anyhow::anyhow!("rt.page.eval callback error: {e}"))?;
+        res.map_err(|e| anyhow::anyhow!("fret.page.eval callback error: {e}"))?;
         Ok(self.drain_actions())
     }
 
@@ -712,7 +711,7 @@ impl LuaRuntime {
         let callback: Function = self.lua.registry_value(&entry.callback).map_err(map_lua_err)?;
         let res = callback.call::<()>((text.map(str::to_owned), err.map(str::to_owned)));
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|e| anyhow::anyhow!("rt.page.selection callback error: {e}"))?;
+        res.map_err(|e| anyhow::anyhow!("fret.page.selection callback error: {e}"))?;
         Ok(self.drain_actions())
     }
 
@@ -738,7 +737,7 @@ impl LuaRuntime {
             callback.call::<()>((tbl, Value::Nil))
         };
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|e| anyhow::anyhow!("rt.page.hint callback error: {e}"))?;
+        res.map_err(|e| anyhow::anyhow!("fret.page.hint callback error: {e}"))?;
         Ok(self.drain_actions())
     }
 
@@ -772,7 +771,7 @@ impl LuaRuntime {
         };
         let res = callback.call::<()>((arg, err.map(str::to_owned)));
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|e| anyhow::anyhow!("rt.history callback error: {e}"))?;
+        res.map_err(|e| anyhow::anyhow!("fret.history callback error: {e}"))?;
         Ok(self.drain_actions())
     }
 
@@ -805,7 +804,7 @@ impl LuaRuntime {
         };
         let res = callback.call::<()>((arg, err.map(str::to_owned)));
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|e| anyhow::anyhow!("rt.bookmarks callback error: {e}"))?;
+        res.map_err(|e| anyhow::anyhow!("fret.bookmarks callback error: {e}"))?;
         Ok(self.drain_actions())
     }
 
@@ -838,7 +837,7 @@ impl LuaRuntime {
         };
         let res = callback.call::<()>((arg, err.map(str::to_owned)));
         let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|e| anyhow::anyhow!("rt.quickmarks callback error: {e}"))?;
+        res.map_err(|e| anyhow::anyhow!("fret.quickmarks callback error: {e}"))?;
         Ok(self.drain_actions())
     }
 

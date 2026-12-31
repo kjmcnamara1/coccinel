@@ -238,7 +238,7 @@ impl Shell {
         } else {
             "tabs.new_position.unrelated"
         };
-        match self.riptide.app.borrow().config.get_str(name) {
+        match self.fret.app.borrow().config.get_str(name) {
             "prev" => self.active,
             "first" => 0,
             "last" => self.panes.len(),
@@ -296,7 +296,7 @@ impl Shell {
         for opening in urls {
             self.create_tab(opening, self.panes.len(), window, cx)?;
         }
-        // The window starts in normal mode with the page focused, as Riptide's does.
+        // The window starts in normal mode with the page focused, as Fret's does.
         window.focus(&self.panes[0].focus, cx);
         Ok(())
     }
@@ -385,7 +385,7 @@ impl Shell {
         };
         pane.is_pinned = next_pinned;
         self.hub.set_pinned(view, next_pinned);
-        let retain_index = self.riptide.app.borrow().config.get_bool("tabs.pinned.retain_index");
+        let retain_index = self.fret.app.borrow().config.get_bool("tabs.pinned.retain_index");
         let pinned_count = self
             .panes
             .iter()
@@ -418,7 +418,7 @@ impl Shell {
     /// Pinned tabs reserve their saved `unpinned_index` slot so `<number>G` and tab badges point to the same tab
     /// before, during, and after pinning. Unpinned tabs fill the remaining slots in tab-bar order.
     pub(super) fn real_tab_numbers(&self) -> Vec<(ViewId, usize)> {
-        let ws_id = self.riptide.active_workspace_id;
+        let ws_id = self.fret.active_workspace_id;
         let entries: Vec<(ViewId, bool, Option<usize>)> = self
             .panes
             .iter()

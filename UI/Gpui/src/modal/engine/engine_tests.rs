@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Riptide modal engine coverage: every mode, every transition, counts, timeouts, keyhints, command line
+//! Fret modal engine coverage: every mode, every transition, counts, timeouts, keyhints, command line
 //! editing and history, marks, macros, URL-scoped bindings, and key remapping.
 
 use std::collections::{BTreeMap, HashMap};
@@ -61,7 +61,7 @@ impl ConfigAccess for Cfg {
     }
 }
 
-fn key(spec: &str) -> RiptideKey {
+fn key(spec: &str) -> FretKey {
     parse_key(spec).unwrap_or_else(|e| panic!("bad key {spec}: {e}"))
 }
 
@@ -69,7 +69,7 @@ fn press(engine: &mut ModalEngine, spec: &str, cfg: &Cfg) -> ModalOutcome {
     engine.handle_key(key(spec), URL, cfg)
 }
 
-/// Presses each key of a Riptide key sequence and returns every outcome.
+/// Presses each key of a Fret key sequence and returns every outcome.
 fn type_seq(engine: &mut ModalEngine, seq: &str, cfg: &Cfg) -> Vec<ModalOutcome> {
     parse_key_sequence(seq)
         .unwrap()
@@ -600,7 +600,7 @@ fn forward_unbound_keys_auto_forwards_special_and_modified_keys() {
             "key {spec}"
         );
     }
-    // Plain letters and digits (Riptide: all except plain letters and digits) are swallowed.
+    // Plain letters and digits (Fret: all except plain letters and digits) are swallowed.
     let cfg = cfg.with("input.match_counts", SettingValue::Bool(false));
     for spec in ["z", "X", "7", "Q"] {
         assert_eq!(press(&mut engine, spec, &cfg), ModalOutcome::Swallow, "key {spec}");
@@ -1238,7 +1238,7 @@ fn url_scoped_binding_applies_only_on_matching_pages() {
 // Key remapping
 
 #[test]
-fn riptide_default_key_mappings_remap_before_lookup() {
+fn fret_default_key_mappings_remap_before_lookup() {
     let mut map = BTreeMap::new();
     for (from, to) in [
         ("<Ctrl-6>", "<Ctrl-^>"),
@@ -1363,7 +1363,7 @@ fn set_mark_accepts_local_and_global_registers() {
         let mut engine = ModalEngine::new();
         press(&mut engine, "`", &cfg);
         assert_eq!(
-            engine.handle_key(RiptideKey::from_char(reg), URL, &cfg),
+            engine.handle_key(FretKey::from_char(reg), URL, &cfg),
             ModalOutcome::MarkSet(reg)
         );
         assert_eq!(engine.mode(), Mode::Normal);
@@ -1391,7 +1391,7 @@ fn jump_mark_accepts_letters_and_previous_position_mark() {
         let mut engine = ModalEngine::new();
         press(&mut engine, "'", &cfg);
         assert_eq!(
-            engine.handle_key(RiptideKey::from_char(reg), URL, &cfg),
+            engine.handle_key(FretKey::from_char(reg), URL, &cfg),
             ModalOutcome::MarkJump(reg)
         );
         assert_eq!(engine.mode(), Mode::Normal);

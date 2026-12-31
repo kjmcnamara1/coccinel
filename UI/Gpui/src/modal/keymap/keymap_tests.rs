@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Keymap trie, URL-scoped bindings, unbind, continuations, and the Riptide default keymap.
+//! Keymap trie, URL-scoped bindings, unbind, continuations, and the Fret default keymap.
 
 use super::*;
 
 const URL: &str = "https://example.com/";
 
-fn seq(spec: &str) -> Vec<RiptideKey> {
+fn seq(spec: &str) -> Vec<FretKey> {
     parse_key_sequence(spec).unwrap_or_else(|e| panic!("bad keys {spec}: {e}"))
 }
 
@@ -21,10 +21,10 @@ fn command_for(km: &Keymap, mode: Mode, keys: &str) -> Option<String> {
     }
 }
 
-// Default keymap (the entries that match Riptide's documented defaults)
+// Default keymap (the entries that match Fret's documented defaults)
 
 #[test]
-fn default_normal_bindings_match_riptide() {
+fn default_normal_bindings_match_fret() {
     let km = Keymap::with_defaults();
     let expected = [
         ("j", "scroll down"),
@@ -132,7 +132,7 @@ fn default_normal_bindings_match_riptide() {
 
 #[test]
 fn default_macro_keys_enter_the_register_modes() {
-    // Riptide binds `q`/`@` to macro-record/macro-run; here they enter the register-prompt modes.
+    // Fret binds `q`/`@` to macro-record/macro-run; here they enter the register-prompt modes.
     let km = Keymap::with_defaults();
     assert_eq!(
         command_for(&km, Mode::Normal, "q").as_deref(),
@@ -145,7 +145,7 @@ fn default_macro_keys_enter_the_register_modes() {
 }
 
 #[test]
-fn default_insert_bindings_match_riptide() {
+fn default_insert_bindings_match_fret() {
     let km = Keymap::with_defaults();
     assert_eq!(
         command_for(&km, Mode::Insert, "<Escape>").as_deref(),
@@ -160,7 +160,7 @@ fn default_insert_bindings_match_riptide() {
 }
 
 #[test]
-fn default_command_bindings_match_riptide() {
+fn default_command_bindings_match_fret() {
     let km = Keymap::with_defaults();
     for (keys, command) in [
         ("<Return>", "command-accept"),
@@ -179,7 +179,7 @@ fn default_command_bindings_match_riptide() {
 }
 
 #[test]
-fn default_passthrough_hint_prompt_and_yesno_bindings_match_riptide() {
+fn default_passthrough_hint_prompt_and_yesno_bindings_match_fret() {
     let km = Keymap::with_defaults();
     assert_eq!(
         command_for(&km, Mode::Passthrough, "<Shift-Escape>").as_deref(),
@@ -225,7 +225,7 @@ fn register_modes_bind_only_escape() {
 }
 
 #[test]
-fn default_caret_bindings_cover_riptide_motions() {
+fn default_caret_bindings_cover_fret_motions() {
     let km = Keymap::with_defaults();
     for keys in [
         "h", "j", "k", "l", "w", "b", "e", "0", "$", "gg", "G", "v", "V", "y", "<Escape>",

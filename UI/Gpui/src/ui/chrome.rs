@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Modern Zen/Ardia/Zephium GPUI chrome, vertical sidebar, workspaces, and Riptide overlays.
+//! Modern Zen/Ardia/Zephium GPUI chrome, vertical sidebar, workspaces, and Fret overlays.
 
 #![allow(dead_code, unused_imports)]
 

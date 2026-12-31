@@ -40,7 +40,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.riptide.tab_bar_focus.active {
+        if self.fret.tab_bar_focus.active {
             self.leave_tab_bar_focus(false, window, cx);
         }
         let index = *self.grab.get_or_insert(index);

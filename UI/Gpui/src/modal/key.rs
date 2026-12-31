@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Riptide key notation parsing, canonical normalization, GPUI conversion, and key remapping.
+//! Fret key notation parsing, canonical normalization, GPUI conversion, and key remapping.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -14,7 +14,7 @@ use gpui::Keystroke;
 
 use crate::contract::ConfigAccess;
 
-/// Modifier flags normalized for Riptide key notation.
+/// Modifier flags normalized for Fret key notation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyModifiers {
     pub ctrl: bool,
@@ -64,14 +64,14 @@ pub enum KeyCode {
     Named(String),
 }
 
-/// Canonical Riptide keystroke used in keymaps, macros, and modal dispatch.
+/// Canonical Fret keystroke used in keymaps, macros, and modal dispatch.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RiptideKey {
+pub struct FretKey {
     pub code: KeyCode,
     pub modifiers: KeyModifiers,
 }
 
-impl RiptideKey {
+impl FretKey {
     pub fn new(code: KeyCode, modifiers: KeyModifiers) -> Self {
         Self { code, modifiers }.normalized()
     }
@@ -100,7 +100,7 @@ impl RiptideKey {
         }
     }
 
-    /// Canonicalizes modifier/key combinations according to Riptide rules.
+    /// Canonicalizes modifier/key combinations according to Fret rules.
     pub fn normalized(mut self) -> Self {
         match &mut self.code {
             KeyCode::BackTab => {
@@ -148,13 +148,13 @@ impl RiptideKey {
     }
 }
 
-impl fmt::Display for RiptideKey {
+impl fmt::Display for FretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&format_key(self))
     }
 }
 
-/// Errors produced when parsing Riptide key notation.
+/// Errors produced when parsing Fret key notation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyParseError {
     Empty,
@@ -174,8 +174,8 @@ impl fmt::Display for KeyParseError {
 
 impl Error for KeyParseError {}
 
-/// Parses a single Riptide key specification (e.g. `j`, `G`, `<Ctrl-d>`, `<Ctrl-Shift-Tab>`).
-pub fn parse_key(input: &str) -> Result<RiptideKey, KeyParseError> {
+/// Parses a single Fret key specification (e.g. `j`, `G`, `<Ctrl-d>`, `<Ctrl-Shift-Tab>`).
+pub fn parse_key(input: &str) -> Result<FretKey, KeyParseError> {
     if input.is_empty() {
         return Err(KeyParseError::Empty);
     }
@@ -193,11 +193,11 @@ pub fn parse_key(input: &str) -> Result<RiptideKey, KeyParseError> {
     if chars.next().is_some() {
         return Err(KeyParseError::UnknownKey(input.to_owned()));
     }
-    Ok(RiptideKey::from_char(first))
+    Ok(FretKey::from_char(first))
 }
 
-/// Parses a Riptide key sequence (e.g. `gg`, `;y`, `<Space>po`, `<Ctrl-Shift-Tab>`).
-pub fn parse_key_sequence(input: &str) -> Result<Vec<RiptideKey>, KeyParseError> {
+/// Parses a Fret key sequence (e.g. `gg`, `;y`, `<Space>po`, `<Ctrl-Shift-Tab>`).
+pub fn parse_key_sequence(input: &str) -> Result<Vec<FretKey>, KeyParseError> {
     if input.is_empty() {
         return Err(KeyParseError::Empty);
     }
@@ -221,14 +221,14 @@ pub fn parse_key_sequence(input: &str) -> Result<Vec<RiptideKey>, KeyParseError>
             rest = &after_open[close_idx + 1..];
         } else {
             let ch = rest.chars().next().ok_or(KeyParseError::Empty)?;
-            keys.push(RiptideKey::from_char(ch));
+            keys.push(FretKey::from_char(ch));
             rest = &rest[ch.len_utf8()..];
         }
     }
     Ok(keys)
 }
 
-fn parse_angle_token(inner: &str, raw: &str) -> Result<RiptideKey, KeyParseError> {
+fn parse_angle_token(inner: &str, raw: &str) -> Result<FretKey, KeyParseError> {
     if inner.is_empty() {
         return Err(KeyParseError::UnknownKey(raw.to_owned()));
     }
@@ -249,7 +249,7 @@ fn parse_angle_token(inner: &str, raw: &str) -> Result<RiptideKey, KeyParseError
         remaining = &remaining[dash + 1..];
     }
     let code = parse_key_name(remaining).ok_or_else(|| KeyParseError::UnknownKey(raw.to_owned()))?;
-    Ok(RiptideKey::new(code, modifiers))
+    Ok(FretKey::new(code, modifiers))
 }
 
 fn parse_key_name(name: &str) -> Option<KeyCode> {
@@ -293,8 +293,8 @@ fn parse_key_name(name: &str) -> Option<KeyCode> {
     })
 }
 
-/// Formats a canonical `RiptideKey` into Riptide notation.
-pub fn format_key(key: &RiptideKey) -> String {
+/// Formats a canonical `FretKey` into Fret notation.
+pub fn format_key(key: &FretKey) -> String {
     let key = key.clone().normalized();
     if key.modifiers.is_empty() {
         return match &key.code {
@@ -359,8 +359,8 @@ pub fn format_key(key: &RiptideKey) -> String {
     out
 }
 
-/// Formats a sequence of canonical `RiptideKey` values into Riptide notation.
-pub fn format_key_sequence(keys: &[RiptideKey]) -> String {
+/// Formats a sequence of canonical `FretKey` values into Fret notation.
+pub fn format_key_sequence(keys: &[FretKey]) -> String {
     let mut out = String::new();
     for key in keys {
         out.push_str(&format_key(key));
@@ -368,9 +368,9 @@ pub fn format_key_sequence(keys: &[RiptideKey]) -> String {
     out
 }
 
-/// Converts a GPUI `Keystroke` and separately tracked Shift state into a canonical `RiptideKey`.
+/// Converts a GPUI `Keystroke` and separately tracked Shift state into a canonical `FretKey`.
 /// Returns `None` for bare modifier presses or unrecognized non-character keys.
-pub fn from_gpui_keystroke(keystroke: &Keystroke, is_shift_held: bool) -> Option<RiptideKey> {
+pub fn from_gpui_keystroke(keystroke: &Keystroke, is_shift_held: bool) -> Option<FretKey> {
     let key_lower = keystroke.key.to_ascii_lowercase();
     if matches!(
         key_lower.as_str(),
@@ -387,7 +387,7 @@ pub fn from_gpui_keystroke(keystroke: &Keystroke, is_shift_held: bool) -> Option
     };
 
     if let Some(code) = gpui_named_key(&key_lower) {
-        return Some(RiptideKey::new(code, modifiers));
+        return Some(FretKey::new(code, modifiers));
     }
 
     let single_key_char = single_char(&keystroke.key);
@@ -400,17 +400,17 @@ pub fn from_gpui_keystroke(keystroke: &Keystroke, is_shift_held: bool) -> Option
     if modifiers.has_non_shift() {
         let ch = single_key_char.or(typed_char)?;
         let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char(ch) };
-        return Some(RiptideKey::new(code, modifiers));
+        return Some(FretKey::new(code, modifiers));
     }
 
     if let Some(ch) = typed_char {
         let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char(ch) };
-        return Some(RiptideKey::new(code, KeyModifiers::NONE));
+        return Some(FretKey::new(code, KeyModifiers::NONE));
     }
 
     if let Some(ch) = single_key_char {
         let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char(ch) };
-        return Some(RiptideKey::new(code, modifiers));
+        return Some(FretKey::new(code, modifiers));
     }
 
     None
@@ -450,8 +450,8 @@ fn single_char(text: &str) -> Option<char> {
 }
 
 /// Applies a single non-recursive pass of `bindings.key_mappings` remapping.
-/// Map keys and values are parsed into canonical `RiptideKey`s so aliases like `<C-[>` and `<Ctrl-[>` both match.
-pub fn remap_key_with_map(key: &RiptideKey, mappings: &BTreeMap<String, String>) -> RiptideKey {
+/// Map keys and values are parsed into canonical `FretKey`s so aliases like `<C-[>` and `<Ctrl-[>` both match.
+pub fn remap_key_with_map(key: &FretKey, mappings: &BTreeMap<String, String>) -> FretKey {
     let canonical = key.clone().normalized();
     for (from_raw, to_raw) in mappings {
         if let Ok(from_key) = parse_key(from_raw)
@@ -465,7 +465,7 @@ pub fn remap_key_with_map(key: &RiptideKey, mappings: &BTreeMap<String, String>)
 }
 
 /// Applies `bindings.key_mappings` from configuration (preferring URL-scoped values).
-pub fn remap_key(key: &RiptideKey, config: &dyn ConfigAccess, url: &str) -> RiptideKey {
+pub fn remap_key(key: &FretKey, config: &dyn ConfigAccess, url: &str) -> FretKey {
     let setting = config
         .get_for_url("bindings.key_mappings", url)
         .or_else(|| config.get("bindings.key_mappings"));

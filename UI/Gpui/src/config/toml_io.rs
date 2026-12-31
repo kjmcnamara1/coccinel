@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! XDG/basedir path resolution, Riptide TOML parsing (dotted, nested, per_domain, bindings), and atomic writes.
+//! XDG/basedir path resolution, Fret TOML parsing (dotted, nested, per_domain, bindings), and atomic writes.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -340,7 +340,7 @@ fn flatten_setting_table(
     }
 }
 
-/// Parses a Riptide-compatible TOML config string supporting flat dotted keys, nested tables,
+/// Parses a Fret-compatible TOML config string supporting flat dotted keys, nested tables,
 /// `[per_domain."<pattern>"]`, `["url.searchengines"]`, and `[bindings.<mode>]`.
 pub fn parse_config_toml(content: &str) -> anyhow::Result<ParsedConfigLayer> {
     let table: toml::Table = toml::from_str(content).context("failed to parse TOML configuration")?;
@@ -521,7 +521,7 @@ fn format_toml_scalar_or_list(value: &SettingValue) -> Option<String> {
     }
 }
 
-/// Serializes settings, per-domain overrides, and bindings in Riptide's canonical TOML layout.
+/// Serializes settings, per-domain overrides, and bindings in Fret's canonical TOML layout.
 pub fn render_toml_layer(
     header: &str,
     settings: &BTreeMap<String, SettingValue>,

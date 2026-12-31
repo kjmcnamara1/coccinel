@@ -197,7 +197,7 @@ impl Shell {
                 is_playing_audio: false,
                 is_muted: false,
                 memory_bytes: None,
-                workspace_id: self.riptide.active_workspace_id,
+                workspace_id: self.fret.active_workspace_id,
                 group_id: None,
                 last_used: 0,
                 split_clone_of: None,
@@ -233,10 +233,10 @@ impl Shell {
         }
         let pane = self.panes.remove(index);
         self.hub.close_view(pane.view);
-        self.riptide.page_bridge.remove_view(pane.view);
-        self.riptide.favicon_cache.remove(&pane.view);
-        self.riptide.preview_cache.remove(&pane.view);
-        self.riptide.pane_rects.remove(&pane.view);
+        self.fret.page_bridge.remove_view(pane.view);
+        self.fret.favicon_cache.remove(&pane.view);
+        self.fret.preview_cache.remove(&pane.view);
+        self.fret.pane_rects.remove(&pane.view);
         if index < self.active && self.active > 0 {
             self.active -= 1;
         } else if self.active >= self.panes.len() && !self.panes.is_empty() {
@@ -253,30 +253,30 @@ impl Shell {
             self.finish_composition();
         }
         self.grab = None;
-        let previous_root = self.riptide.split_root.clone();
+        let previous_root = self.fret.split_root.clone();
         let pane = self.panes.remove(index);
         let was_clone = pane.split_clone_of.is_some();
         if let Opening::Navigation(navigation_id) = &pane.opening {
             self.hub.release_held_navigation(navigation_id);
         }
         self.hub.close_view(pane.view);
-        self.riptide.page_bridge.remove_view(pane.view);
-        self.riptide.favicon_cache.remove(&pane.view);
-        self.riptide.preview_cache.remove(&pane.view);
-        self.riptide.pane_rects.remove(&pane.view);
-        for history in self.riptide.split_mru.values_mut() {
+        self.fret.page_bridge.remove_view(pane.view);
+        self.fret.favicon_cache.remove(&pane.view);
+        self.fret.preview_cache.remove(&pane.view);
+        self.fret.pane_rects.remove(&pane.view);
+        for history in self.fret.split_mru.values_mut() {
             history.retain(|&v| v != pane.view);
         }
         self.prune_empty_tab_groups();
         if !was_clone {
-            let undo_stack_size = self.riptide.app.borrow().config.get_int("tabs.undo_stack_size");
+            let undo_stack_size = self.fret.app.borrow().config.get_int("tabs.undo_stack_size");
             self.tabs.did_close(&pane, undo_stack_size);
             let mut closed_fields = std::collections::BTreeMap::new();
             closed_fields.insert("url".to_owned(), pane.state.url.clone());
             self.emit_lua_event(crate::contract::LuaEvent::TabClosed, closed_fields, window, cx);
         }
         if self.panes.is_empty() {
-            self.riptide.split_root = None;
+            self.fret.split_root = None;
             self.close_window(window, cx);
             return;
         }
@@ -288,18 +288,18 @@ impl Shell {
                 .iter()
                 .any(|p| p.workspace_id == ws_id && p.split_clone_of.is_none());
             if !has_real_tab {
-                let last_close = self.riptide.app.borrow().config.get_str("tabs.last_close").to_owned();
-                if last_close == "close" && self.riptide.workspaces.len() > 1 {
-                    if let Some(pos) = self.riptide.workspaces.iter().position(|w| w.id == ws_id) {
-                        self.riptide.workspaces.remove(pos);
-                        let next_ws = self.riptide.workspaces[pos.saturating_sub(1)].id;
-                        if self.riptide.active_workspace_id == ws_id {
-                            self.riptide.active_workspace_id = next_ws;
+                let last_close = self.fret.app.borrow().config.get_str("tabs.last_close").to_owned();
+                if last_close == "close" && self.fret.workspaces.len() > 1 {
+                    if let Some(pos) = self.fret.workspaces.iter().position(|w| w.id == ws_id) {
+                        self.fret.workspaces.remove(pos);
+                        let next_ws = self.fret.workspaces[pos.saturating_sub(1)].id;
+                        if self.fret.active_workspace_id == ws_id {
+                            self.fret.active_workspace_id = next_ws;
                         }
                     }
                 } else {
                     let url = if last_close == "startpage" || last_close == "default-page" {
-                        let page = self.riptide.app.borrow().config.default_page().to_owned();
+                        let page = self.fret.app.borrow().config.default_page().to_owned();
                         if page.is_empty() {
                             BLANK_PAGE.to_owned()
                         } else {
@@ -333,7 +333,7 @@ impl Shell {
                     && self.panes.iter().any(|p| p.view == v && p.split_clone_of.is_none())
             };
             let replacement = self
-                .riptide
+                .fret
                 .split_mru
                 .get(&slot)
                 .and_then(|history| history.iter().rev().copied().find(|&v| live_unshown(v)))
@@ -353,7 +353,7 @@ impl Shell {
                 });
             if let Some(rep_view) = replacement {
                 super::chrome::replace_view(&mut root, pane.view, rep_view);
-                self.riptide.split_root = Some(root);
+                self.fret.split_root = Some(root);
                 self.is_split = true;
                 if self.tabs.split.contains(&pane.view) {
                     let s = usize::from(self.tabs.split[1] == pane.view);
@@ -369,15 +369,15 @@ impl Shell {
             }
         }
 
-        self.riptide.split_root = self
-            .riptide
+        self.fret.split_root = self
+            .fret
             .split_root
             .take()
             .and_then(|root| super::chrome::close_pane(root, pane.view));
         if was_active {
             // tabs.select_on_remove: "next" takes the tab that moves into the closed one's place.
             let choice = self
-                .riptide
+                .fret
                 .app
                 .borrow()
                 .config
@@ -439,14 +439,14 @@ impl Shell {
             self.tabs.split[slot] = view;
         }
         let mode_on_change = self
-            .riptide
+            .fret
             .app
             .borrow()
             .config
             .get_str("tabs.mode_on_change")
             .to_owned();
-        if mode_on_change == "normal" && self.riptide.modal.mode() != crate::contract::Mode::Normal {
-            let _ = self.riptide.modal.leave_mode();
+        if mode_on_change == "normal" && self.fret.modal.mode() != crate::contract::Mode::Normal {
+            let _ = self.fret.modal.leave_mode();
         }
         self.focus_pane(index, window, cx);
         self.mark_tab_switching();
@@ -470,7 +470,7 @@ impl Shell {
             && self.palette.is_none()
             && !self.omnibox_has_keyboard()
             && !self.overlay_has_keyboard()
-            && !self.riptide.tab_bar_focus.active;
+            && !self.fret.tab_bar_focus.active;
         let split_views = super::chrome::all_views(&self.ensure_split_sync());
         for (index, pane) in self.panes.iter_mut().enumerate() {
             if pane.viewport.is_none() {
@@ -507,7 +507,7 @@ impl Shell {
         let view_id = pane.view;
         pane.surface
             .set_placement(x as i32, y as i32, width as i32, height as i32, scale.into());
-        self.riptide.pane_rects.insert(
+        self.fret.pane_rects.insert(
             view_id,
             super::chrome::LayoutRect::new(x as i32, y as i32, width as i32, height as i32),
         );
@@ -580,7 +580,7 @@ impl Shell {
                 self.check_import(index);
                 if ime_changed && index == self.active {
                     let (auto_enter, auto_leave) = {
-                        let app = self.riptide.app.borrow();
+                        let app = self.fret.app.borrow();
                         (
                             crate::contract::ConfigAccess::get_for_url(
                                 &app.config,
@@ -598,12 +598,12 @@ impl Shell {
                             .unwrap_or(false),
                         )
                     };
-                    let mode = self.riptide.modal.mode();
+                    let mode = self.fret.modal.mode();
                     if ime_enabled && auto_enter && mode == crate::contract::Mode::Normal {
-                        let _ = self.riptide.modal.enter_mode(crate::contract::Mode::Insert);
+                        let _ = self.fret.modal.enter_mode(crate::contract::Mode::Insert);
                         self.sync_views(window);
                     } else if !ime_enabled && auto_leave && mode == crate::contract::Mode::Insert {
-                        let _ = self.riptide.modal.leave_mode();
+                        let _ = self.fret.modal.leave_mode();
                         self.sync_views(window);
                     }
                 }
@@ -627,7 +627,7 @@ impl Shell {
 
     pub(super) fn capture_tab_preview(&self, view: ViewId, cx: &mut Context<Self>) {
         let wants_preview = {
-            let cfg = &self.riptide.app.borrow().config;
+            let cfg = &self.fret.app.borrow().config;
             cfg.get_bool("tabs.tooltips") && cfg.get_bool("tabs.tooltips.show_preview")
         };
         if !wants_preview {
@@ -643,7 +643,7 @@ impl Shell {
             {
                 let _ = shell.update(cx, |shell, cx| {
                     if shell.pane_of(view).is_some() {
-                        shell.riptide.preview_cache.insert(view, image);
+                        shell.fret.preview_cache.insert(view, image);
                         cx.notify();
                     }
                 });
@@ -669,10 +669,10 @@ impl Shell {
         }
         if let Some(pane) = self.panes.get(index)
             && pane.split_clone_of.is_none()
-            && let Some(root) = self.riptide.split_root.as_ref()
+            && let Some(root) = self.fret.split_root.as_ref()
             && let Some(slot) = super::chrome::all_views(root).iter().position(|&v| v == pane.view)
         {
-            let history = self.riptide.split_mru.entry(slot).or_default();
+            let history = self.fret.split_mru.entry(slot).or_default();
             history.retain(|&v| v != pane.view);
             history.push(pane.view);
         }
@@ -685,7 +685,7 @@ impl Shell {
             }
         }
         if self.palette.is_none()
-            && !self.riptide.tab_bar_focus.active
+            && !self.fret.tab_bar_focus.active
             && let Some(pane) = self.panes.get(index)
         {
             let focus = self.dialog_focus(pane.view, cx).unwrap_or_else(|| pane.focus.clone());

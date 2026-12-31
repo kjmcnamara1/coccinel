@@ -5,8 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this repository is
 
 Fret is a fork of the [Ladybird](https://github.com/LadybirdBrowser/ladybird) browser. The goal is to keep
-Ladybird's engine and visual style, and rework the browser UI to be keyboard-driven and deeply customizable
-(Riptide-level) while staying as polished as Arc or Zen. Planned features:
+Ladybird's engine and visual style, and rework the browser UI to be keyboard-driven and deeply customizable while staying as polished as Arc or Zen. Planned features:
 
 - Vim-style modal keys built in, and every shortcut remappable
 - Splits/panes and workspaces

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Riptide modal status bar with configurable widget ordering and pure clock formatting.
+//! Fret modal status bar with configurable widget ordering and pure clock formatting.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -380,7 +380,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Where the location field was painted, for the suggestions under it.
 pub type LocationBounds = Rc<Cell<Bounds<Pixels>>>;
 
-/// Renders the Riptide modal status bar. It holds the page address, which a click or `EditLocation` edits in place,
+/// Renders the Fret modal status bar. It holds the page address, which a click or `EditLocation` edits in place,
 /// so the chrome needs no separate address bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_statusbar<S: 'static>(

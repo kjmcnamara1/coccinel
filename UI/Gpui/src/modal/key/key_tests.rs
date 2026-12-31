@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Tests for Riptide key notation parsing, display, GPUI conversion, and `bindings.key_mappings` remapping.
+//! Tests for Fret key notation parsing, display, GPUI conversion, and `bindings.key_mappings` remapping.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,7 +13,7 @@ use gpui::{Keystroke, Modifiers};
 use super::*;
 use crate::contract::{ResolvedTheme, SettingValue};
 
-fn key(spec: &str) -> RiptideKey {
+fn key(spec: &str) -> FretKey {
     parse_key(spec).unwrap_or_else(|err| panic!("failed to parse {spec}: {err}"))
 }
 
@@ -301,9 +301,9 @@ fn text_char_and_special_key_classification() {
 
 #[test]
 fn from_char_maps_space_to_the_space_key() {
-    assert_eq!(RiptideKey::from_char(' '), key("<Space>"));
-    assert_eq!(RiptideKey::from_char(' ').code, KeyCode::Space);
-    assert_eq!(RiptideKey::from_char('x'), key("x"));
+    assert_eq!(FretKey::from_char(' '), key("<Space>"));
+    assert_eq!(FretKey::from_char(' ').code, KeyCode::Space);
+    assert_eq!(FretKey::from_char('x'), key("x"));
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn gpui_bare_modifier_presses_are_ignored() {
 }
 
 #[test]
-fn gpui_named_keys_map_to_riptide_names() {
+fn gpui_named_keys_map_to_fret_names() {
     let cases = [
         ("escape", "<Escape>"),
         ("enter", "<Return>"),
@@ -369,7 +369,7 @@ fn gpui_named_keys_map_to_riptide_names() {
 }
 
 #[test]
-fn gpui_modifiers_map_to_riptide_modifiers() {
+fn gpui_modifiers_map_to_fret_modifiers() {
     let ctrl_d = keystroke(
         "d",
         None,
@@ -424,7 +424,7 @@ fn gpui_modifiers_map_to_riptide_modifiers() {
 
 #[test]
 fn gpui_typed_characters_win_over_the_physical_key() {
-    // Shift+; on a US layout types `:`; the typed character is the Riptide key.
+    // Shift+; on a US layout types `:`; the typed character is the Fret key.
     let shift_semicolon = keystroke(";", Some(":"), Modifiers::default());
     assert_eq!(from_gpui_keystroke(&shift_semicolon, true).unwrap(), key(":"));
     let upper = keystroke("g", Some("G"), Modifiers::default());
@@ -454,7 +454,7 @@ fn gpui_unknown_multi_character_keys_are_dropped() {
 fn remap_returns_the_canonical_key_when_nothing_matches() {
     let mut map = BTreeMap::new();
     map.insert("x".to_owned(), "y".to_owned());
-    let raw = RiptideKey {
+    let raw = FretKey {
         code: KeyCode::Char('g'),
         modifiers: mods(false, false, true, false),
     };

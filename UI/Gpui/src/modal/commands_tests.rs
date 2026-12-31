@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Coverage of the Riptide `:` command set: tokenizing, chaining, flags, counts, aliases, name resolution, and the
+//! Coverage of the Fret `:` command set: tokenizing, chaining, flags, counts, aliases, name resolution, and the
 //! typed command each built-in parses into.
 
 use std::collections::{BTreeMap, HashMap};
@@ -1181,7 +1181,7 @@ fn quickmark_add_without_arguments_prompts_for_current_page() {
 }
 
 #[test]
-fn quickmark_add_takes_url_then_name_like_riptide() {
+fn quickmark_add_takes_url_then_name_like_fret() {
     // The `quickmark-add` prompt is prefilled with the current URL, and the user types the name after it.
     assert_eq!(
         parse_one("quickmark-add https://github.com gh"),
@@ -2259,7 +2259,7 @@ fn every_builtin_has_metadata_and_parses() {
 }
 
 #[test]
-fn registry_lists_the_riptide_command_set() {
+fn registry_lists_the_fret_command_set() {
     let reg = CommandRegistry::new();
     for name in [
         "open",

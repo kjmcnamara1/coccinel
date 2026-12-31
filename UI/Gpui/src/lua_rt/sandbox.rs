@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::config_proxy::ConfigProxy;
 use super::state::{is_internal_url, lua_err, url_matches_pattern};
 
-/// Capabilities a plugin can request in `riptide-plugin.toml` and receive via approval.
+/// Capabilities a plugin can request in `plugin.toml` and receive via approval.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginPermissions {
@@ -151,7 +151,7 @@ fn copy_table_shallow(lua: &Lua, src: &Table, omit: &[&str]) -> mlua::Result<Tab
 pub fn create_plugin_env(
     lua: &Lua,
     plugin_name: &str,
-    rt_table: Table,
+    fret_table: Table,
     c_proxy: ConfigProxy,
     require_fn: Function,
     trusted: bool,
@@ -257,8 +257,7 @@ pub fn create_plugin_env(
 
     env.raw_set("_G", env.clone())?;
     env.raw_set("require", require_fn)?;
-    env.raw_set("rt", rt_table.clone())?;
-    env.raw_set("hb", rt_table)?;
+    env.raw_set("fret", fret_table)?;
     env.raw_set("c", c_value)?;
     Ok(env)
 }

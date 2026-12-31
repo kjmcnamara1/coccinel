@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! One-shot (`rt.defer`) and repeating (`rt.every`) timer scheduling.
+//! One-shot (`fret.defer`) and repeating (`fret.every`) timer scheduling.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -134,7 +134,7 @@ impl TimerRegistry {
     }
 }
 
-/// Handle returned by `rt.defer` and `rt.every`.
+/// Handle returned by `fret.defer` and `fret.every`.
 pub struct TimerHandle {
     pub id: u64,
     pub state: Rc<RefCell<SharedState>>,

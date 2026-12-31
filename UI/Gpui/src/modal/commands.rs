@@ -1482,7 +1482,7 @@ impl CommandRegistry {
                     count: effective_count,
                 }
             }
-            // Riptide order is `<url> <name>`; the no-name prompt prefills the URL and the user types the name.
+            // Fret order is `<url> <name>`; the no-name prompt prefills the URL and the user types the name.
             "quickmark-add" => BrowserCommand::QuickmarkAdd {
                 name: args.last().cloned(),
                 url: (args.len() > 1).then(|| args[0].clone()),
@@ -1655,7 +1655,7 @@ impl CommandRegistry {
             }
             "set" => {
                 let flags = parse_flags(args)?;
-                // `:set name!` toggles a boolean, as in Riptide.
+                // `:set name!` toggles a boolean, as in Fret.
                 if let [only] = flags.positional.as_slice()
                     && let Some(option) = only.strip_suffix('!').filter(|name| !name.is_empty())
                 {

@@ -170,7 +170,7 @@ pub struct ConsoleLine {
 pub enum Effect {
     /// Hide what this selector matches on the site of the page.
     Hide(String),
-    /// The JSON result or error message for a Lua `rt.page.eval` request.
+    /// The JSON result or error message for a Lua `fret.page.eval` request.
     EvalResult {
         request_id: u64,
         value_json: Option<String>,
@@ -318,7 +318,7 @@ impl Session {
         self.ask(&console, "evaluateJSAsync", json!({ "text": source }), Ask::Ignore);
     }
 
-    /// Evaluates a JavaScript expression for a Lua `rt.page.eval` request, returning JSON via `Effect::EvalResult`.
+    /// Evaluates a JavaScript expression for a Lua `fret.page.eval` request, returning JSON via `Effect::EvalResult`.
     pub fn evaluate_for_request(&mut self, request_id: u64, source: &str) {
         let Some(console) = self.console.clone().filter(|_| self.is_ready()) else {
             self.waiting_evals.push((request_id, source.to_owned()));
@@ -620,7 +620,7 @@ impl Session {
     }
 
     /// A selector for the element: its tag, ID and classes, and those of its parents up to one with an ID, for at most
-    /// four levels, as Riptide's element picker writes them.
+    /// four levels, as Fret's element picker writes them.
     /// shortcut: no :nth-of-type, so a rule can also hide siblings of the same kind; count them when that matters.
     pub fn selector_for(&self, actor: &str) -> String {
         let mut parts = Vec::new();

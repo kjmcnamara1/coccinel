@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Construction of the `rt` (and `hb` alias) Lua API table and UI handle userdata.
+//! Construction of the `fret` Lua API table and UI handle userdata.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -292,22 +292,22 @@ fn parse_quickmark_items(table: &Table) -> mlua::Result<Vec<(String, String)>> {
     Ok(items)
 }
 
-/// Builds the full `rt` table scoped to `plugin` (`None` for root `config.lua`).
-pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<String>) -> mlua::Result<Table> {
-    let rt = lua.create_table()?;
+/// Builds the full `fret` table scoped to `plugin` (`None` for root `config.lua`).
+pub fn build_fret_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<String>) -> mlua::Result<Table> {
+    let fret = lua.create_table()?;
     {
         let st = state.borrow();
-        rt.raw_set("platform", st.config.platform.as_str())?;
-        rt.raw_set("version", st.config.version.as_str())?;
-        rt.raw_set("config_dir", st.config.config_dir.to_string_lossy().into_owned())?;
-        rt.raw_set("data_dir", st.config.data_dir.to_string_lossy().into_owned())?;
+        fret.raw_set("platform", st.config.platform.as_str())?;
+        fret.raw_set("version", st.config.version.as_str())?;
+        fret.raw_set("config_dir", st.config.config_dir.to_string_lossy().into_owned())?;
+        fret.raw_set("data_dir", st.config.data_dir.to_string_lossy().into_owned())?;
     }
 
-    // rt.set / rt.get / rt.theme
+    // fret.set / fret.get / fret.theme
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "set",
             lua.create_function(move |_lua, (name, value, pattern): (String, Value, Option<String>)| {
                 let mut st = st.borrow_mut();
@@ -329,7 +329,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "get",
             lua.create_function(move |lua, name: String| {
                 st.borrow().check_permission(&plug, PermissionKind::Settings)?;
@@ -344,7 +344,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
 
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "theme",
             lua.create_function(move |_lua, (name, spec_tbl): (String, Table)| {
                 validate_identifier(&name, "theme name")?;
@@ -369,11 +369,11 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
         )?;
     }
 
-    // rt.bind / rt.unbind / rt.keymap.{set,del}
+    // fret.bind / fret.unbind / fret.keymap.{set,del}
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "bind",
             lua.create_function(move |lua, (keys, rhs, mode_name): (String, Value, Option<String>)| {
                 let mode = match mode_name.as_deref() {
@@ -387,7 +387,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
 
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "unbind",
             lua.create_function(move |_lua, (keys, mode_name): (String, Option<String>)| {
                 let mode = match mode_name.as_deref() {
@@ -473,13 +473,13 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
             })?,
         )?;
     }
-    rt.raw_set("keymap", keymap)?;
+    fret.raw_set("keymap", keymap)?;
 
-    // rt.command
+    // fret.command
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "command",
             lua.create_function(move |lua, (name, func, opts): (String, Function, Option<Value>)| {
                 validate_identifier(&name, "command name")?;
@@ -530,11 +530,11 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
         )?;
     }
 
-    // rt.on / rt.off / rt.group
+    // fret.on / fret.off / fret.group
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "on",
             lua.create_function(
                 move |lua, (event_name, opts_or_fn, maybe_fn): (String, Value, Option<Function>)| {
@@ -546,12 +546,12 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
                             let pattern: Option<String> = opts.raw_get("pattern")?;
                             let group: Option<String> = opts.raw_get("group")?;
                             let once: bool = opts.raw_get::<Option<bool>>("once")?.unwrap_or(false);
-                            let f = maybe_fn.ok_or_else(|| lua_err("rt.on(event, opts, fn): missing callback"))?;
+                            let f = maybe_fn.ok_or_else(|| lua_err("fret.on(event, opts, fn): missing callback"))?;
                             (pattern, group, once, f)
                         }
                         other => {
                             return Err(lua_err(format!(
-                                "rt.on expects a callback or options table, got '{}'",
+                                "fret.on expects a callback or options table, got '{}'",
                                 other.type_name()
                             )));
                         }
@@ -576,7 +576,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
 
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "off",
             lua.create_function(move |lua, target: Value| {
                 let mut st_ref = st.borrow_mut();
@@ -586,7 +586,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
                     Value::String(group) => st_ref.events.remove_by_group(lua, &group.to_str()?),
                     other => {
                         return Err(lua_err(format!(
-                            "rt.off expects a hook id or group name, got '{}'",
+                            "fret.off expects a hook id or group name, got '{}'",
                             other.type_name()
                         )));
                     }
@@ -598,7 +598,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
 
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "group",
             lua.create_function(move |lua, (name, opts): (String, Option<Table>)| {
                 let should_clear = if let Some(opts_tbl) = opts {
@@ -614,10 +614,10 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
         )?;
     }
 
-    // rt.defer / rt.every
+    // fret.defer / fret.every
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "defer",
             lua.create_function(move |lua, (ms, func): (i64, Function)| {
                 let key = lua.create_registry_value(func)?;
@@ -639,7 +639,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
 
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "every",
             lua.create_function(move |lua, (ms, func): (i64, Function)| {
                 let key = lua.create_registry_value(func)?;
@@ -659,7 +659,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
         )?;
     }
 
-    // rt.notify / rt.message / rt.store
+    // fret.notify / fret.message / fret.store
     {
         let st = Rc::clone(&state);
         let notify_fn = lua.create_function(move |_lua, (text, level): (String, Option<String>)| {
@@ -667,14 +667,14 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
             st.borrow_mut().push_action(LuaAction::Notify { text, level });
             Ok(())
         })?;
-        rt.raw_set("notify", notify_fn.clone())?;
-        rt.raw_set("message", notify_fn)?;
+        fret.raw_set("notify", notify_fn.clone())?;
+        fret.raw_set("message", notify_fn)?;
     }
 
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "store",
             lua.create_function(move |lua, name: Option<String>| {
                 create_store_table(lua, Rc::clone(&st), plug.clone(), name)
@@ -682,7 +682,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
         )?;
     }
 
-    // rt.statusbar.widget
+    // fret.statusbar.widget
     let statusbar = lua.create_table()?;
     {
         let st = Rc::clone(&state);
@@ -709,9 +709,9 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
             })?,
         )?;
     }
-    rt.raw_set("statusbar", statusbar)?;
+    fret.raw_set("statusbar", statusbar)?;
 
-    // rt.pack.add
+    // fret.pack.add
     let pack = lua.create_table()?;
     {
         let st = Rc::clone(&state);
@@ -731,33 +731,33 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
             })?,
         )?;
     }
-    rt.raw_set("pack", pack)?;
+    fret.raw_set("pack", pack)?;
 
     // Host queries
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "url",
             lua.create_function(move |_lua, ()| Ok(st.borrow().host_snapshot.url.clone()))?,
         )?;
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "title",
             lua.create_function(move |_lua, ()| Ok(st.borrow().host_snapshot.title.clone()))?,
         )?;
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "mode",
             lua.create_function(move |_lua, ()| Ok(st.borrow().host_snapshot.mode.as_str().to_owned()))?,
         )?;
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "tabs",
             lua.create_function(move |lua, ()| {
                 let st_ref = st.borrow();
@@ -777,7 +777,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "count",
             lua.create_function(move |_lua, ()| Ok(st.borrow().host_snapshot.count))?,
         )?;
@@ -787,7 +787,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "enter_mode",
             lua.create_function(move |_lua, (mode_name, opts): (String, Option<Table>)| {
                 let mode = parse_mode(&mode_name)?;
@@ -807,7 +807,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "select_tab",
             lua.create_function(move |_lua, index: usize| {
                 st.borrow_mut().push_action(LuaAction::SelectTab(index));
@@ -817,7 +817,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "close_tab",
             lua.create_function(move |_lua, index: usize| {
                 st.borrow_mut().push_action(LuaAction::CloseTab(index));
@@ -827,7 +827,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "move_tab",
             lua.create_function(move |_lua, (from, to): (usize, usize)| {
                 st.borrow_mut().push_action(LuaAction::MoveTab { from, to });
@@ -837,7 +837,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "run",
             lua.create_function(move |_lua, line: String| {
                 st.borrow_mut().push_action(LuaAction::RunCommand(line));
@@ -847,7 +847,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     }
     {
         let st = Rc::clone(&state);
-        rt.raw_set(
+        fret.raw_set(
             "open",
             lua.create_function(move |_lua, (url, target): (String, Option<String>)| {
                 let target = parse_open_target(target.as_deref())?;
@@ -861,7 +861,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "history",
             lua.create_function(move |lua, (pattern, func): (String, Function)| {
                 let mut st_ref = st.borrow_mut();
@@ -883,7 +883,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "bookmarks",
             lua.create_function(move |lua, func: Function| {
                 let mut st_ref = st.borrow_mut();
@@ -905,7 +905,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "quickmarks",
             lua.create_function(move |lua, func: Function| {
                 let mut st_ref = st.borrow_mut();
@@ -927,7 +927,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "set_bookmarks",
             lua.create_function(move |lua, (items_tbl, func): (Table, Option<Function>)| {
                 let items = parse_bookmark_items(&items_tbl)?;
@@ -955,7 +955,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "set_quickmarks",
             lua.create_function(move |lua, (items_tbl, func): (Table, Option<Function>)| {
                 let items = parse_quickmark_items(&items_tbl)?;
@@ -983,7 +983,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "answer_fileselect",
             lua.create_function(move |_lua, (id_val, paths_val): (Value, Option<Table>)| {
                 let id = match id_val {
@@ -1014,11 +1014,11 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
         )?;
     }
 
-    // rt.spawn / rt.which
+    // fret.spawn / fret.which
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "spawn",
             lua.create_function(
                 move |lua, (argv_val, opts_or_cb, maybe_cb): (Value, Option<Value>, Option<Function>)| {
@@ -1037,7 +1037,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
                         }
                         other => {
                             return Err(lua_err(format!(
-                                "rt.spawn argv must be a string or list of strings, got '{}'",
+                                "fret.spawn argv must be a string or list of strings, got '{}'",
                                 other.type_name()
                             )));
                         }
@@ -1057,7 +1057,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
                         }
                         Some(other) => {
                             return Err(lua_err(format!(
-                                "rt.spawn opts must be a table or callback, got '{}'",
+                                "fret.spawn opts must be a table or callback, got '{}'",
                                 other.type_name()
                             )));
                         }
@@ -1086,7 +1086,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
-        rt.raw_set(
+        fret.raw_set(
             "which",
             lua.create_function(move |_lua, program: String| {
                 st.borrow().check_permission(&plug, PermissionKind::Spawn)?;
@@ -1095,7 +1095,7 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
         )?;
     }
 
-    // rt.json.{encode,decode}
+    // fret.json.{encode,decode}
     let json_tbl = lua.create_table()?;
     json_tbl.raw_set(
         "encode",
@@ -1111,9 +1111,9 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
             json_to_lua(lua, &parsed)
         })?,
     )?;
-    rt.raw_set("json", json_tbl)?;
+    fret.raw_set("json", json_tbl)?;
 
-    // rt.secret.get
+    // fret.secret.get
     let secret = lua.create_table()?;
     {
         let st = Rc::clone(&state);
@@ -1140,23 +1140,23 @@ pub fn build_rt_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option
             })?,
         )?;
     }
-    rt.raw_set("secret", secret)?;
+    fret.raw_set("secret", secret)?;
 
-    // rt.ui.*
+    // fret.ui.*
     let ui = build_ui_table(lua, Rc::clone(&state), plugin.clone())?;
-    rt.raw_set("ui", ui)?;
+    fret.raw_set("ui", ui)?;
 
-    // rt.page.*
+    // fret.page.*
     let page = build_page_table(lua, state, plugin)?;
-    rt.raw_set("page", page)?;
+    fret.raw_set("page", page)?;
 
-    Ok(rt)
+    Ok(fret)
 }
 
 fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<String>) -> mlua::Result<Table> {
     let ui = lua.create_table()?;
 
-    // rt.ui.select
+    // fret.ui.select
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
@@ -1167,16 +1167,16 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
                     let (opts, on_choice) = match opts_val {
                         Value::Function(f) => (None, f),
                         Value::Table(tbl) => {
-                            let cb = cb_val.ok_or_else(|| lua_err("rt.ui.select: missing on_choice callback"))?;
+                            let cb = cb_val.ok_or_else(|| lua_err("fret.ui.select: missing on_choice callback"))?;
                             (Some(tbl), cb)
                         }
                         Value::Nil => {
-                            let cb = cb_val.ok_or_else(|| lua_err("rt.ui.select: missing on_choice callback"))?;
+                            let cb = cb_val.ok_or_else(|| lua_err("fret.ui.select: missing on_choice callback"))?;
                             (None, cb)
                         }
                         other => {
                             return Err(lua_err(format!(
-                                "rt.ui.select opts must be a table or nil, got '{}'",
+                                "fret.ui.select opts must be a table or nil, got '{}'",
                                 other.type_name()
                             )));
                         }
@@ -1231,7 +1231,7 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
         )?;
     }
 
-    // rt.ui.input
+    // fret.ui.input
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
@@ -1241,16 +1241,16 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
                 let (opts, on_confirm) = match opts_val {
                     Value::Function(f) => (None, f),
                     Value::Table(tbl) => {
-                        let cb = cb_val.ok_or_else(|| lua_err("rt.ui.input: missing on_confirm callback"))?;
+                        let cb = cb_val.ok_or_else(|| lua_err("fret.ui.input: missing on_confirm callback"))?;
                         (Some(tbl), cb)
                     }
                     Value::Nil => {
-                        let cb = cb_val.ok_or_else(|| lua_err("rt.ui.input: missing on_confirm callback"))?;
+                        let cb = cb_val.ok_or_else(|| lua_err("fret.ui.input: missing on_confirm callback"))?;
                         (None, cb)
                     }
                     other => {
                         return Err(lua_err(format!(
-                            "rt.ui.input opts must be a table or nil, got '{}'",
+                            "fret.ui.input opts must be a table or nil, got '{}'",
                             other.type_name()
                         )));
                     }
@@ -1285,7 +1285,7 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
         )?;
     }
 
-    // rt.ui.pick_files
+    // fret.ui.pick_files
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
@@ -1295,16 +1295,16 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
                 let (opts, on_choice) = match opts_val {
                     Value::Function(f) => (None, f),
                     Value::Table(tbl) => {
-                        let cb = cb_val.ok_or_else(|| lua_err("rt.ui.pick_files: missing on_choice callback"))?;
+                        let cb = cb_val.ok_or_else(|| lua_err("fret.ui.pick_files: missing on_choice callback"))?;
                         (Some(tbl), cb)
                     }
                     Value::Nil => {
-                        let cb = cb_val.ok_or_else(|| lua_err("rt.ui.pick_files: missing on_choice callback"))?;
+                        let cb = cb_val.ok_or_else(|| lua_err("fret.ui.pick_files: missing on_choice callback"))?;
                         (None, cb)
                     }
                     other => {
                         return Err(lua_err(format!(
-                            "rt.ui.pick_files opts must be a table or nil, got '{}'",
+                            "fret.ui.pick_files opts must be a table or nil, got '{}'",
                             other.type_name()
                         )));
                     }
@@ -1355,7 +1355,7 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
         )?;
     }
 
-    // rt.ui.float
+    // fret.ui.float
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
@@ -1418,7 +1418,7 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
         )?;
     }
 
-    // rt.ui.panel
+    // fret.ui.panel
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
@@ -1475,7 +1475,7 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
         )?;
     }
 
-    // rt.ui.page
+    // fret.ui.page
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
@@ -1554,7 +1554,7 @@ fn build_ui_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<Str
         )?;
     }
 
-    // rt.ui.css
+    // fret.ui.css
     {
         let st = Rc::clone(&state);
         let plug = plugin;

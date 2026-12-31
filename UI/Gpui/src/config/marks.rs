@@ -36,7 +36,7 @@ fn backup_existing(path: &Path) -> anyhow::Result<Option<PathBuf>> {
     Ok(Some(backup))
 }
 
-/// Riptide-compatible quickmarks file (`<config>/quickmarks`, one `name url` entry per line).
+/// Fret-compatible quickmarks file (`<config>/quickmarks`, one `name url` entry per line).
 #[derive(Clone, Debug)]
 pub struct Quickmarks {
     path: PathBuf,
@@ -140,7 +140,7 @@ impl Quickmarks {
     }
 }
 
-/// Riptide-compatible plain-text bookmarks file (`<config>/bookmarks/urls`, one `url title` entry per line).
+/// Fret-compatible plain-text bookmarks file (`<config>/bookmarks/urls`, one `url title` entry per line).
 #[derive(Clone, Debug)]
 pub struct PlainBookmarks {
     path: PathBuf,

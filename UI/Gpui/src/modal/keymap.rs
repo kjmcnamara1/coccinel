@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Per-mode and URL-pattern-scoped keymap prefix trie with complete Riptide default bindings.
+//! Per-mode and URL-pattern-scoped keymap prefix trie with complete Fret default bindings.
 
 use std::collections::{BTreeMap, HashMap};
 
 use crate::contract::{KeyhintEntry, Mode};
-use crate::modal::key::{KeyParseError, RiptideKey, format_key_sequence, parse_key_sequence};
+use crate::modal::key::{KeyParseError, FretKey, format_key_sequence, parse_key_sequence};
 
 /// Iterative O(N*M) glob matcher supporting `*` (0+ chars) and `?` (1 char).
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
@@ -66,7 +66,7 @@ impl BindingOrigin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyBinding {
     pub mode: Mode,
-    pub keys: Vec<RiptideKey>,
+    pub keys: Vec<FretKey>,
     pub keys_display: String,
     pub command: String,
     pub desc: Option<String>,
@@ -86,7 +86,7 @@ pub enum LookupResult<'a> {
 struct TrieNode {
     global: Option<KeyBinding>,
     scoped: Vec<KeyBinding>,
-    children: BTreeMap<RiptideKey, TrieNode>,
+    children: BTreeMap<FretKey, TrieNode>,
 }
 
 impl TrieNode {
@@ -106,9 +106,9 @@ impl TrieNode {
 
     fn collect_continuations<'a>(
         &'a self,
-        prefix_keys: &[RiptideKey],
+        prefix_keys: &[FretKey],
         url: &str,
-        out: &mut Vec<(Vec<RiptideKey>, &'a KeyBinding)>,
+        out: &mut Vec<(Vec<FretKey>, &'a KeyBinding)>,
     ) {
         let mut path = prefix_keys.to_vec();
         for (key, child) in &self.children {
@@ -145,7 +145,7 @@ impl Keymap {
         Self::default()
     }
 
-    /// Creates a keymap populated with all default Riptide bindings across all 12 modes.
+    /// Creates a keymap populated with all default Fret bindings across all 12 modes.
     pub fn with_defaults() -> Self {
         let mut km = Self::new();
         km.install_defaults();
@@ -221,7 +221,7 @@ impl Keymap {
     }
 
     /// Looks up `seq` in `mode` for `url`, preferring the latest matching URL-scoped binding over global.
-    pub fn lookup(&self, mode: Mode, seq: &[RiptideKey], url: &str) -> LookupResult<'_> {
+    pub fn lookup(&self, mode: Mode, seq: &[FretKey], url: &str) -> LookupResult<'_> {
         if seq.is_empty() {
             return LookupResult::Unbound;
         }
@@ -247,7 +247,7 @@ impl Keymap {
     pub fn continuations(
         &self,
         mode: Mode,
-        prefix: &[RiptideKey],
+        prefix: &[FretKey],
         url: &str,
         blacklist: &[String],
     ) -> Vec<KeyhintEntry> {

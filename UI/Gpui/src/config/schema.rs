@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Full Riptide-compatible settings schema, validation, value parsing, and Lua type metadata.
+//! Full Fret-compatible settings schema, validation, value parsing, and Lua type metadata.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -29,7 +29,7 @@ pub enum SettingType {
     StringMap,
 }
 
-/// Static metadata entry describing one Riptide-compatible setting.
+/// Static metadata entry describing one Fret-compatible setting.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingMeta {
     pub name: &'static str,
@@ -1464,8 +1464,8 @@ fn build_settings() -> Vec<SettingMeta> {
 static SETTINGS: OnceLock<Vec<SettingMeta>> = OnceLock::new();
 static SETTING_INDEX: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
 
-/// Returns all known Riptide-compatible setting definitions.
-/// The settings that Riptide has and that this browser keeps but does not act on yet, so that their pages can say so.
+/// Returns all known Fret-compatible setting definitions.
+/// The settings that Fret has and that this browser keeps but does not act on yet, so that their pages can say so.
 /// shortcut: a list kept by hand; take a setting out of it when the browser starts to act on it.
 pub const NO_EFFECT_YET: &[&str] = &[
     "changelog_after_upgrade",

@@ -234,7 +234,7 @@ pub fn url_matches_pattern(pattern: &str, url: &str) -> bool {
     pattern_specificity(pattern, url).is_some()
 }
 
-/// Loaded browser configuration implementing [`ConfigAccess`] with Riptide precedence:
+/// Loaded browser configuration implementing [`ConfigAccess`] with Fret precedence:
 /// defaults -> `autoconfig.toml` -> `config.toml`.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -660,7 +660,7 @@ impl Config {
         &self.per_domain
     }
 
-    /// Registers or replaces a runtime-defined custom theme (for example from Lua `rt.theme`).
+    /// Registers or replaces a runtime-defined custom theme (for example from Lua `fret.theme`).
     pub fn define_theme(&mut self, name: impl Into<String>, spec: ThemeSpec) {
         self.custom_themes.insert(name.into(), spec);
     }
@@ -1072,7 +1072,7 @@ mod tests {
         assert_eq!(aliases.get("w").map(String::as_str), Some("session-save"));
         assert_eq!(aliases.get("wq").map(String::as_str), Some("session-save ;; quit"));
 
-        // Verify representative settings across every Riptide section
+        // Verify representative settings across every Fret section
         for name in [
             "aliases",
             "session.auto_save",
@@ -1348,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn real_riptide_autoconfig_fixture() {
+    fn real_fret_autoconfig_fixture() {
         let fixture = r##"
 "session.auto_save" = true
 "colors.hints.match.fg" = "#bf616a"
@@ -1677,7 +1677,7 @@ hint_match_fg = "accent"
         assert_eq!(resolved.font_size, 15.0);
         assert_eq!(resolved.hint_radius, 8.0);
 
-        // Runtime-defined theme (rt.theme)
+        // Runtime-defined theme (fret.theme)
         let mut spec = ThemeSpec::default();
         spec.palette.insert("base".to_owned(), "#fafafa".to_owned());
         spec.palette.insert("accent".to_owned(), "#3366ff".to_owned());
@@ -1864,11 +1864,11 @@ hint_match_fg = "accent"
         paths.ensure_dirs().unwrap();
 
         let real_lua = temp.path().join("dotfile_config.lua");
-        fs::write(&real_lua, "rt.notify('v1')").unwrap();
+        fs::write(&real_lua, "fret.notify('v1')").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real_lua, &paths.config_lua).unwrap();
         #[cfg(not(unix))]
-        fs::write(&paths.config_lua, "rt.notify('v1')").unwrap();
+        fs::write(&paths.config_lua, "fret.notify('v1')").unwrap();
 
         let module_path = temp.path().join("helper.lua");
         fs::write(&module_path, "return 1").unwrap();
@@ -1882,7 +1882,7 @@ hint_match_fg = "accent"
         let _ = SystemTime::now();
 
         fs::write(&paths.config_toml, "\"tabs.width\" = 260\n").unwrap();
-        fs::write(&real_lua, "rt.notify('version 2')").unwrap();
+        fs::write(&real_lua, "fret.notify('version 2')").unwrap();
         let theme_path = paths.themes_dir.join("ocean.toml");
         fs::write(&theme_path, "[palette]\nbase = \"#102030\"\n").unwrap();
         fs::write(&module_path, "return 42").unwrap();

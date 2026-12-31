@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Translates Riptide configuration settings into Ladybird `Settings.json` patches and Hub IPC calls.
+//! Translates Fret configuration settings into Ladybird `Settings.json` patches and Hub IPC calls.
 
 use std::collections::BTreeMap;
 
@@ -191,7 +191,7 @@ fn diff_objects(from: &Map<String, Value>, to: &Map<String, Value>) -> Map<Strin
     changes
 }
 
-/// Output of translating Riptide settings into Ladybird engine updates.
+/// Output of translating Fret settings into Ladybird engine updates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EngineSettingsPatch {
     /// JSON object suitable for `Hub::update_settings(change_id, &json)`.
@@ -350,7 +350,7 @@ impl EngineSettingsSync {
         }
     }
 
-    /// Translates a single Riptide setting change (optionally scoped to a domain/pattern and private mode).
+    /// Translates a single Fret setting change (optionally scoped to a domain/pattern and private mode).
     pub fn build_single_setting_patch(
         &mut self,
         name: &str,

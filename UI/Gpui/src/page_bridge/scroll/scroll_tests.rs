@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Riptide scrolling coverage: `scrolling.smooth`, step size, eased wheel steps, `:scroll` with counts,
+//! Fret scrolling coverage: `scrolling.smooth`, step size, eased wheel steps, `:scroll` with counts,
 //! `:scroll-px`, `:scroll-page`, `:scroll-to-perc` (`gg`, `G`, `[N]G`) and raw scroll keys.
 
 use std::collections::BTreeMap;

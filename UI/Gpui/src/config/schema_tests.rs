@@ -469,7 +469,7 @@ fn unknown_settings_are_rejected_everywhere() {
 }
 
 #[test]
-fn notable_riptide_defaults() {
+fn notable_fret_defaults() {
     let get = |name: &str| setting_meta(name).unwrap().default.clone();
     assert_eq!(get("session.auto_save_interval"), SettingValue::Int(15000));
     assert_eq!(get("session.auto_save"), SettingValue::Bool(false));

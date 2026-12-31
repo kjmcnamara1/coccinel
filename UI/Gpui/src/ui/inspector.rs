@@ -207,7 +207,7 @@ impl Shell {
                     error,
                 } => {
                     let follow_up = self
-                        .riptide
+                        .fret
                         .app
                         .borrow_mut()
                         .lua
@@ -249,7 +249,7 @@ impl Shell {
         }
         let rule = format!("{host}##{selector}");
         let result = {
-            let mut app = self.riptide.app.borrow_mut();
+            let mut app = self.fret.app.borrow_mut();
             let result = app.config.list_add("content.blocking.adblock.rules", &rule, None);
             if result.is_ok() {
                 let _ = app.config.save_autoconfig();

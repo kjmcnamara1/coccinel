@@ -42,7 +42,7 @@ pub struct LuaRuntimeConfig {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub version: String,
-    pub riptide_commit: Option<String>,
+    pub fret_commit: Option<String>,
     pub platform: String,
 }
 
@@ -52,7 +52,7 @@ impl LuaRuntimeConfig {
             config_dir,
             data_dir,
             version: "0.27.1".to_owned(),
-            riptide_commit: None,
+            fret_commit: None,
             platform: current_platform().to_owned(),
         }
     }
@@ -156,7 +156,7 @@ pub struct SharedState {
 impl SharedState {
     pub fn new(config: LuaRuntimeConfig) -> Self {
         let permissions_path = config.data_dir.join("plugin-permissions.json");
-        let lock_path = config.data_dir.join("rt-pack-lock.json");
+        let lock_path = config.data_dir.join("fret-pack-lock.json");
         let (async_tx, async_rx) = mpsc::channel();
         Self {
             config,
@@ -453,7 +453,7 @@ pub fn parse_highlight_kind(name: &str) -> HighlightKind {
     }
 }
 
-/// Parses `lines` from `rt.ui.float` / `rt.ui.panel` options.
+/// Parses `lines` from `fret.ui.float` / `fret.ui.panel` options.
 ///
 /// Accepts plain strings or arrays of strings / `{ text, highlight }` tuples.
 pub fn parse_styled_lines(value: Value) -> mlua::Result<Vec<Vec<StyledSpan>>> {
@@ -633,7 +633,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 
 pub fn is_internal_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("riptide://") || lower.starts_with("fret://") || lower.starts_with("about:")
+    lower.starts_with("fret://") || lower.starts_with("about:")
 }
 
 pub fn extract_host(url: &str) -> Option<&str> {
@@ -650,7 +650,7 @@ pub fn extract_host(url: &str) -> Option<&str> {
     if host.is_empty() { None } else { Some(host) }
 }
 
-/// Matches a Riptide URL pattern against a URL.
+/// Matches a Fret URL pattern against a URL.
 ///
 /// Supports `"*"`, host globs like `"*.example.com"` (matches apex and subdomains),
 /// bare hosts like `"example.com"`, scheme+host patterns like `"https://meet.example.com"`,

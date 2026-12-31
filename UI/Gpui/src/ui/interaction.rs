@@ -225,10 +225,10 @@ impl Shell {
                     cx.notify();
                 }
                 if self.panes.get(self.active).is_some_and(|pane| pane.view == view)
-                    && self.riptide.search_highlighted
+                    && self.fret.search_highlighted
                 {
-                    self.riptide.search_match_index = Some(current_match_index);
-                    self.riptide.search_match_total = total_match_count;
+                    self.fret.search_match_index = Some(current_match_index);
+                    self.fret.search_match_total = total_match_count;
                     cx.notify();
                 }
             }
@@ -431,7 +431,7 @@ impl Shell {
                 };
                 let at = position - pane.origin;
                 let node = self
-                    .riptide
+                    .fret
                     .page_bridge
                     .trees
                     .tree(view)
@@ -522,7 +522,7 @@ impl Shell {
         root.capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape"
                 && event.keystroke.modifiers.number_of_modifiers() == 0
-                && shell.riptide.modal.mode() == crate::contract::Mode::Normal
+                && shell.fret.modal.mode() == crate::contract::Mode::Normal
             {
                 shell.escape_in_page(window, cx);
             }
@@ -696,7 +696,7 @@ impl Shell {
     fn render_context_menu(&self, menu: &ContextMenu, cx: &Context<Self>) -> AnyElement {
         let font = {
             use crate::contract::ConfigAccess as _;
-            self.riptide.app.borrow().config.theme().font("contextmenu")
+            self.fret.app.borrow().config.theme().font("contextmenu")
         };
         let rows = menu.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div()

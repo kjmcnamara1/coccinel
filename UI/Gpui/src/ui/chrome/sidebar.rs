@@ -360,7 +360,7 @@ pub fn split_url_parts(url: &str) -> (&str, &str, &str) {
     }
 }
 
-/// Formats a tab title using Riptide placeholders:
+/// Formats a tab title using Fret placeholders:
 /// `{index}`, `{aligned_index}`, `{current_title}`, `{current_url}`, `{host}`,
 /// `{perc}`, `{audio}`, `{media}`, `{private}`.
 pub fn format_tab_title(format: &str, tab: &TabSummary, total: usize) -> String {
@@ -1419,7 +1419,7 @@ fn render_workspace_bar<S: 'static>(
         .into_any_element()
 }
 
-/// Collapsed icon rail (50–56px wide, matching `tabrail.riptide`).
+/// Collapsed icon rail (50–56px wide, matching `tabrail.fret`).
 fn render_icon_rail<S: 'static>(
     container: gpui::Stateful<Div>,
     model: &ChromeModel,

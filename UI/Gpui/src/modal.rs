@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Riptide-compatible modal input engine, keymaps, commands, completions, marks, macros, and search.
+//! Fret-compatible modal input engine, keymaps, commands, completions, marks, macros, and search.
 
 #![allow(dead_code)]
 
@@ -30,7 +30,7 @@ pub use completions::{
 pub use engine::{HintKeyAction, ModalEngine, ModalOutcome, PromptKeyAction};
 #[allow(unused_imports)]
 pub use key::{
-    KeyCode, KeyModifiers, KeyParseError, RiptideKey, format_key, format_key_sequence, from_gpui_keystroke, parse_key,
+    KeyCode, KeyModifiers, KeyParseError, FretKey, format_key, format_key_sequence, from_gpui_keystroke, parse_key,
     parse_key_sequence, remap_key, remap_key_with_map,
 };
 #[allow(unused_imports)]

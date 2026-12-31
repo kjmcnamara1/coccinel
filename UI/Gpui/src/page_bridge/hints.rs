@@ -263,7 +263,7 @@ fn extract_candidates(tree: &A11yTree, viewport: CssRect, group: &HintGroup) -> 
                 "img" | "image" | "images" => Some("image"),
                 "input" | "inputs" | "textarea" => Some("textbox"),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "heading" => Some("heading"),
-                // The boxes that pages fill with ads and banners, as Riptide's blocks group picks them.
+                // The boxes that pages fill with ads and banners, as Fret's blocks group picks them.
                 "blocks" => Some("blocks"),
                 _ => None,
             };

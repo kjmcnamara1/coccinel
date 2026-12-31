@@ -87,9 +87,9 @@ fn config_proxy_nested_reads_writes_and_hb_alias() {
         .eval_chunk(
             "test",
             r##"
-            assert(hb == rt)
-            assert(rt.platform == "linux" or rt.platform == "macos" or rt.platform == "windows")
-            assert(rt.version ~= "")
+            assert(hb == nil and rt == nil and fret ~= nil)
+            assert(fret.platform == "linux" or fret.platform == "macos" or fret.platform == "windows")
+            assert(fret.version ~= "")
             assert(c.tabs.position == "top")
             c.tabs.position = "left"
             assert(c.tabs.position == "left")
@@ -97,9 +97,9 @@ fn config_proxy_nested_reads_writes_and_hb_alias() {
             assert(c.colors.statusbar.private.bg == "#b48ead")
             c.url.searchengines.g = "https://google.com/search?q={}"
             assert(c.url.searchengines.g == "https://google.com/search?q={}")
-            assert(rt.get("tabs.position") == "left")
-            rt.set("content.javascript.enabled", false, "*.example.org")
-            rt.theme("cat", { palette = { base = "#1e1e2e", fg = "#cdd6f4" }, colors = { ["tabs.bar.bg"] = "#181825" } })
+            assert(fret.get("tabs.position") == "left")
+            fret.set("content.javascript.enabled", false, "*.example.org")
+            fret.theme("cat", { palette = { base = "#1e1e2e", fg = "#cdd6f4" }, colors = { ["tabs.bar.bg"] = "#181825" } })
             local count = 0
             for k, v in pairs(c.url.searchengines) do
                 if k == "g" and v:find("google") then count = count + 1 end
@@ -148,15 +148,15 @@ fn bind_keymap_closures_and_invoke_lua_call() {
         .eval_chunk(
             "test",
             r#"
-            local cmd = rt.bind("<Ctrl-x>", function()
-                rt.notify("bound hit", "info")
+            local cmd = fret.bind("<Ctrl-x>", function()
+                fret.notify("bound hit", "info")
             end)
             assert(cmd:match("^lua%-call %d+$"))
-            rt.unbind("gg")
-            rt.keymap.set({ "normal", "insert" }, "<Alt-k>", function()
-                rt.notify("keymap hit", "warning")
+            fret.unbind("gg")
+            fret.keymap.set({ "normal", "insert" }, "<Alt-k>", function()
+                fret.notify("keymap hit", "warning")
             end, { desc = "Custom action", pattern = "*.example.com" })
-            rt.keymap.del({ "insert" }, "<Alt-k>")
+            fret.keymap.del({ "insert" }, "<Alt-k>")
             "#,
         )
         .expect("eval keymap");
@@ -230,11 +230,11 @@ fn commands_and_completions() {
         .eval_chunk(
             "test",
             r#"
-            rt.command("greet", function(args)
-                rt.notify("hello " .. args)
+            fret.command("greet", function(args)
+                fret.notify("hello " .. args)
             end, "Greet someone")
-            rt.command("wiki", function(args)
-                rt.open("https://wiki.example/" .. args, "tab")
+            fret.command("wiki", function(args)
+                fret.open("https://wiki.example/" .. args, "tab")
             end, {
                 desc = "Open wiki",
                 complete = function(arglead)
@@ -282,20 +282,20 @@ fn events_groups_once_pattern_and_cancellation() {
     rt.eval_chunk(
         "test",
         r#"
-        local g = rt.group("nav", { clear = true })
-        rt.on("url_changed", { group = g, pattern = "*.example.com" }, function(e)
-            rt.notify("matched " .. e.url)
+        local g = fret.group("nav", { clear = true })
+        fret.on("url_changed", { group = g, pattern = "*.example.com" }, function(e)
+            fret.notify("matched " .. e.url)
         end)
-        local removable = rt.on("url_changed", function(e)
-            rt.notify("removed")
+        local removable = fret.on("url_changed", function(e)
+            fret.notify("removed")
         end)
-        rt.off(removable)
-        rt.on("url_changed", { once = true }, function(e)
-            rt.notify("once")
+        fret.off(removable)
+        fret.on("url_changed", { once = true }, function(e)
+            fret.notify("once")
         end)
-        rt.on("command_before", function(e)
+        fret.on("command_before", function(e)
             if e.name == "blocked-cmd" then
-                rt.notify("cancelled")
+                fret.notify("cancelled")
                 return true
             end
         end)
@@ -320,7 +320,7 @@ fn events_groups_once_pattern_and_cancellation() {
     assert!(actions3.is_empty());
 
     // Clearing group removes remaining hook.
-    rt.eval_chunk("clear", r#"rt.group("nav", { clear = true })"#)
+    rt.eval_chunk("clear", r#"fret.group("nav", { clear = true })"#)
         .expect("clear group");
     let mut fields_after = BTreeMap::new();
     fields_after.insert("url".to_owned(), "https://sub.example.com/".to_owned());
@@ -349,9 +349,9 @@ fn timers_defer_every_clamp_and_stop() {
     rt.eval_chunk(
         "test",
         r#"
-        rt.defer(5, function() rt.notify("once") end)
-        local h = rt.every(1, function() rt.notify("tick") end)
-        local stopped = rt.every(10, function() rt.notify("never") end)
+        fret.defer(5, function() fret.notify("once") end)
+        local h = fret.every(1, function() fret.notify("tick") end)
+        local stopped = fret.every(10, function() fret.notify("never") end)
         stopped:stop()
         assert(type(h.stop) == "function")
         "#,
@@ -388,7 +388,7 @@ fn store_persistence_and_plugin_isolation() {
         rt.eval_chunk(
             "write",
             r#"
-            local s = rt.store("prefs")
+            local s = fret.store("prefs")
             s.set("theme", "nord")
             s:set("count", 42)
             assert(s.get("theme") == "nord")
@@ -402,7 +402,7 @@ fn store_persistence_and_plugin_isolation() {
     rt2.eval_chunk(
         "read",
         r#"
-        local s = rt.store("prefs")
+        local s = fret.store("prefs")
         assert(s.get("theme") == "nord")
         assert(s.get("count") == 42)
         s.clear()
@@ -418,19 +418,19 @@ fn store_persistence_and_plugin_isolation() {
     fs::create_dir_all(p2.join("plugin")).unwrap();
     fs::write(
         p1.join("plugin/init.lua"),
-        r#"rt.store().set("owner", "p1"); assert(rt.store().get("owner") == "p1")"#,
+        r#"fret.store().set("owner", "p1"); assert(fret.store().get("owner") == "p1")"#,
     )
     .unwrap();
     fs::write(
         p2.join("plugin/init.lua"),
-        r#"assert(rt.store().get("owner") == nil); rt.store().set("owner", "p2")"#,
+        r#"assert(fret.store().get("owner") == nil); fret.store().set("owner", "p2")"#,
     )
     .unwrap();
 
     rt2.eval_chunk(
         "plugins",
         &format!(
-            r#"rt.pack.add({{ {{ dir = {:?}, name = "p1" }}, {{ dir = {:?}, name = "p2" }} }})"#,
+            r#"fret.pack.add({{ {{ dir = {:?}, name = "p1" }}, {{ dir = {:?}, name = "p2" }} }})"#,
             p1.to_string_lossy(),
             p2.to_string_lossy()
         ),
@@ -447,9 +447,9 @@ fn statusbar_widget_normal_error_and_timeout_eviction() {
     rt.eval_chunk(
         "widgets",
         r#"
-        rt.statusbar.widget("ok", function() return "42%" end)
-        rt.statusbar.widget("boom", function() error("fail") end)
-        rt.statusbar.widget("spin", function() while true do end end)
+        fret.statusbar.widget("ok", function() return "42%" end)
+        fret.statusbar.widget("boom", function() error("fail") end)
+        fret.statusbar.widget("spin", function() while true do end end)
         "#,
     )
     .expect("register widgets");
@@ -474,13 +474,13 @@ fn json_round_trip_and_null_nil() {
     rt.eval_chunk(
         "json",
         r#"
-        local decoded = rt.json.decode('{"a":1,"b":null,"c":[true,"x"]}')
+        local decoded = fret.json.decode('{"a":1,"b":null,"c":[true,"x"]}')
         assert(decoded.a == 1)
         assert(decoded.b == nil)
         assert(decoded.c[1] == true)
         assert(decoded.c[2] == "x")
-        local encoded = rt.json.encode({ name = "fret", items = { "one", "two" } })
-        local back = rt.json.decode(encoded)
+        local encoded = fret.json.encode({ name = "fret", items = { "one", "two" } })
+        local back = fret.json.decode(encoded)
         assert(back.name == "fret")
         assert(back.items[1] == "one")
         assert(back.items[2] == "two")
@@ -499,39 +499,39 @@ fn host_queries_actions_and_data_resolvers() {
         .eval_chunk(
             "host",
             r#"
-            assert(rt.url() == "https://example.com/docs")
-            assert(rt.title() == "Example Docs")
-            assert(rt.mode() == "normal")
-            assert(rt.count() == 3)
-            local tabs = rt.tabs()
+            assert(fret.url() == "https://example.com/docs")
+            assert(fret.title() == "Example Docs")
+            assert(fret.mode() == "normal")
+            assert(fret.count() == 3)
+            local tabs = fret.tabs()
             assert(#tabs == 2)
             assert(tabs[1].index == 1 and tabs[1].pinned == true)
             assert(tabs[2].index == 2 and tabs[2].current == true)
-            rt.enter_mode("caret", { frame = "main" })
-            rt.select_tab(1)
-            rt.close_tab(2)
-            rt.move_tab(2, 1)
-            rt.run("reload")
-            rt.open("https://rust-lang.org", "tab-bg")
-            rt.history("rust", function(entries, err)
+            fret.enter_mode("caret", { frame = "main" })
+            fret.select_tab(1)
+            fret.close_tab(2)
+            fret.move_tab(2, 1)
+            fret.run("reload")
+            fret.open("https://rust-lang.org", "tab-bg")
+            fret.history("rust", function(entries, err)
                 assert(err == nil)
-                rt.notify("hist:" .. #entries .. ":" .. entries[1].url)
+                fret.notify("hist:" .. #entries .. ":" .. entries[1].url)
             end)
-            rt.bookmarks(function(items)
-                rt.notify("bm:" .. items[1].title)
+            fret.bookmarks(function(items)
+                fret.notify("bm:" .. items[1].title)
             end)
-            rt.quickmarks(function(items)
-                rt.notify("qm:" .. items[1].name)
+            fret.quickmarks(function(items)
+                fret.notify("qm:" .. items[1].name)
             end)
-            rt.set_bookmarks({ { url = "https://a.test", title = "A" } }, function(ok)
+            fret.set_bookmarks({ { url = "https://a.test", title = "A" } }, function(ok)
                 assert(ok == true)
-                rt.notify("bm-saved")
+                fret.notify("bm-saved")
             end)
-            rt.set_quickmarks({ { name = "a", url = "https://a.test" } }, function(ok)
+            fret.set_quickmarks({ { name = "a", url = "https://a.test" } }, function(ok)
                 assert(ok == true)
-                rt.notify("qm-saved")
+                fret.notify("qm-saved")
             end)
-            rt.answer_fileselect(9, { "/tmp/a.txt" })
+            fret.answer_fileselect(9, { "/tmp/a.txt" })
             "#,
         )
         .expect("eval host script");
@@ -628,61 +628,61 @@ fn ui_overlays_prompts_and_page_callbacks() {
         .eval_chunk(
             "ui",
             r#"
-            local f = rt.ui.float({
+            local f = fret.ui.float({
                 title = "Info",
                 lines = { { { "Hello", "title" } }, "Plain" },
                 width = 40,
                 position = "top-right",
                 keys = { x = function(self) self:update({ title = "Updated" }) end },
-                on_close = function() rt.notify("float-closed") end,
+                on_close = function() fret.notify("float-closed") end,
             })
             assert(f:is_open())
 
-            local p = rt.ui.panel({
+            local p = fret.ui.panel({
                 title = "Tree",
                 lines = { "Item 1" },
                 side = "right",
                 size = 280,
-                keys = { ["<Return>"] = function(self, line) rt.notify("panel-line:" .. line) end },
-                on_close = function() rt.notify("panel-closed") end,
+                keys = { ["<Return>"] = function(self, line) fret.notify("panel-line:" .. line) end },
+                on_close = function() fret.notify("panel-closed") end,
             })
             p:focus()
 
-            local pg = rt.ui.page({
+            local pg = fret.ui.page({
                 path = "popup.html",
                 where = "float",
                 width = 320,
                 height = 240,
                 on_message = function(name, data, page)
-                    rt.notify("msg:" .. name .. ":" .. data.ok)
+                    fret.notify("msg:" .. name .. ":" .. data.ok)
                     page:send("ack", { done = true })
                 end,
             })
             pg:resize(400, 300)
 
-            rt.ui.select({ "alpha", "beta" }, { prompt = "Pick" }, function(item, idx)
-                rt.notify("picked:" .. item .. ":" .. idx)
+            fret.ui.select({ "alpha", "beta" }, { prompt = "Pick" }, function(item, idx)
+                fret.notify("picked:" .. item .. ":" .. idx)
             end)
-            rt.ui.input({ prompt = "Name", default = "a", secret = true }, function(text)
-                rt.notify("input:" .. text)
+            fret.ui.input({ prompt = "Name", default = "a", secret = true }, function(text)
+                fret.notify("input:" .. text)
             end)
-            rt.ui.pick_files({ prompt = "Files", multiple = true }, function(paths)
-                rt.notify("files:" .. #paths)
+            fret.ui.pick_files({ prompt = "Files", multiple = true }, function(paths)
+                fret.notify("files:" .. #paths)
             end)
 
-            rt.page.eval("document.title", function(val, err, frame)
+            fret.page.eval("document.title", function(val, err, frame)
                 assert(err == nil)
-                rt.notify("eval:" .. val.title .. ":" .. frame)
+                fret.notify("eval:" .. val.title .. ":" .. frame)
             end, { frame = "focused" })
-            rt.page.selection(function(text) rt.notify("sel:" .. text) end)
-            rt.page.hint({
+            fret.page.selection(function(text) fret.notify("sel:" .. text) end)
+            fret.page.hint({
                 selector = "a",
-                action = function(el) rt.notify("hint:" .. el.text) end,
+                action = function(el) fret.notify("hint:" .. el.text) end,
             })
-            rt.page.type("hi")
-            rt.page.key("<Tab>")
-            rt.page.fill_login({ host = "example.com", username = "u", password = "p", submit = true })
-            rt.page.css("body { color: red; }")
+            fret.page.type("hi")
+            fret.page.key("<Tab>")
+            fret.page.fill_login({ host = "example.com", username = "u", password = "p", submit = true })
+            fret.page.css("body { color: red; }")
             "#,
         )
         .expect("eval ui/page");
@@ -849,16 +849,16 @@ fn spawn_echo_and_which_sh() {
     rt.eval_chunk(
         "spawn",
         r#"
-        local sh = rt.which("sh")
+        local sh = fret.which("sh")
         assert(sh ~= nil and #sh > 0)
-        rt.spawn({ "echo", "hello" }, function(res)
+        fret.spawn({ "echo", "hello" }, function(res)
             assert(res.error == nil)
             assert(res.code == 0)
-            rt.notify("out:" .. res.stdout:gsub("%s+$", ""))
+            fret.notify("out:" .. res.stdout:gsub("%s+$", ""))
         end)
-        rt.spawn("cat", { stdin = "piped" }, function(res)
+        fret.spawn("cat", { stdin = "piped" }, function(res)
             assert(res.code == 0)
-            rt.notify("cat:" .. res.stdout)
+            fret.notify("cat:" .. res.stdout)
         end)
         "#,
     )
@@ -890,11 +890,11 @@ fn plugin_sandbox_dependencies_and_permissions() {
     let tabrail = tmp.path.join("tabrail");
     fs::create_dir_all(tabrail.join("lua/tabrail")).unwrap();
     fs::write(
-        tabrail.join("riptide-plugin.toml"),
+        tabrail.join("plugin.toml"),
         r#"
 name = "tabrail"
 description = "Sidebar tab rail"
-riptide = ">=0.8"
+fret = ">=0.8"
 [permissions]
 ui = true
 "#,
@@ -905,7 +905,7 @@ ui = true
         r#"
 local M = {}
 function M.setup(opts)
-    rt.ui.css(".tab { width: " .. tostring(opts.width or 200) .. "px; }")
+    fret.ui.css(".tab { width: " .. tostring(opts.width or 200) .. "px; }")
 end
 return M
 "#,
@@ -916,11 +916,11 @@ return M
     let passwords = tmp.path.join("passwords");
     fs::create_dir_all(passwords.join("lua")).unwrap();
     fs::write(
-        passwords.join("riptide-plugin.toml"),
+        passwords.join("plugin.toml"),
         r#"
 name = "passwords"
 description = "Shared password helper"
-riptide = ">=0.8"
+fret = ">=0.8"
 "#,
     )
     .unwrap();
@@ -938,11 +938,11 @@ return M
     let proton = tmp.path.join("proton-pass");
     fs::create_dir_all(proton.join("lua")).unwrap();
     fs::write(
-        proton.join("riptide-plugin.toml"),
+        proton.join("plugin.toml"),
         r#"
 name = "proton-pass"
 description = "Proton Pass integration"
-riptide = ">=0.8"
+fret = ">=0.8"
 dependencies = ["passwords"]
 [permissions]
 spawn = true
@@ -964,9 +964,9 @@ function M.setup(opts)
     assert(os.execute == nil)
     assert(io == nil)
     assert(loadfile == nil)
-    assert(rt.which("sh") ~= nil)
-    rt.page.css("input { outline: none; }")
-    rt.notify(passwords.format(opts.user or "anon"))
+    assert(fret.which("sh") ~= nil)
+    fret.page.css("input { outline: none; }")
+    fret.notify(passwords.format(opts.user or "anon"))
 end
 return M
 "#,
@@ -980,7 +980,7 @@ return M
         "register",
         &format!(
             r#"
-            rt.pack.add({{
+            fret.pack.add({{
                 {{ dir = {:?}, opts = {{ width = 240 }} }},
                 {{ dir = {:?}, opts = {{ user = "alice" }} }},
                 {{ dir = {:?} }},
@@ -1024,7 +1024,7 @@ return M
     rt.eval_chunk(
         "trusted",
         &format!(
-            r#"rt.pack.add({{ dir = {:?}, name = "trusted-plug", trusted = true }})"#,
+            r#"fret.pack.add({{ dir = {:?}, name = "trusted-plug", trusted = true }})"#,
             trusted_dir.to_string_lossy()
         ),
     )
@@ -1048,7 +1048,7 @@ fn plugins_toml_manifest_lockfile_and_lazy_loading() {
 
     let toml_text = r#"
 [[plugin]]
-src = "https://github.com/joshzcold/riptide-plugins"
+src = "https://github.com/kjmcnamara1/fret-plugins"
 subdir = "noice"
 [plugin.opts]
 cmdline = true
@@ -1061,7 +1061,7 @@ cmdline = true
         r#"
 name = "proton-pass"
 description = "Pass manager"
-riptide = ">=0.8"
+fret = ">=0.8"
 dependencies = ["passwords"]
 [permissions]
 spawn = true
@@ -1080,12 +1080,12 @@ description = "CLI path"
     assert_eq!(manifest.option[0].name, "command");
 
     // Lockfile round-trip.
-    let lock_path = tmp.path.join("rt-pack-lock.json");
+    let lock_path = tmp.path.join("fret-pack-lock.json");
     let mut lock = PackLock::default();
     lock.plugins.insert(
         "noice".to_owned(),
         PackLockEntry {
-            src: "https://github.com/joshzcold/riptide-plugins".to_owned(),
+            src: "https://github.com/kjmcnamara1/fret-plugins".to_owned(),
             commit: "deadbeef".to_owned(),
             version: Some("main".to_owned()),
             subdir: Some("noice".to_owned()),
@@ -1103,22 +1103,22 @@ description = "CLI path"
     }
     fs::write(
         cmd_plug.join("plugin/init.lua"),
-        r#"rt.command("lazy-hi", function(a) rt.notify("cmd:" .. a) end)"#,
+        r#"fret.command("lazy-hi", function(a) fret.notify("cmd:" .. a) end)"#,
     )
     .unwrap();
     fs::write(
         ev_plug.join("plugin/init.lua"),
-        r#"rt.on("load_finished", function(e) rt.notify("ev:" .. e.url) end)"#,
+        r#"fret.on("load_finished", function(e) fret.notify("ev:" .. e.url) end)"#,
     )
     .unwrap();
-    fs::write(key_plug.join("plugin/init.lua"), r#"rt.notify("key-loaded")"#).unwrap();
+    fs::write(key_plug.join("plugin/init.lua"), r#"fret.notify("key-loaded")"#).unwrap();
 
     let mut rt = tmp.runtime();
     rt.eval_chunk(
         "lazy",
         &format!(
             r#"
-            rt.pack.add({{
+            fret.pack.add({{
                 {{ dir = {:?}, name = "lazy-cmd", cmd = "lazy-hi" }},
                 {{ dir = {:?}, name = "lazy-ev", event = "load_finished" }},
                 {{ dir = {:?}, name = "lazy-key", keys = {{ {{ "<Leader>p", mode = "normal" }} }} }},
@@ -1191,23 +1191,22 @@ fn lua_types_generator_contains_all_namespaces_and_nested_classes() {
     let out = generate_lua_types(&settings);
     for needle in [
         "---@meta",
-        "---@alias rt.Mode",
-        "---@alias rt.Event",
-        "---@alias rt.SettingName",
-        "rt = {}",
-        "hb = rt",
-        "rt.keymap = {}",
-        "rt.statusbar = {}",
-        "rt.pack = {}",
-        "rt.ui = {}",
-        "rt.page = {}",
-        "rt.secret = {}",
-        "rt.json = {}",
-        "---@class rt.c",
-        "---@class rt.c.colors.statusbar.private",
+        "---@alias fret.Mode",
+        "---@alias fret.Event",
+        "---@alias fret.SettingName",
+        "fret = {}",
+                "fret.keymap = {}",
+        "fret.statusbar = {}",
+        "fret.pack = {}",
+        "fret.ui = {}",
+        "fret.page = {}",
+        "fret.secret = {}",
+        "fret.json = {}",
+        "---@class fret.c",
+        "---@class fret.c.colors.statusbar.private",
         "---@field bg string Private statusbar background",
         "---@field position \"top\"|\"bottom\"|\"left\"|\"right\" Tab bar position",
-        "---@type rt.c\nc = {}",
+        "---@type fret.c\nc = {}",
     ] {
         assert!(out.contains(needle), "missing '{needle}' in generated lua types");
     }
