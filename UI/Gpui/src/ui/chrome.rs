@@ -663,8 +663,13 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         plugin_ui::render_file_picker_overlay(picker, model.config.prompt_position, theme, cx, &action_handler)
     });
     let cmd_overlay = model.command_overlay.as_ref().map(|cmd| {
+        let ws_accent = sidebar::active_workspace_info(model).map(|w| w.accent);
+        let accent = crate::ui::theme::effective_accent(theme, ws_accent, model.is_private);
         overlay::render_command_overlay(
             cmd,
+            &model.tabs,
+            &model.favicon_cache,
+            accent,
             model.config.overlay_position,
             model.config.overlay_width,
             model.config.statusbar_position,

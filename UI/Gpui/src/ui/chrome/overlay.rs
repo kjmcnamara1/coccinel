@@ -6,11 +6,17 @@
 
 //! Floating, centered, and docked command & completion overlay.
 
-use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, FontWeight, MouseButton, ScrollHandle, div, px};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use super::{ActionHandler, ChromeAction};
-use crate::contract::{CompletionItem, OverlayPosition, ResolvedTheme, StatusbarPosition};
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, Entity, FontWeight, MouseButton, RenderImage, ScrollHandle, div, px};
+
+use super::favicon::render_favicon_badge;
+use super::sidebar::extract_host;
+use super::{ActionHandler, BuiltinView, ChromeAction};
+use crate::contract::{CompletionItem, OverlayPosition, ResolvedTheme, StatusbarPosition, TabSummary};
+use crate::types::ViewId;
 use crate::ui::text_field::TextField;
 use crate::ui::theme::{color, color_with_alpha, meta_font_size, ui_font_size};
 
@@ -116,6 +122,9 @@ pub fn highlight_match_spans(text: &str, query: &str) -> Vec<(String, bool)> {
 #[allow(clippy::too_many_arguments)]
 pub fn render_command_overlay<S: 'static>(
     overlay: &CommandOverlayState,
+    tabs: &[TabSummary],
+    favicon_cache: &BTreeMap<ViewId, Arc<RenderImage>>,
+    accent: u32,
     position: OverlayPosition,
     width_px: f32,
     statusbar_position: StatusbarPosition,
@@ -236,6 +245,30 @@ pub fn render_command_overlay<S: 'static>(
                     .child(seg)
             }));
 
+        let favicon_el = (item.category == "Tabs")
+            .then(|| {
+                let idx = item.value.parse::<usize>().ok()?.checked_sub(1)?;
+                let tab = tabs.get(idx)?;
+                let fallback = if tab.title.is_empty() {
+                    extract_host(&tab.url)
+                } else {
+                    tab.title.as_str()
+                };
+                let builtin = BuiltinView::for_url(&tab.url).map(|(view, _)| view);
+                Some(render_favicon_badge(
+                    tab.favicon.as_ref(),
+                    favicon_cache.get(&tab.view),
+                    builtin,
+                    fallback,
+                    15.0,
+                    theme,
+                    tab.is_active,
+                    tab.is_unloaded,
+                    accent,
+                ))
+            })
+            .flatten();
+
         rows.push(
             div()
                 .id(("completion-row", index))
@@ -281,6 +314,7 @@ pub fn render_command_overlay<S: 'static>(
                                     })),
                             )
                         })
+                        .children(favicon_el)
                         .child(label_el),
                 )
                 .child(
