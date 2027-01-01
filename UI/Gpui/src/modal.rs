@@ -23,8 +23,8 @@ pub use commands::{
 };
 #[allow(unused_imports)]
 pub use completions::{
-    BookmarkEntry, CommandHistory, CompletionData, CompletionState, HistoryEntry, QuickmarkEntry, SearchEngineEntry,
-    SettingEntry, TabEntry, complete_tabs, generate_completions,
+    BookmarkEntry, CommandHistory, CompletionData, CompletionState, HistoryEntry, OtherWindowTabEntry, QuickmarkEntry,
+    SearchEngineEntry, SettingEntry, TabEntry, WindowEntry, complete_tabs, fzf_score, generate_completions,
 };
 #[allow(unused_imports)]
 pub use engine::{HintKeyAction, ModalEngine, ModalOutcome, PromptKeyAction};

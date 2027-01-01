@@ -173,6 +173,12 @@ pub enum BrowserCommand {
         background: bool,
     },
     TabDetach,
+    TabGive {
+        window: Option<String>,
+    },
+    TabTake {
+        target: Option<String>,
+    },
     TabOnly,
     TabUnload {
         index: Option<usize>,
@@ -1289,6 +1295,14 @@ impl CommandRegistry {
                 BrowserCommand::TabClone { background: flags.bg }
             }
             "tab-detach" => BrowserCommand::TabDetach,
+            "tab-give" => {
+                let window = (!args.is_empty()).then(|| args.join(" "));
+                BrowserCommand::TabGive { window }
+            }
+            "tab-take" => {
+                let target = (!args.is_empty()).then(|| args.join(" "));
+                BrowserCommand::TabTake { target }
+            }
             "tab-only" => BrowserCommand::TabOnly,
             "tab-unload" => {
                 let index = args.first().and_then(|s| s.parse::<usize>().ok());
@@ -1990,6 +2004,13 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
         ),
         CommandMeta::builtin("tab-clone", "Duplicate current tab", ":tab-clone [-b]", &["-b"]),
         CommandMeta::builtin("tab-detach", "Detach current tab into new window", ":tab-detach", &[]),
+        CommandMeta::builtin("tab-give", "Move current tab to another or new window", ":tab-give [window]", &[]),
+        CommandMeta::builtin(
+            "tab-take",
+            "Pull a tab from another window into this one",
+            ":tab-take [window/tab|query]",
+            &[],
+        ),
         CommandMeta::builtin("tab-only", "Close all other tabs", ":tab-only", &[]),
         CommandMeta::builtin("split", "Open horizontal split", ":split [url]", &[]),
         CommandMeta::builtin("vsplit", "Open vertical split", ":vsplit [url]", &[]),

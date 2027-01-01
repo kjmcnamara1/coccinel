@@ -29,6 +29,24 @@ pub struct TabEntry {
     pub url: String,
 }
 
+/// Open window descriptor supplied to completion (for `:tab-give`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowEntry {
+    pub id: u64,
+    pub tab_count: usize,
+    pub active_title: String,
+    pub is_private: bool,
+}
+
+/// Tab belonging to another open window supplied to completion (for `:tab-take`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherWindowTabEntry {
+    pub window_id: u64,
+    pub tab_index: usize,
+    pub title: String,
+    pub url: String,
+}
+
 /// Web history descriptor supplied to completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -66,6 +84,8 @@ pub struct CompletionData {
     pub settings: Vec<SettingEntry>,
     pub themes: Vec<String>,
     pub tabs: Vec<TabEntry>,
+    pub other_windows: Vec<WindowEntry>,
+    pub other_window_tabs: Vec<OtherWindowTabEntry>,
     pub search_engines: Vec<SearchEngineEntry>,
     pub quickmarks: Vec<QuickmarkEntry>,
     pub bookmarks: Vec<BookmarkEntry>,
@@ -273,6 +293,8 @@ pub fn generate_completions(
         | "config-list-remove" => complete_settings(arg_query, data),
         "theme" => complete_themes(arg_query, data),
         "tab-select" | "tab-focus" => complete_tabs(arg_query, data),
+        "tab-give" => complete_windows(arg_query, data),
+        "tab-take" => complete_other_window_tabs(arg_query, data),
         "quickmark-load" | "quickmark-del" => complete_quickmarks(arg_query, data),
         "bookmark-load" | "bookmark-del" => complete_bookmarks(arg_query, data),
         "session-load" | "session-save" | "session-delete" => complete_sessions(arg_query, data),
@@ -447,6 +469,53 @@ pub fn complete_tabs(query: &str, data: &CompletionData) -> Vec<CompletionItem> 
             marked: false,
         };
         rank_push(&mut ranked, &terms, &[&index_str, &tab.title, &tab.url], item);
+    }
+    finalize_ranked(ranked)
+}
+
+pub fn complete_windows(query: &str, data: &CompletionData) -> Vec<CompletionItem> {
+    let terms = query_terms_from(query);
+    let mut ranked = Vec::new();
+    for win in &data.other_windows {
+        let id_str = win.id.to_string();
+        let private_suffix = if win.is_private { " (private)" } else { "" };
+        let detail = if win.tab_count == 1 {
+            "1 tab".to_owned()
+        } else {
+            format!("{} tabs", win.tab_count)
+        };
+        let label = if win.active_title.is_empty() {
+            format!("Window {}{private_suffix}", win.id)
+        } else {
+            format!("Window {}: {}{private_suffix}", win.id, win.active_title)
+        };
+        let item = CompletionItem {
+            category: "Windows".to_owned(),
+            label,
+            detail,
+            value: id_str.clone(),
+            timestamp: None,
+            marked: false,
+        };
+        rank_push(&mut ranked, &terms, &[&id_str, &win.active_title], item);
+    }
+    finalize_ranked(ranked)
+}
+
+pub fn complete_other_window_tabs(query: &str, data: &CompletionData) -> Vec<CompletionItem> {
+    let terms = query_terms_from(query);
+    let mut ranked = Vec::new();
+    for tab in &data.other_window_tabs {
+        let target = format!("{}/{}", tab.window_id, tab.tab_index);
+        let item = CompletionItem {
+            category: "Other Windows".to_owned(),
+            label: format!("{target}: {}", tab.title),
+            detail: tab.url.clone(),
+            value: target.clone(),
+            timestamp: None,
+            marked: false,
+        };
+        rank_push(&mut ranked, &terms, &[&target, &tab.title, &tab.url], item);
     }
     finalize_ranked(ranked)
 }
@@ -758,6 +827,8 @@ mod tests {
                 title: "Docs".to_owned(),
                 url: "https://docs.rs".to_owned(),
             }],
+            other_windows: Vec::new(),
+            other_window_tabs: Vec::new(),
             search_engines: vec![SearchEngineEntry {
                 shortcut: "ddg".to_owned(),
                 name: "DuckDuckGo".to_owned(),

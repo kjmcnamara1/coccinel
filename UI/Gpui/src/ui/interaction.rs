@@ -694,16 +694,17 @@ impl Shell {
     }
 
     fn render_context_menu(&self, menu: &ContextMenu, cx: &Context<Self>) -> AnyElement {
-        let font = {
+        let theme = {
             use crate::contract::ConfigAccess as _;
-            self.fret.app.borrow().config.theme().font("contextmenu")
+            self.fret.app.borrow().config.theme()
         };
+        let font = theme.font("contextmenu");
         let rows = menu.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div()
                 .mx(px(4.0))
                 .my(px(4.0))
                 .h(px(1.0))
-                .bg(rgba(EDGE))
+                .bg(color_with_alpha(theme.frame_border, 0.8))
                 .into_any_element(),
             Row::Item {
                 label,
@@ -720,18 +721,18 @@ impl Shell {
                     .px(px(10.0))
                     .rounded(px(6.0))
                     .map(|row| super::theme::with_font(row, &font))
-                    .text_color(rgb(if is_enabled { TEXT } else { DISABLED }))
+                    .text_color(color(if is_enabled { theme.text } else { theme.disabled }))
                     .when(is_enabled && menu.selected == Some(index), |row| {
-                        row.bg(rgb(SELECTED_ROW))
+                        row.bg(color(theme.completion_selected_bg))
                     })
                     .when(is_enabled && menu.selected != Some(index), |row| {
-                        row.hover(|style| style.bg(rgba(HOVER)))
+                        row.hover(|style| style.bg(color(theme.hover)))
                     })
                     .when(is_enabled, |row| {
                         row.on_click(cx.listener(move |shell, _, window, cx| shell.choose_menu_row(index, window, cx)))
                     })
                     .child(div().flex_1().truncate().child(label.clone()))
-                    .children(shortcut.map(|shortcut| div().text_color(rgb(MUTED)).child(shortcut)))
+                    .children(shortcut.map(|shortcut| div().text_color(color(theme.muted)).child(shortcut)))
                     .into_any_element()
             }
         });
@@ -768,10 +769,10 @@ impl Shell {
                             .min_w(px(220.0))
                             .max_w(px(360.0))
                             .p(px(6.0))
-                            .rounded(px(10.0))
+                            .rounded(px(theme.overlay_radius.max(8.0)))
                             .border_1()
-                            .border_color(rgba(EDGE))
-                            .bg(rgb(POP))
+                            .border_color(color(theme.overlay_border))
+                            .bg(color(theme.overlay_bg))
                             .shadow_lg()
                             .children(rows),
                     ),

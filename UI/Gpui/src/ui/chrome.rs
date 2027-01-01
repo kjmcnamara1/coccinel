@@ -422,6 +422,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         &action_handler,
     );
 
+    let is_split = splits::leaf_count(&model.split_root) > 1;
     let page_frame = div()
         .relative()
         .flex()
@@ -430,7 +431,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .min_h_0()
         .overflow_hidden()
         // No background or rounding: the page surface lies under this window and shows through here.
-        .when(inset > 0.0, |el| {
+        .when(inset > 0.0 && !is_split, |el| {
             // No shadow either: it would darken the clear page area.
             el.border_1().border_color(color(theme.frame_border))
         })
@@ -469,7 +470,7 @@ pub fn render_chrome_shell_with_state<S: 'static>(
                 .min_w_0()
                 .min_h_0()
                 .border(px(inset))
-                .border_color(color(theme.window_bg))
+                .border_color(color(theme.tab_bar_bg))
                 .child(page_frame),
         )
         .children(bottom_panels);

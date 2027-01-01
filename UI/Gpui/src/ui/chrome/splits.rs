@@ -18,10 +18,11 @@ use gpui::{AnyElement, Bounds, Context, MouseButton, Pixels, Window, canvas, div
 use super::{ActionHandler, ChromeAction};
 use crate::contract::{ResolvedTheme, SplitDirection, SplitNode};
 use crate::types::ViewId;
-use crate::ui::theme::{color, color_with_alpha};
+use crate::ui::theme::color;
 
 const MIN_RATIO: f32 = 0.1;
 const MAX_RATIO: f32 = 0.9;
+const MIN_SPLIT_PANE_RADIUS: f32 = 8.0;
 
 /// Whole-pixel rectangle used to place Wayland subsurfaces without fractional seams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -544,21 +545,15 @@ fn render_split_flex<S: 'static>(
                 SplitDirection::Horizontal => div()
                     .flex()
                     .flex_none()
-                    .items_center()
-                    .justify_center()
                     .w(px(gap_px))
                     .h_full()
-                    .bg(color(theme.split_divider))
-                    .child(div().w(px(1.0)).h_full().bg(color_with_alpha(theme.frame_border, 0.5))),
+                    .bg(color(theme.tab_bar_bg)),
                 SplitDirection::Vertical => div()
                     .flex()
                     .flex_none()
-                    .items_center()
-                    .justify_center()
                     .h(px(gap_px))
                     .w_full()
-                    .bg(color(theme.split_divider))
-                    .child(div().h(px(1.0)).w_full().bg(color_with_alpha(theme.frame_border, 0.5))),
+                    .bg(color(theme.tab_bar_bg)),
             };
 
             container
@@ -606,6 +601,7 @@ fn render_single_pane_container<S: 'static>(
     on_action: &ActionHandler<S>,
 ) -> gpui::Stateful<gpui::Div> {
     let handler = on_action.clone();
+    let radius = theme.overlay_radius.max(MIN_SPLIT_PANE_RADIUS);
     div()
         .id(("split-pane", view))
         .relative()
@@ -622,10 +618,25 @@ fn render_single_pane_container<S: 'static>(
         .child(pane_content)
         .children(overlays)
         .when(multiple, |el| {
+            // Mask the square corners of the page subsurface underneath: an outer radius of 2*r
+            // with a border of width r yields an inner cutout radius of r, while the parent's
+            // overflow_hidden clips away the straight border segments outside the pane.
             el.child(
                 div()
                     .absolute()
+                    .top(px(-radius))
+                    .left(px(-radius))
+                    .right(px(-radius))
+                    .bottom(px(-radius))
+                    .rounded(px(radius * 2.0))
+                    .border(px(radius))
+                    .border_color(color(theme.tab_bar_bg)),
+            )
+            .child(
+                div()
+                    .absolute()
                     .inset_0()
+                    .rounded(px(radius))
                     .when(is_active, |border| {
                         border.border_2().border_color(color(theme.split_active_border))
                     })
@@ -638,7 +649,6 @@ fn render_single_pane_container<S: 'static>(
 
 fn render_divider(index: usize, divider: DividerRect, theme: &ResolvedTheme) -> AnyElement {
     let rect = divider.rect;
-    let is_horizontal_split = divider.direction == SplitDirection::Horizontal;
     div()
         .id(("split-divider", index))
         .absolute()
@@ -646,15 +656,7 @@ fn render_divider(index: usize, divider: DividerRect, theme: &ResolvedTheme) -> 
         .top(px(rect.y as f32))
         .w(px(rect.width as f32))
         .h(px(rect.height as f32))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(color(theme.split_divider))
-        .child(if is_horizontal_split {
-            div().w(px(1.0)).h_full().bg(color_with_alpha(theme.frame_border, 0.5))
-        } else {
-            div().h(px(1.0)).w_full().bg(color_with_alpha(theme.frame_border, 0.5))
-        })
+        .bg(color(theme.tab_bar_bg))
         .into_any_element()
 }
 

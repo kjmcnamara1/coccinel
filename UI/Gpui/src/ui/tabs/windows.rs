@@ -6,9 +6,11 @@
 
 //! The windows of the browser, and which of them gets each event of the Hub.
 
+use std::sync::Arc;
+
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui::{App, AppContext as _, AsyncApp, Task, WindowBackgroundAppearance, WindowHandle, WindowOptions};
+use gpui::{App, AppContext as _, AsyncApp, RenderImage, Task, WindowBackgroundAppearance, WindowHandle, WindowOptions};
 
 use crate::hub::{ExtensionsEvent, Hub, HubEvent, MediaSessionEvent, Opening, RoutedEvent};
 use crate::mpris::MprisHandle;
@@ -32,7 +34,7 @@ pub(in crate::ui) fn webapp_app_id(url: &str) -> String {
     }
 }
 
-/// Metadata carried when moving existing live views from one window to a newly created window.
+/// Metadata carried when moving existing live views between browser windows.
 pub(in crate::ui) struct TransferredTab {
     pub(in crate::ui) view: ViewId,
     pub(in crate::ui) state: ViewState,
@@ -40,6 +42,16 @@ pub(in crate::ui) struct TransferredTab {
     pub(in crate::ui) is_muted: bool,
     pub(in crate::ui) is_playing_audio: bool,
     pub(in crate::ui) memory_bytes: Option<u64>,
+    pub(in crate::ui) is_unloaded: bool,
+    pub(in crate::ui) favicon: Option<Arc<RenderImage>>,
+}
+
+/// Returns all open browser window handles.
+pub(in crate::ui) fn window_handles(cx: &App) -> Vec<WindowHandle<Shell>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast())
+        .collect()
 }
 
 /// Opens a window with tabs for `urls`, or with the start page. `did_start` is whether the UI told the Hub that it

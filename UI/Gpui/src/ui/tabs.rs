@@ -21,7 +21,7 @@ use crate::hub::{Opening, TabsEvent};
 use crate::types::ViewId;
 pub(super) use windows::{
     TransferredTab, focus_owner_view, open_window, open_window_with_startup_tabs, open_window_with_views, route_events,
-    set_owner_pip, webapp_app_id,
+    set_owner_pip, webapp_app_id, window_handles,
 };
 
 #[allow(dead_code)]

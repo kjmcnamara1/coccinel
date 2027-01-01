@@ -36,9 +36,9 @@ use crate::input;
 use crate::lua_rt::{self, LuaRuntime, LuaRuntimeConfig};
 use crate::modal::{
     BindingOrigin, BrowserCommand, CaretCommand, CommandHistory, CompletionData, CompletionState, FocusDirection,
-    HintKeyAction, ModalEngine, ModalOutcome, PromptKeyAction, QuickmarkEntry, ScrollDirection as ModalScrollDir,
-    SearchEngineEntry, SettingEntry as ModalSettingEntry, TabEntry, TabFocusTarget, TabMoveTarget, YankTarget,
-    generate_completions, parse_key,
+    HintKeyAction, ModalEngine, ModalOutcome, OtherWindowTabEntry, PromptKeyAction, QuickmarkEntry,
+    ScrollDirection as ModalScrollDir, SearchEngineEntry, SettingEntry as ModalSettingEntry, TabEntry,
+    TabFocusTarget, TabMoveTarget, WindowEntry, YankTarget, fzf_score, generate_completions, parse_key,
 };
 use crate::page_bridge::{
     A11yTree, AccessibilityActionValue, CaretMotion, DeltaApplyResult, HintKeyOutcome, HintResolution, HintsConfig,
@@ -63,7 +63,7 @@ use crate::ui::keys::{
 use crate::ui::text_field::TextField;
 
 const DEFAULT_WORKSPACE_ID: u64 = 1;
-const DEFAULT_WORKSPACE_ACCENT: u32 = 0x7aa2_f7ff;
+const DEFAULT_WORKSPACE_ACCENT: u32 = 0;
 const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_MESSAGES: usize = 250;
 
@@ -1529,7 +1529,7 @@ impl Shell {
             }
             ModalOutcome::CommandChanged { text, .. } => {
                 self.sync_command_field_text(&text, cx);
-                self.refresh_command_completions(&text);
+                self.refresh_command_completions(&text, cx);
                 cx.notify();
                 false
             }
@@ -1801,7 +1801,7 @@ impl Shell {
                 shell.fret.last_command_text = text.clone();
                 let cursor = text.len();
                 shell.fret.modal.set_command_text(text.clone(), cursor);
-                shell.refresh_command_completions(&text);
+                shell.refresh_command_completions(&text, cx);
             }
             cx.notify();
         });
@@ -1816,7 +1816,7 @@ impl Shell {
         }
         if !is_search {
             self.fret.modal.set_command_text(initial, cursor_end);
-            self.refresh_command_completions(initial);
+            self.refresh_command_completions(initial, cx);
         } else {
             self.fret.completion_state.set_items(Vec::new());
         }
@@ -1966,7 +1966,7 @@ impl Shell {
         };
         if let Some(text) = replacement {
             self.sync_command_field_text(&text, cx);
-            self.refresh_command_completions(&text);
+            self.refresh_command_completions(&text, cx);
             cx.notify();
         }
     }
@@ -2039,7 +2039,53 @@ impl Shell {
         0
     }
 
-    fn refresh_command_completions(&mut self, input: &str) {
+    fn other_windows_for_completion(&self, cx: &Context<Self>) -> (Vec<WindowEntry>, Vec<OtherWindowTabEntry>) {
+        let mut windows = Vec::new();
+        let mut tabs = Vec::new();
+        for handle in super::tabs::window_handles(cx) {
+            if Some(handle.window_id()) == self.gpui_window_id {
+                continue;
+            }
+            let Ok(other) = handle.read(cx) else {
+                continue;
+            };
+            let active_title = other
+                .panes
+                .get(other.active)
+                .map(|p| {
+                    if p.state.title.is_empty() {
+                        p.state.url.clone()
+                    } else {
+                        p.state.title.clone()
+                    }
+                })
+                .unwrap_or_default();
+            windows.push(WindowEntry {
+                id: other.window_id,
+                tab_count: other.panes.len(),
+                active_title,
+                is_private: other.is_private,
+            });
+            for (idx, pane) in other.panes.iter().enumerate() {
+                let title = if pane.state.title.is_empty() {
+                    pane.state.url.clone()
+                } else {
+                    pane.state.title.clone()
+                };
+                tabs.push(OtherWindowTabEntry {
+                    window_id: other.window_id,
+                    tab_index: idx + 1,
+                    title,
+                    url: pane.state.url.clone(),
+                });
+            }
+        }
+        windows.sort_by_key(|w| w.id);
+        tabs.sort_by_key(|t| (t.window_id, t.tab_index));
+        (windows, tabs)
+    }
+
+    fn refresh_command_completions(&mut self, input: &str, cx: &Context<Self>) {
         let url = self.active_url();
         let history_limit = {
             let max_items = self
@@ -2053,6 +2099,7 @@ impl Shell {
         let history = self.history_entries_for_completion(history_limit);
         let bookmarks = self.bookmarks_for_completion();
         let tabs = self.tabs_by_recent_use();
+        let (other_windows, other_window_tabs) = self.other_windows_for_completion(cx);
         let commands = self.fret.modal.commands().all_commands();
         let items = {
             let mut app = self.fret.app.borrow_mut();
@@ -2110,6 +2157,8 @@ impl Shell {
                 settings,
                 themes,
                 tabs,
+                other_windows,
+                other_window_tabs,
                 search_engines,
                 quickmarks,
                 bookmarks,
@@ -3078,6 +3127,25 @@ impl Shell {
                 }
                 self.open_new_window_with_privacy(vec![Opening::Url(url)], self.is_private, cx);
             }
+            BrowserCommand::TabGive { window: target_window } => match target_window {
+                None => {
+                    if let Some(view) = self.panes.get(self.active).map(|p| p.view) {
+                        self.move_tabs_to_new_window(vec![view], window, cx);
+                    }
+                }
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(target_id) => self.give_tab_to_window(self.active, target_id, cx),
+                    Err(_) => self.push_status_message(
+                        MessageLevel::Error,
+                        "tabs",
+                        format!("Invalid window id '{raw}'"),
+                    ),
+                },
+            },
+            BrowserCommand::TabTake { target } => match target {
+                None => self.open_command_overlay(":", "tab-take ", false, false, window, cx),
+                Some(raw) => self.take_tab_from_other_window(&raw, cx),
+            },
             BrowserCommand::TabOnly => {
                 let keep = self.active;
                 let targets: Vec<usize> = (0..self.panes.len()).filter(|i| *i != keep).rev().collect();
@@ -3943,9 +4011,10 @@ impl Shell {
             }
             BrowserCommand::Theme { name } => match name {
                 Some(name) => {
+                    let value = SettingValue::String(name.clone());
                     let res = {
                         let mut app = self.fret.app.borrow_mut();
-                        let r = app.config.set("ui.theme", SettingValue::String(name.clone()), None);
+                        let r = app.config.set("ui.theme", value.clone(), None);
                         if r.is_ok() {
                             let _ = app.config.save_autoconfig();
                             app.sync_lua_settings();
@@ -3954,7 +4023,7 @@ impl Shell {
                     };
                     match res {
                         Ok(()) => {
-                            self.emit_lua_event(LuaEvent::ThemeChanged, BTreeMap::new(), window, cx);
+                            self.after_setting_changed("ui.theme", &value, window, cx);
                             self.push_status_message(MessageLevel::Info, "theme", format!("Theme set to '{name}'"));
                         }
                         Err(error) => self.push_status_message(MessageLevel::Error, "theme", error.to_string()),
@@ -5180,12 +5249,15 @@ impl Shell {
                 self.open_icon_picker(PickerTarget::WorkspaceIcon(ws_id), "Workspace icon", cx);
             }
             ChromeAction::SetWorkspaceColor(ws_id) => {
+                let theme_accent = self.fret.app.borrow().config.theme().accent;
                 let current = self
                     .fret
                     .workspaces
                     .iter()
                     .find(|w| w.id == ws_id)
-                    .map_or(DEFAULT_WORKSPACE_ACCENT, |w| w.accent);
+                    .map(|w| w.accent)
+                    .filter(|&c| c != 0)
+                    .unwrap_or(theme_accent);
                 self.open_color_picker(PickerTarget::WorkspaceColor(ws_id), "Workspace color", current, cx);
             }
             ChromeAction::DeleteWorkspace(ws_id) => {
@@ -5211,12 +5283,15 @@ impl Shell {
                 self.open_icon_picker(PickerTarget::GroupIcon(group_id), "Tab group icon", cx);
             }
             ChromeAction::SetTabGroupColor(group_id) => {
+                let theme_accent = self.fret.app.borrow().config.theme().accent;
                 let current = self
                     .fret
                     .groups
                     .iter()
                     .find(|g| g.id == group_id)
-                    .map_or(DEFAULT_WORKSPACE_ACCENT, |g| g.accent);
+                    .map(|g| g.accent)
+                    .filter(|&c| c != 0)
+                    .unwrap_or(theme_accent);
                 self.open_color_picker(PickerTarget::GroupColor(group_id), "Tab group color", current, cx);
             }
             ChromeAction::UngroupTabGroup(group_id) => {
@@ -6407,17 +6482,19 @@ impl Shell {
             return;
         };
         if delta < 0 {
-            if pos == 0 {
+            let dest = pos.saturating_sub(delta.unsigned_abs());
+            if dest == pos {
                 return;
             }
-            if let Some(&target_view) = blocks[pos - 1].1.first() {
+            if let Some(&target_view) = blocks[dest].1.first() {
                 self.move_tab_group_before(group_id, target_view, cx);
             }
         } else if delta > 0 {
             if pos + 1 >= blocks.len() {
                 return;
             }
-            let target_view = blocks.get(pos + 2).and_then(|b| b.1.first().copied());
+            let dest = pos.saturating_add(delta as usize);
+            let target_view = blocks.get(dest + 1).and_then(|b| b.1.first().copied());
             if let Some(target_view) = target_view {
                 self.move_tab_group_before(group_id, target_view, cx);
             } else {
@@ -6501,12 +6578,16 @@ impl Shell {
     }
 
     fn prompt_tab_group_color(&mut self, group_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let theme_accent = self.fret.app.borrow().config.theme().accent;
         let current = self
             .fret
             .groups
             .iter()
             .find(|g| g.id == group_id)
-            .map(|g| format!("#{:06x}", g.accent >> 8))
+            .map(|g| {
+                let accent = if g.accent != 0 { g.accent } else { theme_accent };
+                format!("#{:06x}", accent >> 8)
+            })
             .unwrap_or_default();
         self.fret.pending_group_color_id = Some(group_id);
         self.open_simple_input_prompt(
@@ -6693,12 +6774,16 @@ impl Shell {
     }
 
     fn prompt_workspace_color(&mut self, ws_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let theme_accent = self.fret.app.borrow().config.theme().accent;
         let current = self
             .fret
             .workspaces
             .iter()
             .find(|w| w.id == ws_id)
-            .map(|w| format!("#{:06x}", w.accent >> 8))
+            .map(|w| {
+                let accent = if w.accent != 0 { w.accent } else { theme_accent };
+                format!("#{:06x}", accent >> 8)
+            })
             .unwrap_or_default();
         self.fret.pending_ws_color_id = Some(ws_id);
         self.open_simple_input_prompt(
@@ -6794,8 +6879,21 @@ impl Shell {
         let Some(from_idx) = self.pane_of(cursor_view) else {
             return;
         };
-        let last = self.panes.len().saturating_sub(1);
-        let to_idx = (from_idx as isize + delta).clamp(0, last as isize) as usize;
+        let visible = self.visible_tab_views();
+        let to_idx = if let Some(cur_pos) = visible.iter().position(|&v| v == cursor_view) {
+            let last_vis = visible.len().saturating_sub(1);
+            let target_pos = (cur_pos as isize + delta).clamp(0, last_vis as isize) as usize;
+            if target_pos == cur_pos {
+                return;
+            }
+            let Some(target_idx) = self.pane_of(visible[target_pos]) else {
+                return;
+            };
+            target_idx
+        } else {
+            let last = self.panes.len().saturating_sub(1);
+            (from_idx as isize + delta).clamp(0, last as isize) as usize
+        };
         if to_idx == from_idx {
             return;
         }
@@ -6960,6 +7058,8 @@ impl Shell {
                 is_muted: pane.is_muted,
                 is_playing_audio: pane.is_playing_audio,
                 memory_bytes: pane.memory_bytes,
+                is_unloaded: pane.is_unloaded,
+                favicon: self.fret.favicon_cache.remove(&pane.view),
             });
         }
         transferred.reverse();
@@ -6990,6 +7090,221 @@ impl Shell {
         .detach();
         self.sync_views(window);
         cx.notify();
+    }
+
+    fn detach_tab_for_transfer(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(super::tabs::TransferredTab, bool)> {
+        if index >= self.panes.len() {
+            return None;
+        }
+        self.finish_composition();
+        self.grab = None;
+        let active_view = self.panes.get(self.active).map(|p| p.view);
+        let pane = self.panes.remove(index);
+        self.fret.pane_rects.remove(&pane.view);
+        self.fret.split_root = self
+            .fret
+            .split_root
+            .take()
+            .and_then(|root| chrome::close_pane(root, pane.view));
+        self.is_split = self
+            .fret
+            .split_root
+            .as_ref()
+            .is_some_and(|root| chrome::leaf_count(root) > 1);
+        let transferred = super::tabs::TransferredTab {
+            view: pane.view,
+            state: pane.state,
+            is_pinned: pane.is_pinned,
+            is_muted: pane.is_muted,
+            is_playing_audio: pane.is_playing_audio,
+            memory_bytes: pane.memory_bytes,
+            is_unloaded: pane.is_unloaded,
+            favicon: self.fret.favicon_cache.remove(&pane.view),
+        };
+        let is_empty = self.panes.is_empty();
+        if !is_empty {
+            self.active = active_view
+                .and_then(|v| self.pane_of(v))
+                .unwrap_or_else(|| index.min(self.panes.len().saturating_sub(1)));
+            self.prune_empty_tab_groups();
+            let visible = self.visible_tab_views();
+            let fallback = self.panes.get(self.active).map(|p| p.view);
+            self.fret.tab_bar_focus.cancel_caret();
+            self.fret.tab_bar_focus.sync_with_visible(&visible, fallback);
+            window.focus(&self.panes[self.active].focus, cx);
+            self.sync_views(window);
+            cx.notify();
+        }
+        Some((transferred, is_empty))
+    }
+
+    fn receive_transferred_tab(
+        &mut self,
+        tab: super::tabs::TransferredTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let idx = self.adopt_tab(tab.view, tab.state, self.panes.len(), cx)?;
+        if let Some(pane) = self.panes.get_mut(idx) {
+            pane.is_pinned = tab.is_pinned;
+            pane.is_muted = tab.is_muted;
+            pane.is_playing_audio = tab.is_playing_audio;
+            pane.memory_bytes = tab.memory_bytes;
+            pane.is_unloaded = tab.is_unloaded;
+        }
+        if let Some(favicon) = tab.favicon {
+            self.fret.favicon_cache.insert(tab.view, favicon);
+        }
+        self.select_tab(idx, window, cx);
+        window.activate_window();
+        cx.notify();
+        Ok(())
+    }
+
+    fn give_tab_to_window(&mut self, source_index: usize, target_window_id: u64, cx: &mut Context<Self>) {
+        if target_window_id == self.window_id {
+            self.push_status_message(MessageLevel::Info, "tabs", "Tab is already in this window");
+            cx.notify();
+            return;
+        }
+        let source_gpui_id = self.gpui_window_id;
+        let source_window_id = self.window_id;
+        cx.spawn(async move |this, cx| {
+            let resolved = cx.update(|cx| {
+                let handles = super::tabs::window_handles(cx);
+                let source = handles
+                    .iter()
+                    .copied()
+                    .find(|h| Some(h.window_id()) == source_gpui_id || h.read(cx).is_ok_and(|s| s.window_id == source_window_id));
+                let target = handles
+                    .into_iter()
+                    .find(|h| Some(h.window_id()) != source_gpui_id && h.read(cx).is_ok_and(|s| s.window_id == target_window_id));
+                (source, target)
+            });
+            let (Some(source), Some(target)) = resolved else {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.push_status_message(MessageLevel::Error, "tabs", format!("No window {target_window_id}"));
+                    cx.notify();
+                });
+                return;
+            };
+            let detached = source
+                .update(cx, |shell, window, cx| shell.detach_tab_for_transfer(source_index, window, cx))
+                .ok()
+                .flatten();
+            let Some((tab, source_is_empty)) = detached else {
+                return;
+            };
+            if let Ok(Err(error)) = target.update(cx, |shell, window, cx| shell.receive_transferred_tab(tab, window, cx)) {
+                eprintln!("Could not give tab to window {target_window_id}: {error:#}");
+            }
+            if source_is_empty {
+                let _ = source.update(cx, |shell, window, cx| shell.close_window(window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn take_tab_from_other_window(&mut self, target: &str, cx: &mut Context<Self>) {
+        let query = target.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        let dest_gpui_id = self.gpui_window_id;
+        let dest_window_id = self.window_id;
+        cx.spawn(async move |this, cx| {
+            let resolved = cx.update(|cx| {
+                let handles = super::tabs::window_handles(cx);
+                let dest = handles
+                    .iter()
+                    .copied()
+                    .find(|h| Some(h.window_id()) == dest_gpui_id || h.read(cx).is_ok_and(|s| s.window_id == dest_window_id));
+                let mut found: Option<(gpui::WindowHandle<Shell>, usize)> = None;
+                if let Some((win_raw, tab_raw)) = query.split_once('/')
+                    && let (Ok(win_id), Ok(tab_num)) = (win_raw.trim().parse::<u64>(), tab_raw.trim().parse::<usize>())
+                    && tab_num >= 1
+                {
+                    for h in &handles {
+                        if Some(h.window_id()) == dest_gpui_id {
+                            continue;
+                        }
+                        if h.read(cx)
+                            .is_ok_and(|s| s.window_id == win_id && tab_num <= s.panes.len())
+                        {
+                            found = Some((*h, tab_num - 1));
+                            break;
+                        }
+                    }
+                } else if let Ok(win_id) = query.parse::<u64>() {
+                    for h in &handles {
+                        if Some(h.window_id()) == dest_gpui_id {
+                            continue;
+                        }
+                        if let Ok(s) = h.read(cx)
+                            && s.window_id == win_id
+                            && !s.panes.is_empty()
+                        {
+                            found = Some((*h, s.active));
+                            break;
+                        }
+                    }
+                } else {
+                    let mut best: Option<(i32, gpui::WindowHandle<Shell>, usize)> = None;
+                    for h in &handles {
+                        if Some(h.window_id()) == dest_gpui_id {
+                            continue;
+                        }
+                        let Ok(s) = h.read(cx) else {
+                            continue;
+                        };
+                        for (idx, pane) in s.panes.iter().enumerate() {
+                            let label = format!("{}/{} {}", s.window_id, idx + 1, pane.state.title);
+                            let score = fzf_score(&query, &label)
+                                .into_iter()
+                                .chain(fzf_score(&query, &pane.state.url))
+                                .max();
+                            if let Some(score) = score
+                                && best.as_ref().is_none_or(|(b, _, _)| score > *b)
+                            {
+                                best = Some((score, *h, idx));
+                            }
+                        }
+                    }
+                    found = best.map(|(_, h, idx)| (h, idx));
+                }
+                (dest, found)
+            });
+            let (Some(dest), Some((source, source_index))) = resolved else {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.push_status_message(
+                        MessageLevel::Warning,
+                        "tabs",
+                        format!("No matching tab in other windows for '{query}'"),
+                    );
+                    cx.notify();
+                });
+                return;
+            };
+            let detached = source
+                .update(cx, |shell, window, cx| shell.detach_tab_for_transfer(source_index, window, cx))
+                .ok()
+                .flatten();
+            let Some((tab, source_is_empty)) = detached else {
+                return;
+            };
+            if let Ok(Err(error)) = dest.update(cx, |shell, window, cx| shell.receive_transferred_tab(tab, window, cx)) {
+                eprintln!("Could not take tab into window {dest_window_id}: {error:#}");
+            }
+            if source_is_empty {
+                let _ = source.update(cx, |shell, window, cx| shell.close_window(window, cx));
+            }
+        })
+        .detach();
     }
 
     /// Handles keyboard input while the tab bar is focused.
@@ -7122,22 +7437,23 @@ impl Shell {
         }
         self.fret.tab_bar_focus.pending_g = false;
         let pending_count = self.fret.tab_bar_focus.pending_count.take();
+        let count = pending_count.unwrap_or(1).max(1) as isize;
 
         match (key_lower.as_str(), is_shift) {
             ("j", false) | ("down", _) | ("l", false) | ("right", _) => {
-                self.move_tab_bar_cursor(1, wrap, cx);
+                self.move_tab_bar_cursor(count, wrap, cx);
                 cx.stop_propagation();
             }
             ("k", false) | ("up", _) | ("h", false) | ("left", _) => {
-                self.move_tab_bar_cursor(-1, wrap, cx);
+                self.move_tab_bar_cursor(-count, wrap, cx);
                 cx.stop_propagation();
             }
             ("j", true) => {
-                self.reorder_focused_tab(1, cx);
+                self.reorder_focused_tab(count, cx);
                 cx.stop_propagation();
             }
             ("k", true) => {
-                self.reorder_focused_tab(-1, cx);
+                self.reorder_focused_tab(-count, cx);
                 cx.stop_propagation();
             }
             ("g", true) => {

@@ -694,6 +694,26 @@ fn tab_clone_detach_only() {
     assert_eq!(parse_one("tab-clone"), BrowserCommand::TabClone { background: false });
     assert_eq!(parse_one("tab-clone -b"), BrowserCommand::TabClone { background: true });
     assert_eq!(parse_one("tab-detach"), BrowserCommand::TabDetach);
+    assert_eq!(parse_one("tab-give"), BrowserCommand::TabGive { window: None });
+    assert_eq!(
+        parse_one("tab-give 2"),
+        BrowserCommand::TabGive {
+            window: Some("2".to_owned())
+        }
+    );
+    assert_eq!(parse_one("tab-take"), BrowserCommand::TabTake { target: None });
+    assert_eq!(
+        parse_one("tab-take 2/1"),
+        BrowserCommand::TabTake {
+            target: Some("2/1".to_owned())
+        }
+    );
+    assert_eq!(
+        parse_one("tab-take rust docs"),
+        BrowserCommand::TabTake {
+            target: Some("rust docs".to_owned())
+        }
+    );
     assert_eq!(parse_one("tab-only"), BrowserCommand::TabOnly);
 }
 
@@ -2281,6 +2301,8 @@ fn registry_lists_the_fret_command_set() {
         "tab-mute",
         "tab-select",
         "tab-clone",
+        "tab-give",
+        "tab-take",
         "tab-only",
         "split",
         "vsplit",

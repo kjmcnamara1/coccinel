@@ -195,7 +195,11 @@ pub fn run() -> anyhow::Result<()> {
     failure.take().map_or(Ok(()), Err)
 }
 
+static NEXT_WINDOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct Shell {
+    pub(super) window_id: u64,
+    pub(super) gpui_window_id: Option<gpui::WindowId>,
     hub: Hub,
     uses_cpu_frames: bool,
     pub(super) is_private: bool,
@@ -225,6 +229,8 @@ struct Shell {
 impl Shell {
     fn new(hub: Hub, uses_cpu_frames: bool, is_private: bool, is_app_mode: bool) -> Self {
         Self {
+            window_id: NEXT_WINDOW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            gpui_window_id: None,
             hub,
             uses_cpu_frames,
             is_private,
@@ -249,6 +255,7 @@ impl Shell {
     }
 
     fn finish_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.gpui_window_id = Some(window.window_handle().window_id());
         self.run_startup_hooks(window, cx);
         cx.observe_window_activation(window, |shell, window, _| shell.sync_views(window))
             .detach();
@@ -349,6 +356,10 @@ impl Shell {
                 pane.is_muted = tab.is_muted;
                 pane.is_playing_audio = tab.is_playing_audio;
                 pane.memory_bytes = tab.memory_bytes;
+                pane.is_unloaded = tab.is_unloaded;
+            }
+            if let Some(favicon) = tab.favicon {
+                self.fret.favicon_cache.insert(tab.view, favicon);
             }
         }
         if self.panes.is_empty() {

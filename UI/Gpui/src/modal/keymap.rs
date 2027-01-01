@@ -278,7 +278,12 @@ impl Keymap {
                 Some(KeyhintEntry { suffix, desc })
             })
             .collect();
-        entries.sort_by(|a, b| a.suffix.cmp(&b.suffix));
+        entries.sort_by(|a, b| {
+            a.suffix
+                .to_ascii_lowercase()
+                .cmp(&b.suffix.to_ascii_lowercase())
+                .then_with(|| b.suffix.cmp(&a.suffix))
+        });
         entries
     }
 

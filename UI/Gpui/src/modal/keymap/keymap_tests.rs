@@ -612,12 +612,24 @@ fn continuations_list_full_suffixes_sorted_with_descriptions() {
     let entries = km.continuations(Mode::Normal, &seq(";"), URL, &[]);
     let suffixes: Vec<&str> = entries.iter().map(|e| e.suffix.as_str()).collect();
     let mut sorted = suffixes.clone();
-    sorted.sort();
+    sorted.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| b.cmp(a)));
     assert_eq!(suffixes, sorted);
     assert!(suffixes.contains(&"y"));
     assert!(suffixes.contains(&"I"));
     let y = entries.iter().find(|e| e.suffix == "y").unwrap();
     assert_eq!(y.desc, "Yank link URL");
+}
+
+#[test]
+fn continuations_sort_case_insensitively_with_pairs_adjacent() {
+    let mut km = Keymap::new();
+    for (keys, cmd) in [("gD", "zoom-out"), ("gb", "back"), ("gd", "zoom-in"), ("gA", "forward")] {
+        km.bind(Mode::Normal, keys, cmd, None, None, BindingOrigin::Config)
+            .unwrap();
+    }
+    let entries = km.continuations(Mode::Normal, &seq("g"), URL, &[]);
+    let suffixes: Vec<&str> = entries.iter().map(|e| e.suffix.as_str()).collect();
+    assert_eq!(suffixes, vec!["A", "b", "d", "D"]);
 }
 
 #[test]

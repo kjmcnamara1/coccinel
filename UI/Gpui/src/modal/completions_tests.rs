@@ -77,6 +77,26 @@ fn data() -> CompletionData {
                 url: "https://github.com".to_owned(),
             },
         ],
+        other_windows: vec![WindowEntry {
+            id: 2,
+            tab_count: 2,
+            active_title: "Inbox".to_owned(),
+            is_private: false,
+        }],
+        other_window_tabs: vec![
+            OtherWindowTabEntry {
+                window_id: 2,
+                tab_index: 1,
+                title: "Inbox".to_owned(),
+                url: "https://mail.example.com".to_owned(),
+            },
+            OtherWindowTabEntry {
+                window_id: 2,
+                tab_index: 2,
+                title: "Calendar".to_owned(),
+                url: "https://cal.example.com".to_owned(),
+            },
+        ],
         search_engines: vec![SearchEngineEntry {
             shortcut: "ddg".to_owned(),
             name: "DuckDuckGo".to_owned(),
@@ -369,6 +389,23 @@ fn tab_commands_complete_open_tabs_by_index_title_or_url() {
     }
     assert_eq!(values(&complete(":tab-select github.com")), ["2"]);
     assert_eq!(values(&complete(":tab-focus 2")), ["2"]);
+}
+
+#[test]
+fn tab_give_and_take_complete_other_windows_and_tabs() {
+    let give = generate_completions(":tab-give ", &data(), &MockConfig::default(), URL, true);
+    assert_eq!(values(&give), ["2"]);
+    assert_eq!(give[0].category, "Windows");
+    assert_eq!(give[0].label, "Window 2: Inbox");
+    assert_eq!(give[0].detail, "2 tabs");
+    assert_eq!(values(&complete(":tab-give inbox")), ["2"]);
+
+    let take = generate_completions(":tab-take ", &data(), &MockConfig::default(), URL, true);
+    assert_eq!(values(&take), ["2/1", "2/2"]);
+    assert_eq!(take[0].category, "Other Windows");
+    assert_eq!(take[0].label, "2/1: Inbox");
+    assert_eq!(values(&complete(":tab-take cal")), ["2/2"]);
+    assert_eq!(values(&complete(":tab-take 2/1")), ["2/1"]);
 }
 
 #[test]
