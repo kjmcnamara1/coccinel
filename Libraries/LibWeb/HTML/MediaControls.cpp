@@ -299,7 +299,9 @@ void MediaControls::set_up_event_listeners()
     // Picture-in-Picture toggle button on default video controls.
     if (m_dom->picture_in_picture_button) {
         add_event_listener(settings_object, *m_dom->picture_in_picture_button, UIEvents::EventNames::click, [](MediaControls& self) {
-            auto* video = as_if<HTMLVideoElement>(self.m_host.ptr());
+            if (!self.m_host)
+                return true;
+            auto* video = as_if<HTMLVideoElement>(*self.m_host);
             if (!video)
                 return true;
             auto& document = video->document();
