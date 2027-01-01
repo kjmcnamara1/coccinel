@@ -4039,7 +4039,29 @@ impl Shell {
                 self.toggle_muted(window, cx);
             }
             BrowserCommand::PipToggle => {
-                self.with_active_view(crate::hub::Hub::toggle_picture_in_picture);
+                let active_view = self.panes.get(self.active).map(|p| p.view);
+                let active_busy = self
+                    .panes
+                    .get(self.active)
+                    .is_some_and(|p| p.is_picture_in_picture || p.is_playing_audio);
+                let target = if active_busy {
+                    active_view
+                } else {
+                    self.panes
+                        .iter()
+                        .find(|p| p.is_picture_in_picture)
+                        .map(|p| p.view)
+                        .or(active_view)
+                };
+                if let Some(view) = target
+                    && !self.hub.toggle_picture_in_picture(view)
+                {
+                    self.push_status_message(
+                        MessageLevel::Warning,
+                        "pip",
+                        "gP requires a rebuilt ladybird-hub (use right-click -> Picture in Picture for now)",
+                    );
+                }
             }
             BrowserCommand::Lua { code } => {
                 let res = self.fret.app.borrow_mut().lua.eval_chunk("command", &code);
@@ -5830,6 +5852,7 @@ impl Shell {
                 is_unloaded: pane.is_unloaded,
                 is_muted: pane.is_muted,
                 is_playing_audio: pane.is_playing_audio,
+                is_picture_in_picture: pane.is_picture_in_picture,
                 is_private: self.is_private,
                 has_error: false,
                 is_asking: false,

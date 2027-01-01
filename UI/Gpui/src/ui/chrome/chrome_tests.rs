@@ -41,6 +41,7 @@ fn tab(index: usize, view: ViewId, title: &str, url: &str) -> TabSummary {
         is_unloaded: false,
         is_muted: false,
         is_playing_audio: false,
+        is_picture_in_picture: false,
         is_private: false,
         has_error: false,
         is_asking: false,

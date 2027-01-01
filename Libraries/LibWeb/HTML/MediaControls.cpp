@@ -22,6 +22,7 @@
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/MediaControls.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/TimeRanges.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
@@ -33,6 +34,7 @@
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/WebIDL/CallbackType.h>
+#include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 
 namespace Web::HTML {
@@ -294,6 +296,28 @@ void MediaControls::set_up_event_listeners()
         });
     }
 
+    // Picture-in-Picture toggle button on default video controls.
+    if (m_dom->picture_in_picture_button) {
+        add_event_listener(settings_object, *m_dom->picture_in_picture_button, UIEvents::EventNames::click, [](MediaControls& self) {
+            auto* video = as_if<HTMLVideoElement>(self.m_host.ptr());
+            if (!video)
+                return true;
+            auto& document = video->document();
+            auto& controller = document.page().picture_in_picture_controller();
+            if (video->is_picture_in_picture_element()) {
+                controller.enqueue_exit(document, nullptr);
+                return true;
+            }
+            if (!controller.has_picture_in_picture_support() || !can_enter_picture_in_picture(*video))
+                return true;
+            HTML::TemporaryExecutionContext execution_context { document.relevant_settings_object() };
+            auto promise = WebIDL::create_promise_for(document.relevant_settings_object());
+            WebIDL::mark_promise_as_handled(promise);
+            request_picture_in_picture(*video, promise);
+            return true;
+        });
+    }
+
     // Fullscreen button
     if (m_dom->fullscreen_button) {
         add_event_listener(settings_object, *m_dom->fullscreen_button, UIEvents::EventNames::click, [](MediaControls& self) {
@@ -408,7 +432,8 @@ bool MediaControls::keep_events(DOM::Node const& target, KeptEvents events) cons
         // NB: A click on the picture of a video is not kept, although it toggles the playback, as in other browsers.
         return is_target_in(m_dom->control_bar.ptr())
             || is_target_in(m_dom->statistics_panel.ptr())
-            || is_target_in(m_dom->exit_picture_in_picture_button.ptr());
+            || is_target_in(m_dom->exit_picture_in_picture_button.ptr())
+            || is_target_in(m_dom->picture_in_picture_button.ptr());
     case KeptEvents::PointerMove:
         return m_dragged_slider.has_value() && is_target_in(slider_element(*m_dragged_slider));
     }

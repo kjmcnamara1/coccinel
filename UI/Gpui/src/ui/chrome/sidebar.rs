@@ -1310,6 +1310,17 @@ fn render_sidebar_tab_row<S: 'static>(
                     .bg(color(theme.palette.yellow)),
             )
         })
+        .when(tab.is_picture_in_picture, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .px(px(3.0))
+                    .rounded(px(3.0))
+                    .text_size(px(9.0))
+                    .text_color(color(accent))
+                    .child("PiP"),
+            )
+        })
         .when(tab.is_playing_audio || tab.is_muted, |row| {
             row.child(
                 div()
@@ -2102,6 +2113,7 @@ mod tests {
             is_unloaded: false,
             is_muted: false,
             is_playing_audio: false,
+            is_picture_in_picture: false,
             is_private: false,
             has_error: false,
             is_asking: false,

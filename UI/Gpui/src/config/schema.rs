@@ -1045,6 +1045,12 @@ fn build_settings() -> Vec<SettingMeta> {
             "last-focused",
             "Which window receives URLs from a new browser instance.",
         ),
+        // Picture-in-Picture
+        meta_bool(
+            "pip.auto_on_tab_switch",
+            false,
+            "Automatically enter Picture-in-Picture when switching away from a playing tab whose media session supports it.",
+        ),
         // Plugins
         meta_str("plugins.catalog", "", "URL or path to the plugin catalog index."),
         meta_int(

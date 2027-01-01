@@ -91,6 +91,15 @@ bool PictureInPictureManager::document_has_open_window(CanonicalNavigable const&
     });
 }
 
+RefPtr<WebContentPage> PictureInPictureManager::page_for_open_window(CanonicalTraversable const& traversable) const
+{
+    for (auto const& window : m_windows) {
+        if (window.navigable && &window.navigable->top_level_traversable() == &traversable && window.document_is_active())
+            return window.page;
+    }
+    return {};
+}
+
 // A window closes once the document it was opened for is no longer active, as that document's unloading steps close it.
 void PictureInPictureManager::active_documents_did_change()
 {

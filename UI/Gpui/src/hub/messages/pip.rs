@@ -37,6 +37,9 @@ pub enum PipEvent {
     ControlActivated {
         control: PipControl,
     },
+    MouseDownHandled {
+        cancelled: bool,
+    },
 }
 
 impl From<PipEvent> for HubEvent {
@@ -108,6 +111,20 @@ impl Area for Pip {
                 let control = decoder.decode()?;
                 (Some(view), PipEvent::ControlActivated { control })
             }
+            hub_client::VIEW_FINISH_HANDLING_MOUSE_EVENT => {
+                const MOUSE_DOWN: u8 = 0;
+                const EVENT_RESULT_CANCELLED: i32 = 3;
+                let view = decoder.decode()?;
+                let _input_id: u64 = decoder.decode()?;
+                let event_type: u8 = decoder.decode()?;
+                let rest = decoder.read_bytes(decoder.remaining_bytes())?;
+                if event_type != MOUSE_DOWN || rest.len() < 4 {
+                    return Ok(true);
+                }
+                let tail: [u8; 4] = rest[rest.len() - 4..].try_into().unwrap();
+                let cancelled = i32::from_ne_bytes(tail) == EVENT_RESULT_CANCELLED;
+                (Some(view), PipEvent::MouseDownHandled { cancelled })
+            }
             _ => return Ok(false),
         };
         inbox.emit_for(target_view, event);
@@ -150,5 +167,20 @@ mod tests {
                 height: 720,
             }
         );
+
+        let mut enc = Encoder::new();
+        enc.encode(&9u64).unwrap(); // view_id
+        enc.encode(&12u64).unwrap(); // input_id
+        enc.encode(&0u8).unwrap(); // MouseDown
+        enc.encode(&0u64).unwrap(); // dummy event body
+        enc.encode(&3i32).unwrap(); // EventResult::Cancelled
+        let bytes = enc.finish().0;
+        let mut dec = Decoder::new(&bytes, []);
+        let view: ViewId = dec.decode().unwrap();
+        let _input_id: u64 = dec.decode().unwrap();
+        let event_type: u8 = dec.decode().unwrap();
+        let rest = dec.read_bytes(dec.remaining_bytes()).unwrap();
+        let tail: [u8; 4] = rest[rest.len() - 4..].try_into().unwrap();
+        assert_eq!((view, event_type, i32::from_ne_bytes(tail)), (9, 0, 3));
     }
 }

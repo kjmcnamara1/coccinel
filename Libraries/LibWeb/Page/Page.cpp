@@ -1950,15 +1950,21 @@ void Page::toggle_picture_in_picture()
         return;
 
     GC::Ptr<HTML::HTMLVideoElement> target_video;
-    bool target_is_playing = false;
+    u64 best_score = 0;
     for_each_media_element([&](auto& media_element) {
         auto* video_element = as_if<HTML::HTMLVideoElement>(media_element);
         if (!video_element || !video_element->document().is_fully_active() || !HTML::can_enter_picture_in_picture(*video_element))
             return;
-        auto is_playing = HTML::is_media_potentially_playing(*video_element);
-        if (!target_video || (is_playing && !target_is_playing)) {
+        u64 score = 1;
+        if (HTML::is_media_potentially_playing(*video_element))
+            score += 1000;
+        if (HTML::is_media_playing_audio(*video_element))
+            score += 500;
+        auto area = static_cast<u64>(HTML::video_width(*video_element)) * static_cast<u64>(HTML::video_height(*video_element));
+        score += min(area / 10000, 400ULL);
+        if (!target_video || score > best_score) {
             target_video = video_element;
-            target_is_playing = is_playing;
+            best_score = score;
         }
     });
     if (!target_video)

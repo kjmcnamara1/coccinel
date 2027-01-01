@@ -40,6 +40,7 @@ public:
     void destroy_all_windows();
 
     bool document_has_open_window(CanonicalNavigable const&) const;
+    RefPtr<WebContentPage> page_for_open_window(CanonicalTraversable const&) const;
     void active_documents_did_change();
 
 private:

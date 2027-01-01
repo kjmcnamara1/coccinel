@@ -1502,6 +1502,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
         "None",
     ),
+    ("pip.auto_on_tab_switch", r#"Bool"#, r#"Bool(false)"#, "None", "None"),
     ("plugins.catalog", r#"String"#, r#"String("")"#, "None", "None"),
     ("plugins.check_interval", r#"Int"#, r#"Int(86400)"#, "Some(0)", "None"),
     (

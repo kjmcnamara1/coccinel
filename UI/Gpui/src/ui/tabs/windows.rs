@@ -154,9 +154,8 @@ pub(in crate::ui) async fn route_events(
     cx: &mut AsyncApp,
 ) {
     while let Some((view, event)) = events.next().await {
-        if let HubEvent::MediaSession(MediaSessionEvent::Updated(state)) = event {
-            mpris.update(state);
-            continue;
+        if let HubEvent::MediaSession(MediaSessionEvent::Updated(ref state)) = event {
+            mpris.update(state.clone());
         }
         cx.update(|cx| route(view, event, cx));
     }
@@ -192,6 +191,31 @@ fn route(view: Option<ViewId>, event: HubEvent, cx: &mut App) {
             let _ = pip.update(cx, |pip, window, cx| pip.handle_hub_event(event, window, cx));
             return;
         }
+    }
+    if let HubEvent::MediaSession(MediaSessionEvent::Updated(ref state)) = event {
+        let pips: Vec<WindowHandle<PipWindow>> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast())
+            .collect();
+        for pip in pips {
+            let state = state.clone();
+            let _ = pip.update(cx, |pip, window, cx| {
+                pip.handle_hub_event(HubEvent::MediaSession(MediaSessionEvent::Updated(state)), window, cx)
+            });
+        }
+        let shells: Vec<WindowHandle<Shell>> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast())
+            .collect();
+        for shell in shells {
+            let state = state.clone();
+            let _ = shell.update(cx, |shell, window, cx| {
+                shell.handle_hub_event(HubEvent::MediaSession(MediaSessionEvent::Updated(state)), window, cx)
+            });
+        }
+        return;
     }
     let shells: Vec<WindowHandle<Shell>> = cx
         .windows()
@@ -232,6 +256,27 @@ pub(in crate::ui) fn focus_owner_view(owner_view: ViewId, cx: &mut App) {
             let _ = shell.update(cx, |shell, window, cx| {
                 shell.select_tab(index, window, cx);
                 window.activate_window();
+            });
+            return;
+        }
+    }
+}
+
+/// Marks the tab owning `owner_view` as currently popped out into a Picture-in-Picture window.
+pub(in crate::ui) fn set_owner_pip(owner_view: ViewId, active: bool, cx: &mut App) {
+    let shells: Vec<WindowHandle<Shell>> = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast())
+        .collect();
+    for shell in shells {
+        let index = shell.read(cx).ok().and_then(|shell| shell.pane_of(owner_view));
+        if let Some(index) = index {
+            let _ = shell.update(cx, |shell, _, cx| {
+                if let Some(pane) = shell.panes.get_mut(index) {
+                    pane.is_picture_in_picture = active;
+                    cx.notify();
+                }
             });
             return;
         }

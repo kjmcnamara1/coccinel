@@ -465,6 +465,7 @@ pub struct TabSummary {
     pub is_unloaded: bool,
     pub is_muted: bool,
     pub is_playing_audio: bool,
+    pub is_picture_in_picture: bool,
     pub is_private: bool,
     pub has_error: bool,
     pub is_asking: bool,

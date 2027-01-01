@@ -365,6 +365,16 @@ fn render_horizontal_tab<S: 'static>(
                     .child(title),
             )
         })
+        .when(!is_pinned && tab.is_picture_in_picture, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .px(px(3.0))
+                    .text_size(px(9.0))
+                    .text_color(color(accent))
+                    .child("PiP"),
+            )
+        })
         .when(!is_pinned && (tab.is_playing_audio || tab.is_muted), |el| {
             el.child(
                 div()

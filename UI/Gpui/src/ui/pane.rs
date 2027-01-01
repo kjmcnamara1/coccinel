@@ -96,6 +96,7 @@ pub(super) struct Pane {
     /// shortcut: the UI only knows the mute state that it set, as the state of the view is not decoded that far;
     /// decode Hub::ViewState::page_mute_state once its earlier fields are.
     pub(super) is_muted: bool,
+    pub(super) is_picture_in_picture: bool,
     pub(super) memory_bytes: Option<u64>,
     pub(super) workspace_id: u64,
     pub(super) group_id: Option<u64>,
@@ -196,6 +197,7 @@ impl Shell {
                 is_pinned: false,
                 is_playing_audio: false,
                 is_muted: false,
+                is_picture_in_picture: false,
                 memory_bytes: None,
                 workspace_id: self.fret.active_workspace_id,
                 group_id: None,
@@ -522,6 +524,29 @@ impl Shell {
         let Some(view) = self.panes.get(index).map(|pane| pane.view) else {
             return;
         };
+        let previous = self.active;
+        if previous != index {
+            let auto_pip = self.fret.app.borrow().config.get_bool("pip.auto_on_tab_switch");
+            let prev_in_pip = self
+                .panes
+                .get(previous)
+                .is_some_and(|pane| pane.is_picture_in_picture);
+            if auto_pip
+                && !prev_in_pip
+                && let Some(session) = &self.latest_media_session
+                && session.playback_state == crate::hub::MediaSessionPlaybackState::Playing
+                && session
+                    .supported_actions
+                    .contains(&crate::hub::MediaSessionAction::EnterPictureInPicture)
+            {
+                self.hub.media_session_action(
+                    crate::hub::MediaSessionAction::EnterPictureInPicture,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
         if self.is_split && !self.tabs.split.contains(&view) {
             let active = self.panes[self.active].view;
             let slot = usize::from(self.tabs.split[1] == active);

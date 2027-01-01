@@ -61,6 +61,7 @@
 #include <LibWebView/PageHost.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
+#include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/SessionHistory.h>
@@ -4643,9 +4644,12 @@ void ViewImplementation::toggle_page_mute_state()
 
 void ViewImplementation::toggle_picture_in_picture()
 {
+    if (auto open_page = PictureInPictureManager::the().page_for_open_window(traversable()); open_page && open_page->is_open()) {
+        open_page->async_toggle_picture_in_picture();
+        return;
+    }
     if (!Application::the().supports_picture_in_picture())
         return;
-    // shortcut: uses the focused navigable's host, so toggling does not find a PiP window opened by another unfocused cross-origin iframe.
     auto& host = focused_navigable_host();
     if (!host.is_open())
         return;

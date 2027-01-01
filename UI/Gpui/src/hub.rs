@@ -71,6 +71,8 @@ struct Shared {
     /// What waits for the response to each request, or nothing once the Hub is gone.
     waiting: Mutex<Option<HashMap<u64, mpsc::Sender<ReceivedMessage>>>>,
     last_id: AtomicU64,
+    /// Whether the launched Hub binary includes `view_toggle_picture_in_picture` (sending an unknown ID disconnects it).
+    supports_pip_toggle: bool,
 }
 
 #[derive(Clone)]
@@ -96,6 +98,34 @@ impl Message {
             .encode(value)
             .expect("only a size past 32 bits or running out of descriptors fails to encode");
         self
+    }
+}
+
+fn hub_has_message(hub_path: &std::path::Path, needle: &[u8]) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(hub_path) else {
+        return false;
+    };
+    let overlap = needle.len().saturating_sub(1);
+    let mut buf = vec![0u8; 1024 * 1024 + overlap];
+    let mut carry = 0;
+    loop {
+        let Ok(read) = file.read(&mut buf[carry..]) else {
+            return false;
+        };
+        if read == 0 {
+            return false;
+        }
+        let end = carry + read;
+        if buf[..end].windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        if end >= overlap {
+            buf.copy_within(end - overlap..end, 0);
+            carry = overlap;
+        } else {
+            carry = end;
+        }
     }
 }
 
@@ -159,12 +189,14 @@ impl Hub {
         // NB: Only the Hub may hold its end, or this end would not hear of it going away.
         drop(theirs);
 
+        let supports_pip_toggle = hub_has_message(&config.hub_path, b"view_toggle_picture_in_picture");
         let hub = Self(Arc::new(Shared {
             transport,
             child: Mutex::new(Some(child)),
             views: Mutex::default(),
             waiting: Mutex::new(Some(HashMap::new())),
             last_id: AtomicU64::new(0),
+            supports_pip_toggle,
         }));
         if let Err(error) = hub.start(events) {
             hub.shut_down();
@@ -199,6 +231,10 @@ impl Hub {
             .map_err(|error| anyhow!("the initial state does not decode: {error:?}"))?;
         let _ = initialized.unbounded_send((None, OmniboxEvent::Initialized(Box::new(profile)).into()));
         Ok(())
+    }
+
+    pub fn supports_pip_toggle(&self) -> bool {
+        self.0.supports_pip_toggle
     }
 
     fn next_id(&self) -> u64 {

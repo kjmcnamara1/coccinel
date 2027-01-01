@@ -328,6 +328,10 @@
     display: none;
 }
 
+.container.picture-in-picture-player .picture-in-picture-button {
+    display: none;
+}
+
 .container.picture-in-picture-player .play-pause-button {
     position: fixed;
     left: 50%;

@@ -38,7 +38,7 @@ use gpui::{Context, Window, div, px, rgb};
 
 use crate::config::CliOptions;
 use crate::contract::{LuaEvent, Mode, OpenTarget};
-use crate::hub::{Hub, HubConfig, HubEvent, HubProfile, Opening, PipEvent};
+use crate::hub::{Hub, HubConfig, HubEvent, HubProfile, MediaSessionEvent, MediaSessionState, Opening, PipEvent};
 use crate::mpris::{MprisHandle, MprisUiCommand};
 use crate::page_surface::{PageCompositor, probe_gpu};
 use keys::*;
@@ -218,6 +218,7 @@ struct Shell {
     inspector: inspector::Inspector,
     dialogs: dialogs::Dialogs,
     omnibox: omnibox::OmniboxState,
+    latest_media_session: Option<MediaSessionState>,
     pub(super) fret: fret::FretState,
 }
 
@@ -242,6 +243,7 @@ impl Shell {
             inspector: Default::default(),
             dialogs: Default::default(),
             omnibox: Default::default(),
+            latest_media_session: None,
             fret: fret::FretState::new(),
         }
     }
@@ -368,7 +370,9 @@ impl Shell {
             HubEvent::Dialogs(event) => self.handle_dialogs_event(event, window, cx),
             HubEvent::Extensions(event) => self.handle_extensions_event(event, window, cx),
             HubEvent::Interaction(event) => self.handle_interaction_event(event, window, cx),
-            HubEvent::MediaSession(_) => {}
+            HubEvent::MediaSession(MediaSessionEvent::Updated(state)) => {
+                self.latest_media_session = state.map(|s| *s);
+            }
             HubEvent::Omnibox(event) => self.handle_omnibox_event(event, window, cx),
             HubEvent::PageBridge(event) => self.handle_page_bridge_event(event, window, cx),
             HubEvent::Pip(event) => self.handle_pip_event(event, window, cx),
@@ -383,12 +387,23 @@ impl Shell {
                 owner_view,
                 video_size,
             } => {
+                let state_path = Some(
+                    self.fret
+                        .app
+                        .borrow()
+                        .config
+                        .paths()
+                        .data_dir
+                        .join("pip_state.json"),
+                );
                 let task = pip::open_pip_window(
                     self.hub.clone(),
                     self.uses_cpu_frames,
                     view,
                     owner_view,
                     video_size,
+                    state_path,
+                    self.latest_media_session.clone(),
                     window,
                     cx,
                 );
@@ -402,7 +417,7 @@ impl Shell {
             PipEvent::Close { view } => {
                 self.hub.close_view(view);
             }
-            PipEvent::Hide | PipEvent::SetVideoSize { .. } | PipEvent::ControlActivated { .. } => {}
+            PipEvent::Hide | PipEvent::SetVideoSize { .. } | PipEvent::ControlActivated { .. } | PipEvent::MouseDownHandled { .. } => {}
         }
     }
 
@@ -456,6 +471,7 @@ impl Render for Shell {
                     is_unloaded: active.is_unloaded,
                     is_muted: active.is_muted,
                     is_playing_audio: active.is_playing_audio,
+                    is_picture_in_picture: active.is_picture_in_picture,
                     is_private: self.is_private,
                     has_error: false,
                     is_asking: false,

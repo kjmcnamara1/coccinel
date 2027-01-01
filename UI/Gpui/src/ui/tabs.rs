@@ -21,7 +21,7 @@ use crate::hub::{Opening, TabsEvent};
 use crate::types::ViewId;
 pub(super) use windows::{
     TransferredTab, focus_owner_view, open_window, open_window_with_startup_tabs, open_window_with_views, route_events,
-    webapp_app_id,
+    set_owner_pip, webapp_app_id,
 };
 
 #[allow(dead_code)]
@@ -538,6 +538,14 @@ impl Shell {
     fn render_tab(&self, index: usize, pane: &Pane, cx: &Context<Self>) -> impl IntoElement {
         let is_active = index == self.active;
         let title = title_of(pane);
+        let pip_badge = pane.is_picture_in_picture.then(|| {
+            div()
+                .flex_none()
+                .px(px(3.0))
+                .text_size(px(9.0))
+                .text_color(rgb(ICON))
+                .child("PiP")
+        });
         let speaker = pane.is_playing_audio.then(|| {
             div()
                 .id(("speaker", pane.view))
@@ -609,6 +617,7 @@ impl Shell {
                     tab.child(div().flex_1().min_w_0().truncate().child(title))
                 }
             })
+            .children(pip_badge)
             .children(speaker)
             .children(close)
             .on_mouse_down(
