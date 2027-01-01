@@ -37,9 +37,12 @@ use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
 pub use messages::{
     Cursor, DialogsEvent, Download, DownloadStatus, ExtensionAction, ExtensionsEvent, HubEvent, InteractionEvent,
-    OmniboxEvent, Opening, Origin, PageBridgeEvent, PermissionRequest, PipControl, PipEvent, Request, RoutedEvent,
-    SelectItem, SelectMenu, SelectOption, SelectedFile, TRANSITION_OMNIBOX, TabsEvent, ViewEvent, interaction,
+    MediaSessionAction, MediaSessionEvent, MediaSessionPlaybackState, MediaSessionState, OmniboxEvent, Opening, Origin,
+    PageBridgeEvent, PermissionRequest, PipControl, PipEvent, Request, RoutedEvent, SelectItem, SelectMenu,
+    SelectOption, SelectedFile, TRANSITION_OMNIBOX, TabsEvent, ViewEvent, interaction,
 };
+#[cfg(test)]
+pub use messages::MediaSessionPositionState;
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
 

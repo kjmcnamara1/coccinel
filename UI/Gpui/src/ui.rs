@@ -7,6 +7,7 @@
 //! The window: modern Zen/Fret chrome, split panes for the pages underneath, modal input, and overlays.
 
 mod chrome;
+pub(crate) use chrome::encode_bgra_as_png;
 mod dialogs;
 mod extension_popup;
 mod extensions;
@@ -30,6 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::prelude::*;
 use gpui::{Context, Window, div, px, rgb};
@@ -37,6 +39,7 @@ use gpui::{Context, Window, div, px, rgb};
 use crate::config::CliOptions;
 use crate::contract::{LuaEvent, Mode, OpenTarget};
 use crate::hub::{Hub, HubConfig, HubEvent, HubProfile, Opening, PipEvent};
+use crate::mpris::{MprisHandle, MprisUiCommand};
 use crate::page_surface::{PageCompositor, probe_gpu};
 use keys::*;
 use palette::Palette;
@@ -112,11 +115,14 @@ pub fn run() -> anyhow::Result<()> {
 
     let (sender, events) = mpsc::unbounded();
     let hub = Hub::spawn(hub_config, sender)?;
+    let (mpris_ui_tx, mut mpris_ui_rx) = mpsc::unbounded();
+    let mpris = MprisHandle::start(hub.clone(), mpris_ui_tx);
 
     let failure = Rc::new(Cell::new(None));
     gpui_platform::application().run({
         let failure = failure.clone();
         let hub = hub.clone();
+        let mpris = mpris.clone();
         move |cx| {
             bind_keys(cx);
             let window = tabs::open_window_with_startup_tabs(
@@ -155,8 +161,25 @@ pub fn run() -> anyhow::Result<()> {
                 })
                 .detach();
             }
+            cx.spawn(async move |cx| {
+                while let Some(command) = mpris_ui_rx.next().await {
+                    cx.update(|cx| match command {
+                        MprisUiCommand::Raise => {
+                            let target = cx
+                                .active_window()
+                                .and_then(|window| window.downcast::<Shell>())
+                                .or_else(|| cx.windows().into_iter().find_map(|window| window.downcast::<Shell>()));
+                            if let Some(target) = target {
+                                let _ = target.update(cx, |_, window, _| window.activate_window());
+                            }
+                        }
+                        MprisUiCommand::Quit => cx.quit(),
+                    });
+                }
+            })
+            .detach();
             cx.spawn(async move |cx| match window.await {
-                Ok(()) => tabs::route_events(events, cx).await,
+                Ok(()) => tabs::route_events(events, mpris, cx).await,
                 Err(error) => {
                     failure.set(Some(error));
                     cx.update(|cx| cx.quit());
@@ -166,6 +189,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     });
 
+    mpris.shut_down();
     // The page surfaces and the window are gone by now: see the quit handler in Shell::start().
     hub.shut_down();
     failure.take().map_or(Ok(()), Err)
@@ -344,6 +368,7 @@ impl Shell {
             HubEvent::Dialogs(event) => self.handle_dialogs_event(event, window, cx),
             HubEvent::Extensions(event) => self.handle_extensions_event(event, window, cx),
             HubEvent::Interaction(event) => self.handle_interaction_event(event, window, cx),
+            HubEvent::MediaSession(_) => {}
             HubEvent::Omnibox(event) => self.handle_omnibox_event(event, window, cx),
             HubEvent::PageBridge(event) => self.handle_page_bridge_event(event, window, cx),
             HubEvent::Pip(event) => self.handle_pip_event(event, window, cx),

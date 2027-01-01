@@ -1501,6 +1501,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "zbus 6.8.0",
 ]
 
 [[package]]

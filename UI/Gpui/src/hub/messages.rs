@@ -11,6 +11,7 @@ mod dialogs;
 mod extensions;
 mod frames;
 pub mod interaction;
+mod media_session;
 mod omnibox;
 mod page_bridge;
 mod pip;
@@ -28,6 +29,9 @@ pub use dialogs::{
 };
 pub use extensions::{ExtensionAction, ExtensionsEvent};
 pub use interaction::{Cursor, InteractionEvent};
+pub use media_session::{MediaSessionAction, MediaSessionEvent, MediaSessionPlaybackState, MediaSessionState};
+#[cfg(test)]
+pub use media_session::MediaSessionPositionState;
 pub use omnibox::{Download, DownloadStatus, OmniboxEvent, TRANSITION_OMNIBOX};
 pub use page_bridge::PageBridgeEvent;
 pub use pip::{PipControl, PipEvent};
@@ -42,6 +46,7 @@ pub enum HubEvent {
     Dialogs(DialogsEvent),
     Extensions(ExtensionsEvent),
     Interaction(InteractionEvent),
+    MediaSession(MediaSessionEvent),
     Omnibox(OmniboxEvent),
     PageBridge(PageBridgeEvent),
     Pip(PipEvent),
@@ -96,6 +101,7 @@ pub(super) fn areas() -> Vec<Box<dyn Area>> {
         Box::<dialogs::Dialogs>::default(),
         Box::<extensions::Extensions>::default(),
         Box::<interaction::Interaction>::default(),
+        Box::<media_session::MediaSession>::default(),
         Box::<omnibox::Omnibox>::default(),
         Box::<page_bridge::PageBridge>::default(),
         Box::<pip::Pip>::default(),
