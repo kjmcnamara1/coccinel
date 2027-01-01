@@ -34,7 +34,7 @@ CSS::SizeWithAspectRatio natural_video_element_size(HTMLVideoElement const&);
 
 DOM::RustFFI::VideoRepresentation current_video_representation(HTMLVideoElement const&);
 
-void request_picture_in_picture(HTMLVideoElement&, GC::Ref<WebIDL::Promise>);
+void request_picture_in_picture(HTMLVideoElement&, GC::Ref<WebIDL::Promise>, bool require_user_activation = true);
 // Whether requestPictureInPicture() would enter Picture-in-Picture if it were given a user activation.
 bool can_enter_picture_in_picture(HTMLVideoElement const&);
 

@@ -37,8 +37,8 @@ use codecs::{RenderNode, UiInfo};
 use messages::{Area, Inbox};
 pub use messages::{
     Cursor, DialogsEvent, Download, DownloadStatus, ExtensionAction, ExtensionsEvent, HubEvent, InteractionEvent,
-    OmniboxEvent, Opening, Origin, PageBridgeEvent, PermissionRequest, Request, RoutedEvent, SelectItem, SelectMenu,
-    SelectOption, SelectedFile, TRANSITION_OMNIBOX, TabsEvent, ViewEvent, interaction,
+    OmniboxEvent, Opening, Origin, PageBridgeEvent, PermissionRequest, PipControl, PipEvent, Request, RoutedEvent,
+    SelectItem, SelectMenu, SelectOption, SelectedFile, TRANSITION_OMNIBOX, TabsEvent, ViewEvent, interaction,
 };
 
 include!(concat!(env!("OUT_DIR"), "/message_ids.rs"));
@@ -110,6 +110,7 @@ fn encode_ui_info(gpu: GpuInfo) -> String {
         .and_then(gpu_device::identity_of);
     let info = UiInfo {
         interface_color_scheme: codecs::PREFERRED_COLOR_SCHEME_LIGHT,
+        supports_picture_in_picture: true,
         presentation_gpu_device: gpu_device,
         presentation_render_node: gpu.render_node.map(|(major, minor)| RenderNode { major, minor }),
         presentation_drm_format_modifiers: gpu.modifiers,

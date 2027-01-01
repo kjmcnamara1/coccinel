@@ -17,6 +17,7 @@ mod omnibox;
 mod page_input;
 mod palette;
 mod pane;
+mod pip;
 mod fret;
 mod tabs;
 mod text_field;
@@ -35,7 +36,7 @@ use gpui::{Context, Window, div, px, rgb};
 
 use crate::config::CliOptions;
 use crate::contract::{LuaEvent, Mode, OpenTarget};
-use crate::hub::{Hub, HubConfig, HubEvent, HubProfile, Opening};
+use crate::hub::{Hub, HubConfig, HubEvent, HubProfile, Opening, PipEvent};
 use crate::page_surface::{PageCompositor, probe_gpu};
 use keys::*;
 use palette::Palette;
@@ -345,7 +346,38 @@ impl Shell {
             HubEvent::Interaction(event) => self.handle_interaction_event(event, window, cx),
             HubEvent::Omnibox(event) => self.handle_omnibox_event(event, window, cx),
             HubEvent::PageBridge(event) => self.handle_page_bridge_event(event, window, cx),
+            HubEvent::Pip(event) => self.handle_pip_event(event, window, cx),
             HubEvent::Disconnected => cx.quit(),
+        }
+    }
+
+    fn handle_pip_event(&mut self, event: PipEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            PipEvent::Open {
+                view,
+                owner_view,
+                video_size,
+            } => {
+                let task = pip::open_pip_window(
+                    self.hub.clone(),
+                    self.uses_cpu_frames,
+                    view,
+                    owner_view,
+                    video_size,
+                    window,
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    if let Err(error) = task.await {
+                        eprintln!("Could not open Picture-in-Picture window: {error:#}");
+                    }
+                })
+                .detach();
+            }
+            PipEvent::Close { view } => {
+                self.hub.close_view(view);
+            }
+            PipEvent::Hide | PipEvent::SetVideoSize { .. } | PipEvent::ControlActivated { .. } => {}
         }
     }
 

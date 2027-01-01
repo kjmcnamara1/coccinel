@@ -27,7 +27,7 @@ namespace Web::HTML {
 
 extern "C" {
 // Defined in Bindings/Rust/src/html/html_video_element.rs.
-void web_rust_html_video_element_request_picture_in_picture(DOM::Node*, WebIDL::Promise*);
+void web_rust_html_video_element_request_picture_in_picture(DOM::Node*, WebIDL::Promise*, bool require_user_activation);
 
 // Declared in Bindings/Rust/src/html/html_video_element.rs.
 bool web_html_video_element_has_picture_in_picture_support(HTMLVideoElement*);
@@ -70,9 +70,9 @@ DOM::RustFFI::VideoRepresentation current_video_representation(HTMLVideoElement 
     return DOM::RustFFI::rust_html_video_element_current_representation(&video);
 }
 
-void request_picture_in_picture(HTMLVideoElement& video, GC::Ref<WebIDL::Promise> promise)
+void request_picture_in_picture(HTMLVideoElement& video, GC::Ref<WebIDL::Promise> promise, bool require_user_activation)
 {
-    web_rust_html_video_element_request_picture_in_picture(&video, promise.ptr());
+    web_rust_html_video_element_request_picture_in_picture(&video, promise.ptr(), require_user_activation);
 }
 
 // NB: These are the checks of requestPictureInPicture() that come before the one for user activation.

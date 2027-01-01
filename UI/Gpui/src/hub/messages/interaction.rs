@@ -446,6 +446,10 @@ impl Hub {
         );
     }
 
+    pub fn toggle_picture_in_picture(&self, view: ViewId) {
+        self.post_to_view(hub_server::VIEW_TOGGLE_PICTURE_IN_PICTURE, view);
+    }
+
     pub fn copy_context_menu_image(&self, view: ViewId) {
         self.post_to_view(hub_server::VIEW_COPY_CONTEXT_MENU_IMAGE, view);
     }

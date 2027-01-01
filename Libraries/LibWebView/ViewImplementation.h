@@ -699,6 +699,7 @@ public:
     Optional<String> const& last_mute_extension_id() const { return m_last_mute_extension_id; }
     void toggle_page_mute_state();
     void set_page_mute_state(Web::HTML::MuteState, String const& extension_id = {});
+    void toggle_picture_in_picture();
 
     // The tab plays audio while the AudioServer has recently heard any page of it.
     void update_audibility(Badge<WebContentPage>) { update_audibility(); }

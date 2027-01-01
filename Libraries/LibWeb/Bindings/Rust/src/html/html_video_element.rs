@@ -85,11 +85,11 @@ pub(crate) fn request_picture_in_picture(
     cx: &BrandedCallContext<'_>,
     promise: StoredPromise,
 ) -> WebIdlResult<()> {
-    run_request_picture_in_picture_steps(cx.vm(), this, promise);
+    run_request_picture_in_picture_steps(cx.vm(), this, promise, true);
     Ok(())
 }
 
-/// Requests Picture-in-Picture for the page's own controls.
+/// Requests Picture-in-Picture for the page's own controls or a browser-chrome command.
 ///
 /// # Safety
 ///
@@ -98,14 +98,25 @@ pub(crate) fn request_picture_in_picture(
 pub unsafe extern "C" fn web_rust_html_video_element_request_picture_in_picture(
     video: &NodeCell,
     promise: *mut c_void,
+    require_user_activation: bool,
 ) {
     // SAFETY: Guaranteed by the caller.
     let promise = StoredPromise::from(unsafe { promise_from_abi(promise) });
-    run_request_picture_in_picture_steps(Vm::of_this_thread(), &DomNode::from(video), promise);
+    run_request_picture_in_picture_steps(
+        Vm::of_this_thread(),
+        &DomNode::from(video),
+        promise,
+        require_user_activation,
+    );
 }
 
 /// https://w3c.github.io/picture-in-picture/#request-picture-in-picture
-fn run_request_picture_in_picture_steps(vm: &Vm, this: &DomNode, promise: StoredPromise) {
+fn run_request_picture_in_picture_steps(
+    vm: &Vm,
+    this: &DomNode,
+    promise: StoredPromise,
+    require_user_activation: bool,
+) {
     let reject = |name, message| promise.reject_with_exception(vm, Exception::dom(name, message));
 
     // 1. If Picture-in-Picture support is false, return a promise rejected with NotSupportedError DOMException.
@@ -151,7 +162,7 @@ fn run_request_picture_in_picture_steps(vm: &Vm, this: &DomNode, promise: Stored
     // 7. If doc's Picture-in-Picture element is null:
     let picture_in_picture_element =
         dom_bindings::picture_in_picture_element_of_document(this.on_main_thread(), this.cell());
-    if picture_in_picture_element.is_none() {
+    if require_user_activation && picture_in_picture_element.is_none() {
         let global_object = realm_of_node_document(this.cell()).global_object();
         let window = window_from_global_object(global_object).expect("a document of a page has a Window");
 

@@ -14,6 +14,7 @@ use crate::hub::{ExtensionsEvent, Hub, HubEvent, Opening, RoutedEvent};
 use crate::types::{ViewId, ViewState};
 use crate::ui::Shell;
 use crate::ui::extension_popup::ExtensionPopupWindow;
+use crate::ui::pip::PipWindow;
 
 /// Derives a compositor `app_id` from a webapp URL so window managers can match each webapp window.
 pub(in crate::ui) fn webapp_app_id(url: &str) -> String {
@@ -170,6 +171,18 @@ fn route(view: Option<ViewId>, event: HubEvent, cx: &mut App) {
             let _ = popup.update(cx, |popup, window, cx| popup.handle_hub_event(event, window, cx));
             return;
         }
+        let pips: Vec<WindowHandle<PipWindow>> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast())
+            .collect();
+        if let Some(pip) = pips
+            .into_iter()
+            .find(|pip| pip.read(cx).is_ok_and(|pip| pip.view == view))
+        {
+            let _ = pip.update(cx, |pip, window, cx| pip.handle_hub_event(event, window, cx));
+            return;
+        }
     }
     let shells: Vec<WindowHandle<Shell>> = cx
         .windows()
@@ -194,6 +207,25 @@ fn route(view: Option<ViewId>, event: HubEvent, cx: &mut App) {
         .or_else(|| shells.first().copied());
     if let Some(target) = target {
         let _ = target.update(cx, |shell, window, cx| shell.handle_hub_event(event, window, cx));
+    }
+}
+
+/// Focuses the browser window and tab that owns `owner_view`.
+pub(in crate::ui) fn focus_owner_view(owner_view: ViewId, cx: &mut App) {
+    let shells: Vec<WindowHandle<Shell>> = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast())
+        .collect();
+    for shell in shells {
+        let index = shell.read(cx).ok().and_then(|shell| shell.pane_of(owner_view));
+        if let Some(index) = index {
+            let _ = shell.update(cx, |shell, window, cx| {
+                shell.select_tab(index, window, cx);
+                window.activate_window();
+            });
+            return;
+        }
     }
 }
 

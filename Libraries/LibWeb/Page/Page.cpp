@@ -1935,6 +1935,44 @@ void Page::toggle_media_picture_in_picture_state()
     HTML::request_picture_in_picture(*video_element, promise);
 }
 
+void Page::toggle_picture_in_picture()
+{
+    if (auto open_window = picture_in_picture_controller().open_window()) {
+        auto& document = open_window->video().document();
+        if (document.picture_in_picture_element())
+            picture_in_picture_controller().enqueue_exit(document, nullptr);
+        else
+            picture_in_picture_controller().enqueue_close_window(*open_window);
+        return;
+    }
+
+    if (picture_in_picture_controller().is_waiting_for_window_to_open() || !picture_in_picture_controller().has_picture_in_picture_support())
+        return;
+
+    GC::Ptr<HTML::HTMLVideoElement> target_video;
+    bool target_is_playing = false;
+    for_each_media_element([&](auto& media_element) {
+        auto* video_element = as_if<HTML::HTMLVideoElement>(media_element);
+        if (!video_element || !video_element->document().is_fully_active() || !HTML::can_enter_picture_in_picture(*video_element))
+            return;
+        auto is_playing = HTML::is_media_potentially_playing(*video_element);
+        if (!target_video || (is_playing && !target_is_playing)) {
+            target_video = video_element;
+            target_is_playing = is_playing;
+        }
+    });
+    if (!target_video)
+        return;
+
+    auto& document = target_video->document();
+    // AD-HOC: An execution context is required for Promise creation hooks.
+    HTML::TemporaryExecutionContext execution_context { document.relevant_settings_object() };
+
+    auto promise = WebIDL::create_promise_for(document.relevant_settings_object());
+    WebIDL::mark_promise_as_handled(promise);
+    HTML::request_picture_in_picture(*target_video, promise, false);
+}
+
 void Page::toggle_media_controls_state()
 {
     auto media_element = media_context_menu_element();

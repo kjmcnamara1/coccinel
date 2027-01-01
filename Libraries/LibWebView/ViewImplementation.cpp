@@ -4641,6 +4641,18 @@ void ViewImplementation::toggle_page_mute_state()
     set_page_mute_state(Web::HTML::invert_mute_state(m_mute_state));
 }
 
+void ViewImplementation::toggle_picture_in_picture()
+{
+    if (!Application::the().supports_picture_in_picture())
+        return;
+    // shortcut: uses the focused navigable's host, so toggling does not find a PiP window opened by another unfocused cross-origin iframe.
+    auto& host = focused_navigable_host();
+    if (!host.is_open())
+        return;
+    host.give_user_activation();
+    host.async_toggle_picture_in_picture();
+}
+
 void ViewImplementation::set_page_mute_state(Web::HTML::MuteState mute_state, String const& extension_id)
 {
     if (m_mute_state != mute_state)

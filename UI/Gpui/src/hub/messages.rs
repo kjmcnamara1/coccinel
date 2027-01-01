@@ -13,6 +13,7 @@ mod frames;
 pub mod interaction;
 mod omnibox;
 mod page_bridge;
+mod pip;
 mod tabs;
 mod view;
 
@@ -29,6 +30,7 @@ pub use extensions::{ExtensionAction, ExtensionsEvent};
 pub use interaction::{Cursor, InteractionEvent};
 pub use omnibox::{Download, DownloadStatus, OmniboxEvent, TRANSITION_OMNIBOX};
 pub use page_bridge::PageBridgeEvent;
+pub use pip::{PipControl, PipEvent};
 pub use tabs::{Opening, TabsEvent};
 pub use view::ViewEvent;
 
@@ -42,6 +44,7 @@ pub enum HubEvent {
     Interaction(InteractionEvent),
     Omnibox(OmniboxEvent),
     PageBridge(PageBridgeEvent),
+    Pip(PipEvent),
     /// The Hub is gone, and nothing follows.
     Disconnected,
 }
@@ -95,5 +98,6 @@ pub(super) fn areas() -> Vec<Box<dyn Area>> {
         Box::<interaction::Interaction>::default(),
         Box::<omnibox::Omnibox>::default(),
         Box::<page_bridge::PageBridge>::default(),
+        Box::<pip::Pip>::default(),
     ]
 }

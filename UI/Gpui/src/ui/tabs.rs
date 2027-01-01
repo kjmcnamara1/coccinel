@@ -20,7 +20,8 @@ use super::{BLANK_PAGE, Shell};
 use crate::hub::{Opening, TabsEvent};
 use crate::types::ViewId;
 pub(super) use windows::{
-    TransferredTab, open_window, open_window_with_startup_tabs, open_window_with_views, route_events, webapp_app_id,
+    TransferredTab, focus_owner_view, open_window, open_window_with_startup_tabs, open_window_with_views, route_events,
+    webapp_app_id,
 };
 
 #[allow(dead_code)]

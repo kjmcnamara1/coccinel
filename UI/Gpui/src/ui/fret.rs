@@ -4039,11 +4039,7 @@ impl Shell {
                 self.toggle_muted(window, cx);
             }
             BrowserCommand::PipToggle => {
-                self.push_status_message(
-                    MessageLevel::Info,
-                    "pip",
-                    "Picture-in-picture is not exposed by Hub IPC",
-                );
+                self.with_active_view(crate::hub::Hub::toggle_picture_in_picture);
             }
             BrowserCommand::Lua { code } => {
                 let res = self.fret.app.borrow_mut().lua.eval_chunk("command", &code);
