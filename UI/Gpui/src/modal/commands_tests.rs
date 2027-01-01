@@ -1477,10 +1477,11 @@ fn download_open_cancel_clear() {
 #[test]
 fn builtin_pages_open_in_target() {
     type Build = fn(OpenTarget) -> BrowserCommand;
-    let cases: [(&str, Build); 3] = [
+    let cases: [(&str, Build); 4] = [
         ("downloads", |target| BrowserCommand::Downloads { target }),
         ("settings", |target| BrowserCommand::Settings { target }),
         ("messages", |target| BrowserCommand::Messages { target }),
+        ("version", |target| BrowserCommand::Version { target }),
     ];
     for (name, build) in cases {
         assert_eq!(parse_one(name), build(OpenTarget::Current), "{name}");
@@ -2336,6 +2337,7 @@ fn registry_lists_the_fret_command_set() {
         "history",
         "settings",
         "messages",
+        "version",
         "clear-messages",
         "map",
         "help",

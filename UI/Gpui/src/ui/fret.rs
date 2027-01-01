@@ -3747,6 +3747,9 @@ impl Shell {
             BrowserCommand::Messages { target } => {
                 self.open_builtin_page(BuiltinView::Messages, None, target, window, cx)
             }
+            BrowserCommand::Version { target } => {
+                self.open_builtin_page(BuiltinView::Version, None, target, window, cx)
+            }
             BrowserCommand::ClearMessages => {
                 self.fret.app.borrow_mut().messages.clear();
                 self.fret.status_message = None;

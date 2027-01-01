@@ -346,6 +346,9 @@ pub enum BrowserCommand {
     Messages {
         target: OpenTarget,
     },
+    Version {
+        target: OpenTarget,
+    },
     ClearMessages,
     Map {
         mode: Option<Mode>,
@@ -1634,6 +1637,12 @@ impl CommandRegistry {
                     target: open_target_from_flags(&flags),
                 }
             }
+            "version" => {
+                let flags = parse_flags(args)?;
+                BrowserCommand::Version {
+                    target: open_target_from_flags(&flags),
+                }
+            }
             "clear-messages" => BrowserCommand::ClearMessages,
             "map" => {
                 let flags = parse_flags(args)?;
@@ -2266,6 +2275,12 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
             "messages",
             "Open message log",
             ":messages [-t|-w]",
+            &["-t", "-b", "-w", "-p"],
+        ),
+        CommandMeta::builtin(
+            "version",
+            "Open version page",
+            ":version [-t|-w]",
             &["-t", "-b", "-w", "-p"],
         ),
         CommandMeta::builtin("clear-messages", "Clear message log", ":clear-messages", &[]),
