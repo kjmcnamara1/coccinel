@@ -1,5 +1,9 @@
 # TODO
 
+## Picture in Picture
+
+## Organize/Bookmark Management
+
 ## Status Bar
 
 - [ ] Back/Forward indicators/buttons
@@ -21,7 +25,11 @@
 
 ### Linux
 
+- [ ] X11/Wayland
 - [ ] AUR
+- [ ] AppImage
+- [ ] .deb
+- [ ] .rpm
 
 ### MacOS
 
