@@ -100,6 +100,8 @@ fn default_normal_bindings_match_fret() {
         ("yy", "yank"),
         ("yt", "yank title"),
         ("yd", "yank domain"),
+        ("p", "paste-open"),
+        ("P", "paste-open -t"),
         ("+", "zoom-in"),
         ("-", "zoom-out"),
         ("sv", "vsplit"),

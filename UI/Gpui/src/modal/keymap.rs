@@ -467,8 +467,8 @@ impl Keymap {
         self.def(Mode::Normal, "yd", "yank domain", "Yank domain");
         self.def(Mode::Normal, "ym", "yank markdown", "Yank markdown link");
         self.def(Mode::Normal, "ys", "yank selection", "Yank selection");
-        self.def(Mode::Normal, "pp", "paste-open", "Open URL from clipboard");
-        self.def(Mode::Normal, "pP", "paste-open -t", "Open clipboard URL in new tab");
+        self.def(Mode::Normal, "p", "paste-open", "Open URL from clipboard");
+        self.def(Mode::Normal, "P", "paste-open -t", "Open clipboard URL in new tab");
 
         // Normal: zoom
         self.def(Mode::Normal, "+", "zoom-in", "Zoom in");
