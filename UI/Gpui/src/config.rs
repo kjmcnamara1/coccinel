@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Configuration (`autoconfig.toml`, `config.toml`), themes, quickmarks, bookmarks, sessions, watcher, and CLI.
+//! Configuration (`autoconfig.toml`, `config.toml`), themes, bookmarks, sessions, watcher, and CLI.
 
 #![allow(dead_code)]
 
@@ -33,9 +33,9 @@ use crate::contract::{
 };
 
 #[allow(unused_imports)]
-pub use cli::{CliOptions, USAGE};
+pub use cli::{CliOptions, LADYBIRD_HELP_FALLBACK, USAGE, format_ladybird_help};
 #[allow(unused_imports)]
-pub use marks::{PlainBookmarks, Quickmarks};
+pub use marks::PlainBookmarks;
 #[allow(unused_imports)]
 pub use schema::{
     SettingMeta, SettingType, all_settings, default_values, lua_types_definitions, parse_color, parse_setting_value,
@@ -1691,30 +1691,9 @@ hint_match_fg = "accent"
     }
 
     #[test]
-    fn quickmarks_and_bookmarks_with_prev_backup() {
+    fn bookmarks_with_prev_backup() {
         let temp = TempDir::new("marks");
         let paths = temp.paths();
-
-        let mut qm = Quickmarks::load(&paths.quickmarks_file).unwrap();
-        qm.add("gh", "https://github.com").unwrap();
-        qm.add("my docs", "https://doc.rust-lang.org").unwrap();
-        assert_eq!(qm.get("gh"), Some("https://github.com"));
-        assert_eq!(qm.get("my docs"), Some("https://doc.rust-lang.org"));
-
-        qm.replace(vec![("arch".to_owned(), "https://archlinux.org".to_owned())])
-            .unwrap();
-        assert!(qm.backup_path().exists());
-        let backup = fs::read_to_string(qm.backup_path()).unwrap();
-        assert!(backup.contains("gh https://github.com"));
-        assert!(backup.contains("my docs https://doc.rust-lang.org"));
-
-        let qm_reloaded = Quickmarks::load(&paths.quickmarks_file).unwrap();
-        assert_eq!(qm_reloaded.len(), 1);
-        assert_eq!(qm_reloaded.get("arch"), Some("https://archlinux.org"));
-
-        let mut qm_reloaded = qm_reloaded;
-        assert!(qm_reloaded.delete("arch").unwrap());
-        assert!(qm_reloaded.is_empty());
 
         let mut bm = PlainBookmarks::load(&paths.bookmarks_urls_file).unwrap();
         bm.add("https://example.com", "Example Site").unwrap();
@@ -1758,8 +1737,10 @@ hint_match_fg = "accent"
                         url: "https://example.com".to_owned(),
                         title: "Example".to_owned(),
                         pinned: true,
+                        muted: true,
                         active: false,
                         workspace_id: 1,
+                        group_id: Some(3),
                         scroll_y: 120.5,
                         view_id: 10,
                         private: false,
@@ -1769,8 +1750,10 @@ hint_match_fg = "accent"
                         url: "https://docs.rs".to_owned(),
                         title: "Docs".to_owned(),
                         pinned: false,
+                        muted: false,
                         active: true,
                         workspace_id: 2,
+                        group_id: None,
                         scroll_y: 0.0,
                         view_id: 11,
                         private: false,
@@ -1780,8 +1763,10 @@ hint_match_fg = "accent"
                         url: "https://secret.test".to_owned(),
                         title: "Private".to_owned(),
                         pinned: false,
+                        muted: false,
                         active: false,
                         workspace_id: 2,
+                        group_id: None,
                         scroll_y: 0.0,
                         view_id: 12,
                         private: true,
@@ -1802,6 +1787,13 @@ hint_match_fg = "accent"
                         accent: 0x9ece_6aff,
                     },
                 ],
+                groups: vec![crate::contract::TabGroupInfo {
+                    id: 3,
+                    name: "Reading".to_owned(),
+                    icon: None,
+                    accent: 0x7aa2_f7ff,
+                    collapsed: false,
+                }],
                 split_layout: Some(SplitNode::Split {
                     direction: SplitDirection::Horizontal,
                     ratio: 0.5,

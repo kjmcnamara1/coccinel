@@ -161,10 +161,8 @@ fn command_entry_keys_set_the_prefix_and_enter_command_mode() {
         ("o", ":open "),
         ("O", ":open -t "),
         ("T", ":tab-select "),
-        ("b", ":quickmark-load "),
-        ("B", ":quickmark-load -t "),
-        ("gb", ":bookmark-load "),
-        ("gB", ":bookmark-load -t "),
+        ("b", ":bookmark-load "),
+        ("B", ":bookmark-load -t "),
     ] {
         let mut engine = ModalEngine::new();
         let outcomes = type_seq(&mut engine, spec, &cfg);

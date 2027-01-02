@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{FaviconBitmap, SplitNode, WorkspaceInfo};
+use crate::contract::{FaviconBitmap, SplitNode, TabGroupInfo, WorkspaceInfo};
 
 use super::toml_io::{write_atomic, write_atomic_bytes};
 
@@ -29,9 +29,13 @@ pub struct SessionTab {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
     pub active: bool,
     #[serde(default)]
     pub workspace_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u64>,
     #[serde(default)]
     pub scroll_y: f32,
     #[serde(default)]
@@ -53,6 +57,8 @@ pub struct SessionWindow {
     pub tabs: Vec<SessionTab>,
     #[serde(default)]
     pub workspaces: Vec<WorkspaceInfo>,
+    #[serde(default)]
+    pub groups: Vec<TabGroupInfo>,
     #[serde(default)]
     pub split_layout: Option<SplitNode>,
 }
@@ -109,6 +115,7 @@ impl Session {
                     private: false,
                     tabs,
                     workspaces: window.workspaces.clone(),
+                    groups: window.groups.clone(),
                     split_layout,
                 }
             })

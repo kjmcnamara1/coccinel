@@ -41,7 +41,6 @@ fn from_dirs_places_config_files_in_config_dir_and_state_in_data_dir() {
     assert_eq!(paths.plugins_toml, Path::new("/c/plugins.toml"));
     assert_eq!(paths.pack_lock_json, Path::new("/d/fret-pack-lock.json"));
     assert_eq!(paths.themes_dir, Path::new("/c/themes"));
-    assert_eq!(paths.quickmarks_file, Path::new("/c/quickmarks"));
     assert_eq!(paths.bookmarks_urls_file, Path::new("/c/bookmarks/urls"));
     assert_eq!(paths.sessions_dir, Path::new("/d/sessions"));
     assert_eq!(paths.stores_dir, Path::new("/d/stores"));
@@ -157,7 +156,7 @@ fn ensure_dirs_creates_every_directory_and_is_idempotent() {
 #[test]
 fn format_paths_lists_every_path_on_its_own_line() {
     let text = ConfigPaths::from_dirs("/c".into(), "/d".into()).format_paths();
-    assert_eq!(text.lines().count(), 13);
+    assert_eq!(text.lines().count(), 12);
     for line in [
         "config_dir: /c",
         "data_dir: /d",
@@ -165,7 +164,6 @@ fn format_paths_lists_every_path_on_its_own_line() {
         "config.toml: /c/config.toml",
         "config.lua: /c/config.lua",
         "themes_dir: /c/themes",
-        "quickmarks: /c/quickmarks",
         "bookmarks: /c/bookmarks/urls",
         "sessions_dir: /d/sessions",
     ] {

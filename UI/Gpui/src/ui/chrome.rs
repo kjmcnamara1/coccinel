@@ -53,8 +53,8 @@ pub use hints_overlay::split_hint_label;
 pub use overlay::{CommandOverlayState, highlight_match_spans};
 pub use plugin_ui::select_shortcut_badge;
 pub use sidebar::{
-    SIDEBAR_EXPANDED_THRESHOLD, SIDEBAR_RAIL_THRESHOLD, extract_host, filter_workspace_tabs, format_tab_title,
-    should_show_tabs,
+    SIDEBAR_EXPANDED_THRESHOLD, SIDEBAR_RAIL_THRESHOLD, SIDEBAR_RAIL_WIDTH, effective_sidebar_target_width,
+    extract_host, filter_workspace_tabs, format_tab_title, should_show_tabs,
 };
 pub use splits::{
     DividerRect, FocusDir, LayoutRect, all_views, close_pane, compute_layout, contains_view, focus_direction,
@@ -65,7 +65,7 @@ pub use statusbar::{
     format_unix_timestamp, local_utc_offset_secs, mode_pill_label, resolve_statusbar_widgets, should_show_statusbar,
 };
 pub use tab_bar_focus::{
-    TabBarFocusSnapshot, TabBarFocusState, TabBarItem, half_page_step, is_pointer_in_tab_bar_zone,
+    TabBarFocusSnapshot, TabBarFocusState, TabBarItem, block_move_anchor, half_page_step, is_pointer_in_tab_bar_zone,
     is_pointer_near_tab_edge, move_cursor_index, selected_range,
 };
 
@@ -96,7 +96,9 @@ pub struct ChromeConfig {
     pub hints_padding: (f32, f32, f32, f32),
     pub statusbar_padding: (f32, f32, f32, f32),
     pub sidebar_width: f32,
+    pub sidebar_width_override: Option<f32>,
     pub sidebar_collapsed: bool,
+    pub tabs_widgets: Vec<String>,
     pub tab_show_edge_px: f32,
     pub tab_island: bool,
     pub tab_bar_revealed: bool,
@@ -106,6 +108,8 @@ pub struct ChromeConfig {
     pub is_switching_tabs: bool,
     pub split_gap: f32,
     pub statusbar_position: StatusbarPosition,
+    pub statusbar_progress_height: f32,
+    pub statusbar_hide_inactive_nav: bool,
     pub statusbar_show: StatusbarShow,
     pub statusbar_widgets: Vec<String>,
     pub overlay_position: OverlayPosition,
@@ -137,7 +141,15 @@ impl Default for ChromeConfig {
             hints_padding: (1.0, 3.0, 1.0, 3.0),
             statusbar_padding: (2.0, 6.0, 2.0, 6.0),
             sidebar_width: 220.0,
+            sidebar_width_override: None,
             sidebar_collapsed: false,
+            tabs_widgets: vec![
+                "pinned".to_owned(),
+                "tabs".to_owned(),
+                "new_tab".to_owned(),
+                "collapse".to_owned(),
+                "workspaces".to_owned(),
+            ],
             tab_show_edge_px: 12.0,
             tab_island: false,
             tab_bar_revealed: false,
@@ -147,19 +159,19 @@ impl Default for ChromeConfig {
             is_switching_tabs: false,
             split_gap: 6.0,
             statusbar_position: StatusbarPosition::Bottom,
+            statusbar_progress_height: 2.0,
+            statusbar_hide_inactive_nav: false,
             statusbar_show: StatusbarShow::Always,
             statusbar_widgets: vec![
+                "mode".to_owned(),
+                "url".to_owned(),
                 "keypress".to_owned(),
-                "downloads".to_owned(),
-                "blocked".to_owned(),
-                "media".to_owned(),
-                "zoom".to_owned(),
                 "search_match".to_owned(),
                 "history".to_owned(),
-                "scroll".to_owned(),
-                "tabs".to_owned(),
-                "progress".to_owned(),
-                "clock".to_owned(),
+                "refresh".to_owned(),
+                "block".to_owned(),
+                "extensions".to_owned(),
+                "close".to_owned(),
             ],
             overlay_position: OverlayPosition::Floating,
             overlay_width: 600.0,
@@ -199,6 +211,7 @@ pub struct ChromeModel {
     pub tab_bar_focus: Option<TabBarFocusSnapshot>,
     pub tab_bar_focus_handle: Option<FocusHandle>,
     pub tab_bar_scroll: Option<ScrollHandle>,
+    pub workspace_bar_scroll: Option<ScrollHandle>,
     pub favicon_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub preview_cache: BTreeMap<ViewId, Arc<RenderImage>>,
     pub location_field: Option<Entity<TextField>>,
@@ -277,6 +290,7 @@ pub enum ChromeAction {
     Reload,
     EditLocation,
     ToggleAdblock,
+    CloseWindow,
     ToggleDarkMode,
     ResetZoom,
     ToggleSidebarCollapsed,
@@ -314,6 +328,7 @@ pub enum ChromeAction {
     SetTabGroupColor(u64),
     UngroupTabGroup(u64),
     OpenTabMenu { view: ViewId, position: Point<Pixels> },
+    OpenTabBarMenu { position: Point<Pixels> },
     OpenGroupMenu { group_id: u64, position: Point<Pixels> },
     OpenWorkspaceMenu { workspace_id: u64, position: Point<Pixels> },
     CloseContextMenu,
@@ -423,6 +438,9 @@ pub fn render_chrome_shell_with_state<S: 'static>(
     );
 
     let is_split = splits::leaf_count(&model.split_root) > 1;
+    let round_content =
+        !is_split && !model.config.compact && !model.config.is_fullscreen && !model.config.is_app_mode;
+    let pane_radius = theme.overlay_radius.max(8.0);
     let page_frame = div()
         .relative()
         .flex()
@@ -430,12 +448,30 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        // No background or rounding: the page surface lies under this window and shows through here.
-        .when(inset > 0.0 && !is_split, |el| {
-            // No shadow either: it would darken the clear page area.
-            el.border_1().border_color(color(theme.frame_border))
-        })
-        .child(split_area);
+        .child(split_area)
+        // No background on page_frame itself: the page surface lies under this window and shows through here.
+        .when(round_content, |el| {
+            // Mask the square corners of the page subsurface underneath, matching split panes.
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(-pane_radius))
+                    .left(px(-pane_radius))
+                    .right(px(-pane_radius))
+                    .bottom(px(-pane_radius))
+                    .rounded(px(pane_radius * 2.0))
+                    .border(px(pane_radius))
+                    .border_color(color(theme.tab_bar_bg)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(pane_radius))
+                    .border_1()
+                    .border_color(color(theme.frame_border)),
+            )
+        });
 
     let left_panels: Vec<AnyElement> = model
         .panels
@@ -597,6 +633,9 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         statusbar::render_statusbar(
             model.mode,
             model.is_private,
+            model.adblock_enabled,
+            model.config.statusbar_progress_height,
+            model.config.statusbar_hide_inactive_nav,
             StatusbarPosition::Top,
             &model.config.statusbar_widgets,
             model.config.statusbar_padding,
@@ -615,6 +654,9 @@ pub fn render_chrome_shell_with_state<S: 'static>(
         statusbar::render_statusbar(
             model.mode,
             model.is_private,
+            model.adblock_enabled,
+            model.config.statusbar_progress_height,
+            model.config.statusbar_hide_inactive_nav,
             StatusbarPosition::Bottom,
             &model.config.statusbar_widgets,
             model.config.statusbar_padding,

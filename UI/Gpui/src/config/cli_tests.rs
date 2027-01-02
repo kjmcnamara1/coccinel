@@ -215,3 +215,47 @@ fn without_basedir_config_paths_end_in_fret() {
     assert!(paths.config_dir.ends_with("fret"));
     assert!(paths.data_dir.ends_with("fret"));
 }
+
+#[test]
+fn hub_candidates_check_exe_relative_build_path_and_standard_locations() {
+    let candidates = hub_candidates(
+        Some(std::path::Path::new("/home/u/.local/bin")),
+        Some(std::path::Path::new("/src/Build/release")),
+        Some(std::ffi::OsStr::new("/opt/bin")),
+        Some(std::path::Path::new("/home/u")),
+    );
+    assert_eq!(candidates[0], PathBuf::from("/home/u/.local/libexec/ladybird-hub"));
+    assert_eq!(candidates[1], PathBuf::from("/home/u/.local/bin/ladybird-hub"));
+    assert_eq!(candidates[2], PathBuf::from("/src/Build/release/libexec/ladybird-hub"));
+    assert_eq!(candidates[3], PathBuf::from("/opt/bin/ladybird-hub"));
+    assert!(candidates.contains(&PathBuf::from("/usr/libexec/ladybird-hub")));
+}
+
+#[test]
+fn format_ladybird_help_strips_banner_ansi_and_internal_ui_flags() {
+    let raw = "\
+Usage:
+\t\x1b[1m/path/ladybird-hub\x1b[0m [url...]
+
+Description:
+The Ladybird web browser :^)
+
+Options:
+\t\x1b[1m--help\x1b[0m\tDisplay help message and exit
+\t\x1b[1m--version\x1b[0m\tPrint version
+\t\x1b[1m--private\x1b[0m\tMake the window private
+\t\x1b[1m--ui-pid\x1b[0m pid\tInternal PID
+
+Arguments:
+\turl\tURLs to open
+";
+    let formatted = format_ladybird_help(raw);
+    assert!(formatted.starts_with("Ladybird options"));
+    assert!(formatted.contains("--private"));
+    assert!(formatted.contains("Make the window private"));
+    assert!(!formatted.contains("The Ladybird web browser"));
+    assert!(!formatted.contains("--help"));
+    assert!(!formatted.contains("--version"));
+    assert!(!formatted.contains("--ui-pid"));
+    assert!(!formatted.contains("\x1b["));
+}

@@ -239,6 +239,32 @@ pub fn move_cursor_index(current: usize, delta: isize, len: usize, wrap: bool) -
     }
 }
 
+/// Computes the anchor index in `visible` and whether to insert after it when shifting
+/// a selected range `[first_pos..=last_pos]` by `delta` visible slots as a single block.
+pub fn block_move_anchor(
+    visible_len: usize,
+    first_pos: usize,
+    last_pos: usize,
+    delta: isize,
+) -> Option<(usize, bool)> {
+    if visible_len == 0 || delta == 0 || first_pos > last_pos || last_pos >= visible_len {
+        return None;
+    }
+    if delta > 0 {
+        let target_end = (last_pos as isize + delta).min((visible_len - 1) as isize) as usize;
+        if target_end == last_pos {
+            return None;
+        }
+        Some((target_end, true))
+    } else {
+        let target_start = (first_pos as isize + delta).max(0) as usize;
+        if target_start == first_pos {
+            return None;
+        }
+        Some((target_start, false))
+    }
+}
+
 /// Half-page jump size for `Ctrl-d` / `Ctrl-u` in the tab bar.
 pub fn half_page_step(visible_count: usize) -> usize {
     (visible_count / 2).max(1)
@@ -467,5 +493,17 @@ mod tests {
             36.0,
             24.0
         ));
+    }
+
+    #[test]
+    fn block_move_anchor_shifts_and_clamps_range() {
+        assert_eq!(block_move_anchor(5, 1, 2, 1), Some((3, true)));
+        assert_eq!(block_move_anchor(5, 1, 2, 2), Some((4, true)));
+        assert_eq!(block_move_anchor(5, 1, 2, 10), Some((4, true)));
+        assert_eq!(block_move_anchor(5, 3, 4, 1), None);
+        assert_eq!(block_move_anchor(5, 1, 2, -1), Some((0, false)));
+        assert_eq!(block_move_anchor(5, 1, 2, -10), Some((0, false)));
+        assert_eq!(block_move_anchor(5, 0, 1, -1), None);
+        assert_eq!(block_move_anchor(5, 1, 2, 0), None);
     }
 }

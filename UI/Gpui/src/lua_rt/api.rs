@@ -281,17 +281,6 @@ fn parse_bookmark_items(table: &Table) -> mlua::Result<Vec<(String, String)>> {
     Ok(items)
 }
 
-fn parse_quickmark_items(table: &Table) -> mlua::Result<Vec<(String, String)>> {
-    let mut items = Vec::new();
-    for entry in table.sequence_values::<Table>() {
-        let row = entry?;
-        let name: String = row.raw_get("name")?;
-        let url: String = row.raw_get("url")?;
-        items.push((name, url));
-    }
-    Ok(items)
-}
-
 /// Builds the full `fret` table scoped to `plugin` (`None` for root `config.lua`).
 pub fn build_fret_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Option<String>) -> mlua::Result<Table> {
     let fret = lua.create_table()?;
@@ -857,7 +846,7 @@ pub fn build_fret_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Opti
         )?;
     }
 
-    // History, bookmarks, quickmarks, fileselect
+    // History, bookmarks, fileselect
     {
         let st = Rc::clone(&state);
         let plug = plugin.clone();
@@ -906,28 +895,6 @@ pub fn build_fret_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Opti
         let st = Rc::clone(&state);
         let plug = plugin.clone();
         fret.raw_set(
-            "quickmarks",
-            lua.create_function(move |lua, func: Function| {
-                let mut st_ref = st.borrow_mut();
-                st_ref.check_permission(&plug, PermissionKind::History)?;
-                let request_id = st_ref.alloc_id();
-                let key = lua.create_registry_value(func)?;
-                st_ref.quickmarks_callbacks.insert(
-                    request_id,
-                    CallbackEntry {
-                        callback: key,
-                        plugin: plug.clone(),
-                    },
-                );
-                st_ref.push_action(LuaAction::QueryQuickmarks { request_id });
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let st = Rc::clone(&state);
-        let plug = plugin.clone();
-        fret.raw_set(
             "set_bookmarks",
             lua.create_function(move |lua, (items_tbl, func): (Table, Option<Function>)| {
                 let items = parse_bookmark_items(&items_tbl)?;
@@ -948,34 +915,6 @@ pub fn build_fret_table(lua: &Lua, state: Rc<RefCell<SharedState>>, plugin: Opti
                     None
                 };
                 st_ref.push_action(LuaAction::SetBookmarks { request_id, items });
-                Ok(())
-            })?,
-        )?;
-    }
-    {
-        let st = Rc::clone(&state);
-        let plug = plugin.clone();
-        fret.raw_set(
-            "set_quickmarks",
-            lua.create_function(move |lua, (items_tbl, func): (Table, Option<Function>)| {
-                let items = parse_quickmark_items(&items_tbl)?;
-                let mut st_ref = st.borrow_mut();
-                st_ref.check_permission(&plug, PermissionKind::Marks)?;
-                let request_id = if let Some(f) = func {
-                    let id = st_ref.alloc_id();
-                    let key = lua.create_registry_value(f)?;
-                    st_ref.set_marks_callbacks.insert(
-                        id,
-                        CallbackEntry {
-                            callback: key,
-                            plugin: plug.clone(),
-                        },
-                    );
-                    Some(id)
-                } else {
-                    None
-                };
-                st_ref.push_action(LuaAction::SetQuickmarks { request_id, items });
                 Ok(())
             })?,
         )?;

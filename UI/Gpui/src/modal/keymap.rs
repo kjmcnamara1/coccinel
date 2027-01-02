@@ -406,7 +406,8 @@ impl Keymap {
         // Normal: tabs
         self.def(Mode::Normal, "d", "tab-close", "Close current tab");
         self.def(Mode::Normal, "<Ctrl-w>", "tab-close", "Close current tab");
-        self.def(Mode::Normal, "u", "tab-undo", "Undo close tab");
+        self.def(Mode::Normal, "D", "tab-undo", "Undo close tab");
+        self.def(Mode::Normal, "u", "tab-unload", "Unload current tab");
         self.def(Mode::Normal, "U", "tab-undo -w", "Undo close window");
         self.def(Mode::Normal, "J", "tab-next", "Next tab");
         self.def(Mode::Normal, "K", "tab-prev", "Previous tab");
@@ -444,20 +445,12 @@ impl Keymap {
         self.def(Mode::Normal, "gK", "tab-move -", "Move tab backward");
         self.def(Mode::Normal, "<Ctrl-p>", "tab-pin", "Toggle tab pin");
 
-        // Normal: bookmarks and quickmarks
-        self.def(Mode::Normal, "M", "bookmark-add", "Bookmark current page");
-        self.def(Mode::Normal, "m", "quickmark-add", "Save quickmark");
-        self.def(Mode::Normal, "b", "cmd-set-text -s :quickmark-load", "Load quickmark");
+        // Normal: bookmarks
+        self.def(Mode::Normal, "m", "bookmark-add", "Bookmark current page");
+        self.def(Mode::Normal, "b", "cmd-set-text -s :bookmark-load", "Load bookmark");
         self.def(
             Mode::Normal,
             "B",
-            "cmd-set-text -s :quickmark-load -t",
-            "Load quickmark in new tab",
-        );
-        self.def(Mode::Normal, "gb", "cmd-set-text -s :bookmark-load", "Load bookmark");
-        self.def(
-            Mode::Normal,
-            "gB",
             "cmd-set-text -s :bookmark-load -t",
             "Load bookmark in new tab",
         );
@@ -505,7 +498,7 @@ impl Keymap {
         self.def(Mode::Normal, "tb", "toggle-compact", "Toggle hiding the tab bar");
         self.def(
             Mode::Normal,
-            "tB",
+            "E",
             "tab-bar-collapse",
             "Toggle collapsing the vertical tab bar",
         );
@@ -552,7 +545,7 @@ impl Keymap {
             "darkmode-toggle -u *.{url:domain}",
             "Toggle dark mode for this domain",
         );
-        self.def(Mode::Normal, "cm", "call-mute", "Toggle call mute");
+        self.def(Mode::Normal, "tm", "call-mute", "Toggle call mute");
         self.def(Mode::Normal, "gP", "pip-toggle", "Toggle picture-in-picture");
 
         // Insert

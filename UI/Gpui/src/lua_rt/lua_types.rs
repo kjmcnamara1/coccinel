@@ -265,16 +265,9 @@ function fret.history(pattern, fn) end
 ---@param fn fun(bookmarks: { url: string, title: string }[]|nil, err: string|nil)
 function fret.bookmarks(fn) end
 
----@param fn fun(quickmarks: { name: string, url: string }[]|nil, err: string|nil)
-function fret.quickmarks(fn) end
-
 ---@param bookmarks { url: string, title?: string }[]
 ---@param fn? fun(ok: true|nil, err: string|nil)
 function fret.set_bookmarks(bookmarks, fn) end
-
----@param quickmarks { name: string, url: string }[]
----@param fn? fun(ok: true|nil, err: string|nil)
-function fret.set_quickmarks(quickmarks, fn) end
 
 ---@param id string|integer
 ---@param paths? string[]

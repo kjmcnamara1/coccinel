@@ -19,7 +19,7 @@ use super::favicon::monogram_letter;
 use super::{ActionHandler, ChromeAction, ExtensionActionChip};
 use crate::contract::{MessageLevel, Mode, ResolvedTheme, StatusMessage, StatusbarPosition, StatusbarShow};
 use crate::ui::text_field::TextField;
-use crate::ui::theme::{color, message_colors, meta_font_size, mode_colors, url_color};
+use crate::ui::theme::{color, color_with_alpha, message_colors, meta_font_size, mode_colors, url_color};
 
 /// Dynamic state consumed by the modal status bar.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -96,9 +96,9 @@ pub fn mode_pill_label(mode: Mode, is_private: bool, recording_macro: Option<cha
 
 /// Resolves the ordered list of statusbar widget specs into display chips.
 ///
-/// Supported specs: `keypress`, `downloads`, `blocked`, `muted`, `media`, `sharing`, `zoom`,
-/// `search_match`, `url`, `scroll`, `scroll_raw`, `history`, `tabs`, `progress`, `clock`,
-/// `clock:<fmt>`, `text:<literal>`, and `lua:<name>`.
+/// Supported specs: `mode`, `keypress`, `search_match`, `url`, `history`, `refresh`, `block`,
+/// `blocked`, `extensions`, `close`, `downloads`, `muted`, `media`, `sharing`, `zoom`, `scroll`,
+/// `scroll_raw`, `tabs`, `progress`, `clock`, `clock:<fmt>`, `text:<literal>`, and `lua:<name>`.
 pub fn resolve_statusbar_widgets(widgets: &[String], data: &StatusbarData) -> Vec<RenderedWidget> {
     let mut out = Vec::new();
     for spec in widgets {
@@ -386,6 +386,9 @@ pub type LocationBounds = Rc<Cell<Bounds<Pixels>>>;
 pub fn render_statusbar<S: 'static>(
     mode: Mode,
     is_private: bool,
+    adblock_enabled: bool,
+    progress_height: f32,
+    hide_inactive_nav: bool,
     position: StatusbarPosition,
     widgets: &[String],
     padding: (f32, f32, f32, f32),
@@ -403,17 +406,84 @@ pub fn render_statusbar<S: 'static>(
     };
     let pill_label = mode_pill_label(mode, is_private, data.recording_macro);
 
-    let mode_pill = div()
-        .flex_none()
-        .px(px(6.0))
-        .rounded(px(3.0))
-        .bg(pill_bg)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(pill_fg)
-        .child(pill_label);
+    let mut mode_pill = Some(
+        div()
+            .flex_none()
+            .px(px(6.0))
+            .rounded(px(3.0))
+            .bg(pill_bg)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(pill_fg)
+            .child(pill_label),
+    );
+
+    let nav_button = |id: &'static str, glyph: &'static str, enabled: bool, action: ChromeAction| {
+        let handler = on_action.clone();
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(20.0))
+            .rounded(px(5.0))
+            .text_size(px(15.0))
+            .pb(px(1.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color(if enabled { theme.text } else { theme.muted }))
+            .when(enabled, |btn| {
+                btn.cursor_pointer()
+                    .hover(|s| s.bg(color(theme.hover)))
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        handler(state, action.clone(), window, cx);
+                    }))
+            })
+            .when(!enabled, |btn| btn.opacity(0.32))
+            .child(glyph)
+    };
+    let mut history_btns: Vec<AnyElement> = Vec::new();
+    if data.can_go_back || !hide_inactive_nav {
+        history_btns.push(
+            nav_button("statusbar-back", "‹", data.can_go_back, ChromeAction::GoBack).into_any_element(),
+        );
+    }
+    if data.can_go_forward || !hide_inactive_nav {
+        history_btns.push(
+            nav_button("statusbar-forward", "›", data.can_go_forward, ChromeAction::GoForward).into_any_element(),
+        );
+    }
+    let mut history_controls = (!history_btns.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.0))
+            .children(history_btns)
+    });
+
+    let reload_handler = on_action.clone();
+    let mut refresh_btn = Some(
+        div()
+            .id("statusbar-reload")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(20.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .text_size(px(13.0))
+            .text_color(color(theme.text))
+            .hover(|s| s.bg(color(theme.hover)))
+            .on_click(cx.listener(move |state, _, window, cx| {
+                reload_handler(state, ChromeAction::Reload, window, cx);
+            }))
+            .child("↻"),
+    );
 
     let shows_url = widgets.iter().any(|widget| widget.trim() == "url");
-    let main: AnyElement = if let Some((field, bounds)) = location {
+    let force_main = location.is_some() || data.status_message.is_some();
+    let mut main: Option<AnyElement> = Some(if let Some((field, bounds)) = location {
         div()
             .key_context("LocationField")
             .relative()
@@ -464,27 +534,97 @@ pub fn render_statusbar<S: 'static>(
                 handler(state, ChromeAction::EditLocation, window, cx);
             }))
             .into_any_element()
-    };
+    });
 
-    let right_chips = resolve_statusbar_widgets(widgets, data)
-        .into_iter()
-        .filter(|widget| widget.id != "url")
-        .map(|widget| {
-            let fg = match widget.tone {
-                WidgetTone::Muted => theme.muted,
-                WidgetTone::Normal => theme.text,
-                WidgetTone::Accent => theme.accent,
-                WidgetTone::Success => theme.status_url_https,
-                WidgetTone::Warning => theme.msg_warning_fg,
-                WidgetTone::Error => theme.msg_error_fg,
-            };
+    let adblock_handler = on_action.clone();
+    let adblock_label = if !adblock_enabled {
+        "🛡 off".to_owned()
+    } else if data.blocked_count > 0 {
+        format!("🛡 {}", data.blocked_count)
+    } else {
+        "🛡".to_owned()
+    };
+    let adblock_fg = if adblock_enabled {
+        theme.status_url_https
+    } else {
+        theme.muted
+    };
+    let mut adblock_btn = Some(
+        div()
+            .id("statusbar-adblock")
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(20.0))
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .bg(color_with_alpha(adblock_fg, if adblock_enabled { 0.14 } else { 0.08 }))
+            .hover(|s| s.bg(color(theme.hover)))
+            .text_size(px(meta_font_size(theme).max(10.0)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color(adblock_fg))
+            .on_click(cx.listener(move |state, _, window, cx| {
+                adblock_handler(state, ChromeAction::ToggleAdblock, window, cx);
+            }))
+            .child(adblock_label),
+    );
+
+    let close_handler = on_action.clone();
+    let mut close_btn = Some(
+        div()
+            .id("statusbar-close-window")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(20.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .text_size(px(14.0))
+            .text_color(color(theme.muted))
+            .hover(|s| s.bg(color(theme.palette.red)).text_color(color(theme.window_bg)))
+            .on_click(cx.listener(move |state, _, window, cx| {
+                close_handler(state, ChromeAction::CloseWindow, window, cx);
+            }))
+            .child("×"),
+    );
+
+    let show_loading_bar =
+        progress_height > 0.0 && (data.is_loading || data.load_progress.is_some_and(|p| p < 100));
+    let loading_bar = show_loading_bar.then(|| {
+        let bar_h = progress_height.clamp(1.0, 12.0);
+        let fill = if let Some(perc) = data.load_progress.filter(|&p| p < 100) {
             div()
-                .flex_none()
-                .max_w(px(220.0))
-                .truncate()
-                .text_color(color(fg))
-                .child(widget.text)
-        });
+                .h_full()
+                .w(gpui::relative(perc as f32 / 100.0))
+                .bg(color(theme.accent))
+        } else {
+            let phase_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() % 1200) as f32;
+            let progress = phase_ms / 1200.0;
+            let left = -0.35 + progress * 1.35;
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(gpui::relative(left))
+                .w(gpui::relative(0.35))
+                .bg(color(theme.accent))
+        };
+        div()
+            .id("statusbar-progress")
+            .absolute()
+            .left_0()
+            .right_0()
+            .when(position == StatusbarPosition::Bottom, |el| el.top_0())
+            .when(position == StatusbarPosition::Top, |el| el.bottom_0())
+            .h(px(bar_h))
+            .bg(color_with_alpha(theme.accent, 0.22))
+            .overflow_hidden()
+            .child(fill)
+    });
 
     let ext_buttons = extension_actions.iter().map(|ext| {
         let handler = on_action.clone();
@@ -548,16 +688,129 @@ pub fn render_statusbar<S: 'static>(
             })
     });
 
+    let mut ext_group = (!extension_actions.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .children(ext_buttons)
+    });
+
+    let mut items: Vec<AnyElement> = Vec::new();
+    for spec in widgets {
+        match spec.trim() {
+            "mode" => {
+                if let Some(el) = mode_pill.take() {
+                    items.push(el.into_any_element());
+                }
+            }
+            "url" => {
+                if let Some(el) = main.take() {
+                    items.push(el);
+                }
+            }
+            "history" => {
+                if let Some(el) = history_controls.take() {
+                    items.push(el.into_any_element());
+                }
+            }
+            "refresh" => {
+                if let Some(el) = refresh_btn.take() {
+                    items.push(el.into_any_element());
+                }
+            }
+            "block" | "blocked" => {
+                if let Some(el) = adblock_btn.take() {
+                    items.push(el.into_any_element());
+                }
+            }
+            "extensions" => {
+                if let Some(el) = ext_group.take() {
+                    items.push(el.into_any_element());
+                }
+            }
+            "close" => {
+                if let Some(el) = close_btn.take() {
+                    items.push(el.into_any_element());
+                }
+            }
+            "search_match" => {
+                if let Some((cur, total)) = data.search_match {
+                    let is_empty = total == 0;
+                    let pill_fg = if is_empty {
+                        theme.msg_error_fg
+                    } else {
+                        theme.accent
+                    };
+                    items.push(
+                        div()
+                            .id("statusbar-search-match")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.0))
+                            .h(px(20.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .bg(color_with_alpha(pill_fg, 0.14))
+                            .border_1()
+                            .border_color(color_with_alpha(pill_fg, if is_empty { 0.30 } else { 0.24 }))
+                            .text_size(px(meta_font_size(theme).max(10.0)))
+                            .text_color(color(pill_fg))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{cur}")))
+                            .child(div().text_color(color_with_alpha(pill_fg, 0.6)).child("/"))
+                            .child(div().text_color(color_with_alpha(pill_fg, 0.8)).child(format!("{total}")))
+                            .into_any_element(),
+                    );
+                }
+            }
+            "progress" => {}
+            other => {
+                for widget in resolve_statusbar_widgets(&[other.to_owned()], data) {
+                    let fg = match widget.tone {
+                        WidgetTone::Muted => theme.muted,
+                        WidgetTone::Normal => theme.text,
+                        WidgetTone::Accent => theme.accent,
+                        WidgetTone::Success => theme.status_url_https,
+                        WidgetTone::Warning => theme.msg_warning_fg,
+                        WidgetTone::Error => theme.msg_error_fg,
+                    };
+                    items.push(
+                        div()
+                            .flex_none()
+                            .max_w(px(220.0))
+                            .truncate()
+                            .text_color(color(fg))
+                            .child(widget.text)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+    }
+    if force_main
+        && let Some(el) = main.take()
+    {
+        let insert_at = usize::from(
+            widgets
+                .first()
+                .is_some_and(|w| w.trim() == "mode"),
+        );
+        items.insert(insert_at.min(items.len()), el);
+    }
+
     let border_col = color(theme.frame_border);
     div()
         .id(match position {
             StatusbarPosition::Top => "statusbar-top",
             StatusbarPosition::Bottom => "statusbar-bottom",
         })
+        .relative()
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .min_h(px(26.0))
         .pt(px(padding.0))
         .pr(px(padding.1))
@@ -574,19 +827,8 @@ pub fn render_statusbar<S: 'static>(
         .when(position == StatusbarPosition::Bottom, |el| {
             el.border_t_1().border_color(border_col)
         })
-        .child(mode_pill)
-        .child(main)
-        .children(right_chips)
-        .when(!extension_actions.is_empty(), |el| {
-            el.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.0))
-                    .children(ext_buttons),
-            )
-        })
+        .children(loading_bar)
+        .children(items)
         .into_any_element()
 }
 

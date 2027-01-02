@@ -620,3 +620,83 @@ fn startup_tabs_restore_metadata_favicons_and_lazy_flag() {
 
     let _ = fs::remove_dir_all(&basedir);
 }
+
+#[test]
+fn startup_session_restores_muted_and_remaps_tab_groups_across_windows() {
+    let basedir = temp_basedir("session-groups-mute");
+    fs::write(
+        basedir.join("config/config.toml"),
+        "\"session.auto_save\" = true\n",
+    )
+    .unwrap();
+    let cli = CliOptions {
+        basedir: Some(basedir.clone()),
+        ..CliOptions::default()
+    };
+    let app = init_app_runtime(&cli).unwrap();
+    {
+        let runtime = app.borrow();
+        let session = Session {
+            windows: vec![
+                SessionWindow {
+                    tabs: vec![
+                        SessionTab {
+                            url: "https://one.example/".to_owned(),
+                            muted: true,
+                            group_id: Some(1),
+                            ..SessionTab::default()
+                        },
+                        SessionTab {
+                            url: "https://orphan.example/".to_owned(),
+                            group_id: Some(99),
+                            ..SessionTab::default()
+                        },
+                    ],
+                    groups: vec![TabGroupInfo {
+                        id: 1,
+                        name: "Work".to_owned(),
+                        icon: None,
+                        accent: 0x7aa2_f7ff,
+                        collapsed: true,
+                    }],
+                    ..SessionWindow::default()
+                },
+                SessionWindow {
+                    tabs: vec![SessionTab {
+                        url: "https://two.example/".to_owned(),
+                        muted: false,
+                        group_id: Some(1),
+                        ..SessionTab::default()
+                    }],
+                    groups: vec![TabGroupInfo {
+                        id: 1,
+                        name: "Reading".to_owned(),
+                        icon: None,
+                        accent: 0x9ece_6aff,
+                        collapsed: false,
+                    }],
+                    ..SessionWindow::default()
+                },
+            ],
+            ..Session::default()
+        };
+        runtime
+            .sessions
+            .save(runtime.config.session_default_name(), &session)
+            .unwrap();
+    }
+
+    let restored = resolve_startup_session(&app, &cli);
+    assert_eq!(restored.groups.len(), 2);
+    assert_eq!(restored.groups[0].name, "Work");
+    assert!(restored.groups[0].collapsed);
+    assert_eq!(restored.groups[1].name, "Reading");
+    assert_ne!(restored.groups[0].id, restored.groups[1].id);
+    assert!(restored.tabs[0].muted);
+    assert_eq!(restored.tabs[0].group_id, Some(restored.groups[0].id));
+    assert_eq!(restored.tabs[1].group_id, None);
+    assert!(!restored.tabs[2].muted);
+    assert_eq!(restored.tabs[2].group_id, Some(restored.groups[1].id));
+
+    let _ = fs::remove_dir_all(&basedir);
+}

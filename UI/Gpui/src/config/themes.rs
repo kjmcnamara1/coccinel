@@ -244,6 +244,46 @@ pub(crate) fn from_palette(name: &str, is_dark: bool, palette: ThemePalette) -> 
     }
 }
 
+impl crate::contract::ResolvedTheme {
+    /// Returns this theme with a purplish tint on chrome surfaces for private windows.
+    ///
+    /// Dark themes get a dark plum/violet shift; light themes get a soft lavender shift.
+    pub fn with_private_tint(&self) -> Self {
+        let mut tinted = self.clone();
+        let purple = if self.is_dark { 0x7b4f_b5ff } else { 0x8b5c_f6ff };
+        let (base_w, surface_w, elev_w, border_w) = if self.is_dark {
+            (16, 18, 22, 24)
+        } else {
+            (8, 10, 13, 16)
+        };
+        let tint = |c: u32, w: u32| mix_rgb(c, purple, w, 100);
+        tinted.window_bg = tint(self.window_bg, base_w);
+        tinted.page_bg = tint(self.page_bg, base_w);
+        tinted.tab_bar_bg = tint(self.tab_bar_bg, surface_w);
+        tinted.toolbar_bg = tint(self.toolbar_bg, surface_w);
+        tinted.field_bg = tint(self.field_bg, base_w);
+        tinted.tab_hover_bg = tint(self.tab_hover_bg, elev_w);
+        tinted.tab_selected_bg = tint(self.tab_selected_bg, elev_w + 2);
+        tinted.tab_pinned_bg = tint(self.tab_pinned_bg, elev_w);
+        tinted.hover = tint(self.hover, elev_w);
+        tinted.frame_border = tint(self.frame_border, border_w);
+        tinted.split_divider = tint(self.split_divider, elev_w);
+        tinted.field_border = tint(self.field_border, border_w);
+        tinted.status_normal_bg = tint(self.status_normal_bg, elev_w);
+        tinted.overlay_bg = tint(self.overlay_bg, surface_w);
+        tinted.overlay_border = tint(self.overlay_border, border_w);
+        tinted.completion_bg = tint(self.completion_bg, surface_w);
+        tinted.completion_odd_bg = tint(self.completion_odd_bg, surface_w);
+        tinted.completion_category_bg = tint(self.completion_category_bg, surface_w);
+        tinted.completion_selected_bg = tint(self.completion_selected_bg, elev_w + 2);
+        tinted.prompt_bg = tint(self.prompt_bg, elev_w);
+        tinted.prompt_border = tint(self.prompt_border, border_w);
+        tinted.prompt_key_bg = tint(self.prompt_key_bg, elev_w);
+        tinted.msg_info_bg = tint(self.msg_info_bg, elev_w);
+        tinted
+    }
+}
+
 /// Returns a built-in theme by name (excluding `"auto"`).
 pub fn builtin_theme(name: &str) -> Option<ResolvedTheme> {
     let normalized = name.trim().to_ascii_lowercase();

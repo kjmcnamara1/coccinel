@@ -48,7 +48,7 @@ pub fn render_horizontal_chrome_with_mode<S: 'static>(
     let surface = blend_colors(
         theme.tab_bar_bg,
         accent,
-        if model.is_private { 0.08 } else { 0.03 },
+        0.03,
     );
     let focus_tab_bar = on_action.clone();
     let border_col = color(theme.frame_border);
@@ -184,7 +184,7 @@ fn render_horizontal_tab_strip<S: 'static>(
         .bg(blend_colors(
             theme.tab_bar_bg,
             accent,
-            if model.is_private { 0.08 } else { 0.03 },
+            0.03,
         ))
         .overflow_hidden()
         .children(ws_chip)

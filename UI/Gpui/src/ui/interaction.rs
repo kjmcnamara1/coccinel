@@ -274,9 +274,20 @@ impl Shell {
     }
 
     pub(super) fn find_match_summary(&self, view: ViewId) -> Option<(usize, usize)> {
-        let find = self.interaction.find.as_ref().filter(|find| find.view == view)?;
-        let (current, total) = find.result?;
-        Some((current, total?))
+        let format_pair = |current: usize, total: usize| if total == 0 { (0, 0) } else { (current + 1, total) };
+        if let Some(find) = self.interaction.find.as_ref().filter(|find| find.view == view)
+            && !find.query.is_empty()
+            && let Some((current, Some(total))) = find.result
+        {
+            return Some(format_pair(current, total));
+        }
+        if self.panes.get(self.active).is_some_and(|pane| pane.view == view)
+            && self.fret.search_highlighted
+            && let (Some(current), Some(total)) = (self.fret.search_match_index, self.fret.search_match_total)
+        {
+            return Some(format_pair(current, total));
+        }
+        None
     }
 
     pub(super) fn set_fullscreen(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -600,29 +611,6 @@ impl Shell {
 
     pub(super) fn render_interaction_overlays(&self, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut overlays = Vec::new();
-        if let Some((view, url)) = &self.interaction.hovered_link
-            && let Some((origin, size)) = self.pane_frame(*view)
-        {
-            overlays.push(
-                div()
-                    .absolute()
-                    .left(origin.x + px(6.0))
-                    .top(origin.y + size.y - px(30.0))
-                    .max_w(size.x * 0.6)
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgba(EDGE))
-                    .bg(rgb(POP))
-                    .text_size(px(12.0))
-                    .text_color(rgb(MUTED))
-                    .child(div().truncate().child(url.clone()))
-                    .into_any_element(),
-            );
-        }
         if let Some(find) = &self.interaction.find
             && let Some((origin, size)) = self.pane_frame(find.view)
         {
@@ -696,7 +684,12 @@ impl Shell {
     fn render_context_menu(&self, menu: &ContextMenu, cx: &Context<Self>) -> AnyElement {
         let theme = {
             use crate::contract::ConfigAccess as _;
-            self.fret.app.borrow().config.theme()
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
         };
         let font = theme.font("contextmenu");
         let rows = menu.rows.iter().enumerate().map(|(index, row)| match row {

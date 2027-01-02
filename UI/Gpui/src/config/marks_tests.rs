@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Tests for the qutebrowser-format `quickmarks` and `bookmarks/urls` files.
+//! Tests for the `bookmarks/urls` file.
 
 use std::fs;
 
@@ -13,132 +13,6 @@ use crate::config::test_support::TempDir;
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect()
-}
-
-#[test]
-fn quickmarks_missing_file_loads_empty_without_creating_it() {
-    let temp = TempDir::new("qm-missing");
-    let path = temp.path().join("quickmarks");
-    let marks = Quickmarks::load(&path).unwrap();
-    assert!(marks.is_empty());
-    assert_eq!(marks.len(), 0);
-    assert_eq!(marks.path(), path.as_path());
-    assert!(!path.exists());
-}
-
-#[test]
-fn quickmarks_parse_name_url_lines_with_spaces_in_names() {
-    let temp = TempDir::new("qm-parse");
-    let path = temp.path().join("quickmarks");
-    fs::write(&path, "gh https://github.com\nmy news site https://news.test/\n").unwrap();
-    let marks = Quickmarks::load(&path).unwrap();
-    assert_eq!(marks.len(), 2);
-    assert_eq!(marks.get("gh"), Some("https://github.com"));
-    assert_eq!(marks.get("my news site"), Some("https://news.test/"));
-    assert_eq!(marks.get("missing"), None);
-}
-
-#[test]
-fn quickmarks_skip_blank_and_url_only_lines() {
-    let temp = TempDir::new("qm-bad");
-    let path = temp.path().join("quickmarks");
-    fs::write(&path, "\n   \nonlyoneword\ngood https://good.test\n").unwrap();
-    let marks = Quickmarks::load(&path).unwrap();
-    assert_eq!(marks.list(), pairs(&[("good", "https://good.test")]));
-}
-
-#[test]
-fn quickmarks_tolerate_crlf_and_surrounding_whitespace() {
-    let temp = TempDir::new("qm-crlf");
-    let path = temp.path().join("quickmarks");
-    fs::write(&path, "  a   https://a.test  \r\nb\thttps://b.test\r\n").unwrap();
-    let marks = Quickmarks::load(&path).unwrap();
-    assert_eq!(marks.get("a"), Some("https://a.test"));
-    assert_eq!(marks.get("b"), Some("https://b.test"));
-}
-
-#[test]
-fn quickmarks_add_persists_and_reloads() {
-    let temp = TempDir::new("qm-add");
-    let path = temp.path().join("sub").join("quickmarks");
-    let mut marks = Quickmarks::load(&path).unwrap();
-    marks.add(" gh ", " https://github.com ").unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "gh https://github.com\n");
-    let reloaded = Quickmarks::load(&path).unwrap();
-    assert_eq!(reloaded.get("gh"), Some("https://github.com"));
-}
-
-#[test]
-fn quickmarks_add_with_existing_name_replaces_url() {
-    let temp = TempDir::new("qm-dup");
-    let path = temp.path().join("quickmarks");
-    let mut marks = Quickmarks::load(&path).unwrap();
-    marks.add("gh", "https://old.test").unwrap();
-    marks.add("gh", "https://new.test").unwrap();
-    assert_eq!(marks.len(), 1);
-    assert_eq!(Quickmarks::load(&path).unwrap().get("gh"), Some("https://new.test"));
-}
-
-#[test]
-fn quickmarks_add_rejects_empty_fields_and_newlines() {
-    let temp = TempDir::new("qm-reject");
-    let path = temp.path().join("quickmarks");
-    let mut marks = Quickmarks::load(&path).unwrap();
-    assert!(marks.add("", "https://a.test").is_err());
-    assert!(marks.add("   ", "https://a.test").is_err());
-    assert!(marks.add("a", "").is_err());
-    assert!(marks.add("a\nb", "https://a.test").is_err());
-    assert!(marks.add("a", "https://a.test\nevil x").is_err());
-    assert!(marks.is_empty());
-    assert!(!path.exists());
-}
-
-#[test]
-fn quickmarks_delete_reports_whether_a_mark_was_removed() {
-    let temp = TempDir::new("qm-del");
-    let path = temp.path().join("quickmarks");
-    let mut marks = Quickmarks::load(&path).unwrap();
-    marks.add("a", "https://a.test").unwrap();
-    marks.add("b", "https://b.test").unwrap();
-    assert!(marks.delete("a").unwrap());
-    assert!(!marks.delete("a").unwrap());
-    assert!(!marks.delete("never").unwrap());
-    assert_eq!(
-        Quickmarks::load(&path).unwrap().list(),
-        pairs(&[("b", "https://b.test")])
-    );
-}
-
-#[test]
-fn quickmarks_replace_keeps_previous_file_as_prev() {
-    let temp = TempDir::new("qm-replace");
-    let path = temp.path().join("quickmarks");
-    let mut marks = Quickmarks::load(&path).unwrap();
-    marks.add("old", "https://old.test").unwrap();
-    marks
-        .replace(pairs(&[
-            ("new", "https://new.test"),
-            ("", "https://skip.test"),
-            ("x", " "),
-        ]))
-        .unwrap();
-    assert_eq!(marks.list(), pairs(&[("new", "https://new.test")]));
-    assert_eq!(marks.backup_path(), temp.path().join("quickmarks.prev"));
-    assert_eq!(
-        fs::read_to_string(marks.backup_path()).unwrap(),
-        "old https://old.test\n"
-    );
-    assert_eq!(fs::read_to_string(&path).unwrap(), "new https://new.test\n");
-}
-
-#[test]
-fn quickmarks_replace_without_existing_file_writes_no_backup() {
-    let temp = TempDir::new("qm-replace-new");
-    let path = temp.path().join("quickmarks");
-    let mut marks = Quickmarks::load(&path).unwrap();
-    marks.replace(pairs(&[("a", "https://a.test")])).unwrap();
-    assert!(!marks.backup_path().exists());
-    assert!(path.exists());
 }
 
 #[test]

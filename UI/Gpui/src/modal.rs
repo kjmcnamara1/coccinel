@@ -23,7 +23,7 @@ pub use commands::{
 };
 #[allow(unused_imports)]
 pub use completions::{
-    BookmarkEntry, CommandHistory, CompletionData, CompletionState, HistoryEntry, OtherWindowTabEntry, QuickmarkEntry,
+    BookmarkEntry, CommandHistory, CompletionData, CompletionState, HistoryEntry, OtherWindowTabEntry,
     SearchEngineEntry, SettingEntry, TabEntry, WindowEntry, complete_tabs, fzf_score, generate_completions,
 };
 #[allow(unused_imports)]

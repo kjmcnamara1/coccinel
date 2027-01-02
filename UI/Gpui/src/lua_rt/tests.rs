@@ -520,16 +520,9 @@ fn host_queries_actions_and_data_resolvers() {
             fret.bookmarks(function(items)
                 fret.notify("bm:" .. items[1].title)
             end)
-            fret.quickmarks(function(items)
-                fret.notify("qm:" .. items[1].name)
-            end)
             fret.set_bookmarks({ { url = "https://a.test", title = "A" } }, function(ok)
                 assert(ok == true)
                 fret.notify("bm-saved")
-            end)
-            fret.set_quickmarks({ { name = "a", url = "https://a.test" } }, function(ok)
-                assert(ok == true)
-                fret.notify("qm-saved")
             end)
             fret.answer_fileselect(9, { "/tmp/a.txt" })
             "#,
@@ -553,16 +546,8 @@ fn host_queries_actions_and_data_resolvers() {
         LuaAction::QueryBookmarks { request_id } => Some(*request_id),
         _ => None,
     });
-    let qm_id = actions.iter().find_map(|a| match a {
-        LuaAction::QueryQuickmarks { request_id } => Some(*request_id),
-        _ => None,
-    });
     let set_bm_id = actions.iter().find_map(|a| match a {
         LuaAction::SetBookmarks { request_id, .. } => *request_id,
-        _ => None,
-    });
-    let set_qm_id = actions.iter().find_map(|a| match a {
-        LuaAction::SetQuickmarks { request_id, .. } => *request_id,
         _ => None,
     });
 
@@ -591,28 +576,9 @@ fn host_queries_actions_and_data_resolvers() {
         }]
     );
     assert_eq!(
-        rt.resolve_quickmarks(
-            qm_id.unwrap(),
-            Some(vec![("g".to_owned(), "https://g.test".to_owned())]),
-            None
-        )
-        .unwrap(),
-        vec![LuaAction::Notify {
-            text: "qm:g".to_owned(),
-            level: MessageLevel::Info,
-        }]
-    );
-    assert_eq!(
         rt.resolve_set_marks(set_bm_id.unwrap(), true, None).unwrap(),
         vec![LuaAction::Notify {
             text: "bm-saved".to_owned(),
-            level: MessageLevel::Info,
-        }]
-    );
-    assert_eq!(
-        rt.resolve_set_marks(set_qm_id.unwrap(), true, None).unwrap(),
-        vec![LuaAction::Notify {
-            text: "qm-saved".to_owned(),
             level: MessageLevel::Info,
         }]
     );

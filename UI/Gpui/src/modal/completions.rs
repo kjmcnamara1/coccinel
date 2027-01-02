@@ -10,7 +10,7 @@ use crate::contract::{CompletionItem, ConfigAccess, Mode};
 use crate::modal::commands::CommandMeta;
 use crate::modal::keymap::glob_matches;
 
-const DEFAULT_OPEN_CATEGORIES: [&str; 5] = ["searchengines", "quickmarks", "bookmarks", "history", "filesystem"];
+const DEFAULT_OPEN_CATEGORIES: [&str; 4] = ["searchengines", "bookmarks", "history", "filesystem"];
 const DEFAULT_CMD_HISTORY_MAX_ITEMS: usize = 1000;
 
 /// Setting descriptor supplied to completion.
@@ -62,13 +62,6 @@ pub struct BookmarkEntry {
     pub title: String,
 }
 
-/// Quickmark descriptor supplied to completion.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuickmarkEntry {
-    pub name: String,
-    pub url: String,
-}
-
 /// Search engine descriptor supplied to completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchEngineEntry {
@@ -87,7 +80,6 @@ pub struct CompletionData {
     pub other_windows: Vec<WindowEntry>,
     pub other_window_tabs: Vec<OtherWindowTabEntry>,
     pub search_engines: Vec<SearchEngineEntry>,
-    pub quickmarks: Vec<QuickmarkEntry>,
     pub bookmarks: Vec<BookmarkEntry>,
     pub history: Vec<HistoryEntry>,
     pub sessions: Vec<String>,
@@ -295,7 +287,6 @@ pub fn generate_completions(
         "tab-select" | "tab-focus" => complete_tabs(arg_query, data),
         "tab-give" => complete_windows(arg_query, data),
         "tab-take" => complete_other_window_tabs(arg_query, data),
-        "quickmark-load" | "quickmark-del" => complete_quickmarks(arg_query, data),
         "bookmark-load" | "bookmark-del" => complete_bookmarks(arg_query, data),
         "session-load" | "session-save" | "session-delete" => complete_sessions(arg_query, data),
         "help" => complete_commands(arg_query, data),
@@ -375,7 +366,6 @@ fn complete_open(query: &str, data: &CompletionData, config: &dyn ConfigAccess, 
                 }
                 out.extend(finalize_ranked(ranked));
             }
-            "quickmarks" => out.extend(complete_quickmarks(query, data)),
             "bookmarks" => out.extend(complete_bookmarks(query, data)),
             "history" => {
                 let mut ranked = Vec::new();
@@ -520,31 +510,15 @@ pub fn complete_other_window_tabs(query: &str, data: &CompletionData) -> Vec<Com
     finalize_ranked(ranked)
 }
 
-fn complete_quickmarks(query: &str, data: &CompletionData) -> Vec<CompletionItem> {
-    let terms = query_terms_from(query);
-    let mut ranked = Vec::new();
-    for qm in &data.quickmarks {
-        let item = CompletionItem {
-            category: "Quickmarks".to_owned(),
-            label: qm.name.clone(),
-            detail: qm.url.clone(),
-            value: qm.name.clone(),
-            timestamp: None,
-            marked: false,
-        };
-        rank_push(&mut ranked, &terms, &[&qm.name, &qm.url], item);
-    }
-    finalize_ranked(ranked)
-}
-
 fn complete_bookmarks(query: &str, data: &CompletionData) -> Vec<CompletionItem> {
     let terms = query_terms_from(query);
     let mut ranked = Vec::new();
     for bm in &data.bookmarks {
+        let has_title = !bm.title.trim().is_empty();
         let item = CompletionItem {
             category: "Bookmarks".to_owned(),
-            label: bm.url.clone(),
-            detail: bm.title.clone(),
+            label: if has_title { bm.title.clone() } else { bm.url.clone() },
+            detail: if has_title { bm.url.clone() } else { String::new() },
             value: bm.url.clone(),
             timestamp: None,
             marked: false,
@@ -834,10 +808,6 @@ mod tests {
                 name: "DuckDuckGo".to_owned(),
                 url_template: "https://duckduckgo.com/?q={}".to_owned(),
             }],
-            quickmarks: vec![QuickmarkEntry {
-                name: "gh".to_owned(),
-                url: "https://github.com".to_owned(),
-            }],
             bookmarks: vec![BookmarkEntry {
                 url: "https://rust-lang.org".to_owned(),
                 title: "Rust".to_owned(),
@@ -882,7 +852,7 @@ mod tests {
         assert!(items.iter().any(|i| i.category == "Bookmarks"));
         assert!(items.iter().any(|i| i.value == "https://example.com/public"));
         assert!(!items.iter().any(|i| i.value == "https://private.local/secret"));
-        assert!(!items.iter().any(|i| i.category == "Quickmarks"));
+        assert!(!items.iter().any(|i| i.category == "Search Engines"));
         let first_bm = items.iter().position(|i| i.category == "Bookmarks").unwrap();
         let first_hist = items.iter().position(|i| i.category == "History").unwrap();
         assert!(first_bm < first_hist);

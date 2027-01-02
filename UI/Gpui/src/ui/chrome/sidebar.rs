@@ -10,7 +10,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyView, App, Context, Div, FontWeight, MouseButton, MouseDownEvent, ObjectFit, RenderImage, Role,
-    Window, div, img, px,
+    Window, div, img, linear_color_stop, linear_gradient, px,
 };
 use std::sync::Arc;
 
@@ -24,8 +24,33 @@ use crate::ui::theme::{
 
 /// Width below which the vertical sidebar collapses into the compact icon rail.
 pub const SIDEBAR_RAIL_THRESHOLD: f32 = 100.0;
+/// Target width of the collapsed icon rail.
+pub const SIDEBAR_RAIL_WIDTH: f32 = 52.0;
 /// Width at or above which the vertical sidebar renders full titles and labels.
 pub const SIDEBAR_EXPANDED_THRESHOLD: f32 = 140.0;
+
+/// Size of the vertical sidebar collapse/expand toggle button.
+const SIDEBAR_TOGGLE_SIZE: f32 = 26.0;
+/// Horizontal padding applied to both the expanded sidebar and collapsed rail containers.
+const SIDEBAR_CONTAINER_PX: f32 = 3.0;
+
+/// Computes the target resting width of the vertical sidebar for the given collapsed state.
+pub fn effective_sidebar_target_width(configured_width: f32, collapsed: bool) -> f32 {
+    let width = configured_width.max(44.0);
+    if collapsed || width < SIDEBAR_RAIL_THRESHOLD {
+        SIDEBAR_RAIL_WIDTH.min(width.max(48.0))
+    } else {
+        width.max(SIDEBAR_EXPANDED_THRESHOLD)
+    }
+}
+
+/// Computes the container-inner inset that centers the toggle button in the collapsed rail
+/// and keeps it at the same screen coordinate when the sidebar expands.
+fn sidebar_toggle_edge_inset(configured_width: f32) -> f32 {
+    let rail_w = effective_sidebar_target_width(configured_width, true);
+    let inner_w = (rail_w - 1.0 - SIDEBAR_CONTAINER_PX * 2.0).max(0.0);
+    ((inner_w - SIDEBAR_TOGGLE_SIZE) / 2.0).max(0.0)
+}
 
 #[derive(Clone)]
 struct DraggedChromeTabGroup {
@@ -224,13 +249,15 @@ pub(super) fn render_focused_tab_preview(model: &ChromeModel, show_status: bool)
     let card = tab_tooltip_card(tab, model, accent)?;
     let max_w = card.max_width.max(120.0);
     let status_offset = if show_status { 28.0 } else { 0.0 };
-    let width = model.config.sidebar_width.max(44.0);
-    let is_rail = model.config.sidebar_collapsed || width < SIDEBAR_RAIL_THRESHOLD;
-    let sidebar_w = if is_rail {
-        width.clamp(48.0, 60.0)
-    } else {
-        width.max(SIDEBAR_EXPANDED_THRESHOLD)
+    let (is_rail, sidebar_w) = match model.config.sidebar_width_override {
+        Some(anim_w) => (anim_w < SIDEBAR_RAIL_THRESHOLD, anim_w),
+        None => {
+            let width = model.config.sidebar_width.max(44.0);
+            let rail = model.config.sidebar_collapsed || width < SIDEBAR_RAIL_THRESHOLD;
+            (rail, effective_sidebar_target_width(width, model.config.sidebar_collapsed))
+        }
     };
+    let _ = is_rail;
     let (_, regular) = filter_workspace_tabs(&model.tabs, model.active_workspace_id);
     let approx_row_y = regular
         .iter()
@@ -628,27 +655,30 @@ pub fn render_sidebar_with_mode<S: 'static>(
     on_action: &ActionHandler<S>,
 ) -> AnyElement {
     let theme = &model.config.theme;
-    let width = model.config.sidebar_width.max(44.0);
-    let is_rail = model.config.sidebar_collapsed || width < SIDEBAR_RAIL_THRESHOLD;
+    let (is_rail, effective_width) = match model.config.sidebar_width_override {
+        Some(anim_w) => (anim_w < SIDEBAR_RAIL_THRESHOLD, anim_w),
+        None => {
+            let width = model.config.sidebar_width.max(44.0);
+            let rail = model.config.sidebar_collapsed || width < SIDEBAR_RAIL_THRESHOLD;
+            (rail, effective_sidebar_target_width(width, model.config.sidebar_collapsed))
+        }
+    };
     let ws = active_workspace_info(model);
     let accent = effective_accent(theme, ws.map(|w| w.accent), model.is_private);
-    let surface = blend_colors(theme.tab_bar_bg, accent, if model.is_private { 0.08 } else { 0.035 });
+    let surface = blend_colors(theme.tab_bar_bg, accent, 0.035);
     let is_right = model.config.tab_position == TabPosition::Right;
     let border_col = color(theme.frame_border);
 
     let (pinned, regular) = filter_workspace_tabs(&model.tabs, model.active_workspace_id);
-    let effective_width = if is_rail {
-        width.clamp(48.0, 60.0)
-    } else {
-        width.max(SIDEBAR_EXPANDED_THRESHOLD)
-    };
 
     let focus_tab_bar = on_action.clone();
+    let menu_handler = on_action.clone();
     let container = div()
         .id("chrome-sidebar")
         .flex()
         .flex_none()
         .flex_col()
+        .overflow_hidden()
         .when(!is_island, |el| {
             el.h_full()
                 .when(is_right, |el| el.border_l_1().border_color(border_col))
@@ -674,12 +704,28 @@ pub fn render_sidebar_with_mode<S: 'static>(
                     focus_tab_bar(state, ChromeAction::FocusTabBar, window, cx);
                 }
             }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                menu_handler(
+                    state,
+                    ChromeAction::OpenTabBarMenu {
+                        position: event.position,
+                    },
+                    window,
+                    cx,
+                );
+            }),
         );
 
     let inner = if is_rail {
-        render_icon_rail(container, model, is_island, &pinned, &regular, accent, cx, on_action)
+        render_icon_rail(container, model, is_island, surface, &pinned, &regular, accent, cx, on_action)
     } else {
-        render_expanded_sidebar(container, model, is_island, ws, &pinned, &regular, accent, cx, on_action)
+        render_expanded_sidebar(
+            container, model, is_island, surface, ws, &pinned, &regular, accent, cx, on_action,
+        )
     };
 
     if !is_island {
@@ -719,6 +765,7 @@ fn render_expanded_sidebar<S: 'static>(
     container: gpui::Stateful<Div>,
     model: &ChromeModel,
     is_island: bool,
+    sidebar_surface: gpui::Rgba,
     ws: Option<&WorkspaceInfo>,
     pinned: &[&TabSummary],
     regular: &[&TabSummary],
@@ -728,10 +775,11 @@ fn render_expanded_sidebar<S: 'static>(
 ) -> AnyElement {
     let theme = &model.config.theme;
     let font_meta = meta_font_size(theme);
+    let font_ui = ui_font_size(theme);
     let total_tabs = model.tabs.len().max(1);
 
-    let essentials = (!pinned.is_empty()).then(|| {
-        div().grid().grid_cols(3).gap(px(6.0)).flex_none().children(
+    let mut essentials = (!pinned.is_empty()).then(|| {
+        div().grid().grid_cols(3).gap(px(4.0)).flex_none().children(
             pinned
                 .iter()
                 .map(|tab| render_essential_tile(tab, model, accent, cx, on_action)),
@@ -744,7 +792,7 @@ fn render_expanded_sidebar<S: 'static>(
             .flex()
             .items_center()
             .justify_between()
-            .px(px(4.0))
+            .px(px(2.0))
             .pt(px(2.0))
             .text_size(px(font_meta))
             .text_color(color(theme.muted))
@@ -759,198 +807,276 @@ fn render_expanded_sidebar<S: 'static>(
             .child(div().child(format!("{}", regular.len())))
     });
 
-    let new_tab_handler = on_action.clone();
-    let new_tab_btn = div()
-        .id("sb-new-tab")
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .h(px(32.0))
-        .px(px(9.0))
-        .rounded(px(theme.tab_radius))
-        .text_size(px(ui_font_size(theme) - 0.5))
-        .text_color(color(theme.muted))
-        .hover(|style| style.bg(color(theme.tab_hover_bg)).text_color(color(theme.text)))
-        .on_click(cx.listener(move |state, _, window, cx| {
-            new_tab_handler(state, ChromeAction::NewTab, window, cx);
-        }))
-        .child(div().text_size(px(15.0)).child("+"))
-        .child("New tab");
+    let make_new_tab_btn = || {
+        let new_tab_handler = on_action.clone();
+        div()
+            .id("sb-new-tab")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(32.0))
+            .px(px(6.0))
+            .rounded(px(theme.tab_radius))
+            .text_size(px(font_ui - 0.5))
+            .text_color(color(theme.muted))
+            .hover(|style| style.bg(color(theme.tab_hover_bg)).text_color(color(theme.text)))
+            .on_click(cx.listener(move |state, _, window, cx| {
+                new_tab_handler(state, ChromeAction::NewTab, window, cx);
+            }))
+            .child(div().text_size(px(15.0)).child("+"))
+            .child("New tab")
+    };
 
     let mut tab_rows: Vec<AnyElement> = Vec::new();
-    let mut seen_groups: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    for tab in regular {
+    let mut i = 0;
+    while i < regular.len() {
+        let tab = regular[i];
         if let Some(group_id) = tab.group_id
             && let Some(group) = model.groups.iter().find(|g| g.id == group_id)
         {
-            if seen_groups.insert(group_id) {
-                let count = regular.iter().filter(|t| t.group_id == Some(group_id)).count();
-                let handler = on_action.clone();
-                let menu_handler = on_action.clone();
-                let drop_group_handler = on_action.clone();
-                let drop_tab_handler = on_action.clone();
-                let glyph = if group.collapsed { "▸" } else { "▾" };
-                let g_accent = group.accent;
-                let is_group_focused = model
-                    .tab_bar_focus
-                    .as_ref()
-                    .is_some_and(|f| f.focused_group_id == Some(group_id));
-                let header_bg = if is_group_focused {
-                    color_with_alpha(g_accent, 0.28)
-                } else {
-                    color_with_alpha(g_accent, 0.12)
-                };
-                let label_text = match group.icon.as_deref().filter(|s| !s.is_empty()) {
-                    Some(icon) => format!("{icon} {}", group.name),
-                    None => group.name.clone(),
-                };
-                let dragged_group = DraggedChromeTabGroup {
-                    group_id,
-                    label: label_text.clone(),
-                    accent: g_accent,
-                    bg: theme.tab_selected_bg,
-                    fg: theme.tab_selected_fg,
-                };
-                let first_view = regular
-                    .iter()
-                    .find(|t| t.group_id == Some(group_id))
-                    .map(|t| t.view);
-                tab_rows.push(
+            let mut end = i + 1;
+            while end < regular.len() && regular[end].group_id == Some(group_id) {
+                end += 1;
+            }
+            let members = &regular[i..end];
+            let count = members.len();
+            let handler = on_action.clone();
+            let menu_handler = on_action.clone();
+            let drop_group_handler = on_action.clone();
+            let drop_tab_handler = on_action.clone();
+            let g_accent = group.accent;
+            let chevron = super::favicon::render_chevron_icon(!group.collapsed, g_accent, 11.0);
+            let is_group_focused = model
+                .tab_bar_focus
+                .as_ref()
+                .is_some_and(|f| f.focused_group_id == Some(group_id));
+            let label_text = match group.icon.as_deref().filter(|s| !s.is_empty()) {
+                Some(icon) => format!("{icon} {}", group.name),
+                None => group.name.clone(),
+            };
+            let dragged_group = DraggedChromeTabGroup {
+                group_id,
+                label: label_text.clone(),
+                accent: g_accent,
+                bg: theme.tab_selected_bg,
+                fg: theme.tab_selected_fg,
+            };
+            let first_view = members.first().map(|t| t.view);
+            let group_header = div()
+                .id(("tab-group-hdr", group_id))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .h(px(22.0))
+                .px(px(4.0))
+                .rounded(px(5.0))
+                .when(is_group_focused, |el| {
+                    el.bg(color_with_alpha(g_accent, 0.16))
+                        .border_1()
+                        .border_color(color(accent))
+                })
+                .text_size(px((font_ui - 2.0).max(10.0)))
+                .text_color(color(g_accent))
+                .hover(|s| s.bg(color_with_alpha(g_accent, 0.12)))
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(cx.listener(move |state, _, window, cx| {
+                    handler(state, ChromeAction::ToggleTabGroup(group_id), window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        menu_handler(
+                            state,
+                            ChromeAction::OpenGroupMenu {
+                                group_id,
+                                position: event.position,
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .on_drag(dragged_group, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                .drag_over::<DraggedChromeTabGroup>(move |style, _, _, _| {
+                    style.border_t_2().border_color(color(accent))
+                })
+                .drag_over::<DraggedChromeTab>(move |style, _, _, _| style.border_t_2().border_color(color(accent)))
+                .on_drop(cx.listener(move |state, dragged: &DraggedChromeTabGroup, window, cx| {
+                    drop_group_handler(
+                        state,
+                        ChromeAction::MoveTabGroupToGroup {
+                            group_id: dragged.group_id,
+                            target_group_id: group_id,
+                        },
+                        window,
+                        cx,
+                    );
+                }))
+                .on_drop(cx.listener(move |state, dragged: &DraggedChromeTab, window, cx| {
+                    if let Some(target) = first_view {
+                        drop_tab_handler(
+                            state,
+                            ChromeAction::MoveTabToView {
+                                from: dragged.view,
+                                target,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }))
+                .child(
+                    div().flex().items_center().gap(px(3.0)).min_w_0().child(chevron).child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label_text),
+                    ),
+                )
+                .child(
                     div()
-                        .id(("tab-group-hdr", group_id))
+                        .text_size(px((font_meta - 1.0).max(9.0)))
+                        .text_color(color_with_alpha(g_accent, 0.72))
+                        .child(format!("{count}")),
+                );
+
+            let member_rows: Vec<AnyElement> = if group.collapsed {
+                Vec::new()
+            } else {
+                members
+                    .iter()
+                    .map(|t| render_sidebar_tab_row(t, total_tabs, model, sidebar_surface, accent, cx, on_action))
+                    .collect()
+            };
+
+            // Brave-style continuous thick rounded vertical line connecting header and included tabs.
+            tab_rows.push(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .mt(px(3.0))
+                    .pl(px(6.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(2.0))
+                            .bottom(px(2.0))
+                            .w(px(3.0))
+                            .rounded_full()
+                            .bg(color(g_accent)),
+                    )
+                    .child(group_header)
+                    .children(member_rows)
+                    .into_any_element(),
+            );
+            i = end;
+            continue;
+        }
+        tab_rows.push(render_sidebar_tab_row(
+            tab,
+            total_tabs,
+            model,
+            sidebar_surface,
+            accent,
+            cx,
+            on_action,
+        ));
+        i += 1;
+    }
+
+    let default_widgets = [
+        "pinned".to_owned(),
+        "tabs".to_owned(),
+        "new_tab".to_owned(),
+        "collapse".to_owned(),
+        "workspaces".to_owned(),
+    ];
+    let widgets: &[String] = if model.config.tabs_widgets.is_empty() {
+        &default_widgets
+    } else {
+        &model.config.tabs_widgets
+    };
+
+    let mut sections: Vec<AnyElement> = Vec::new();
+    let mut tab_rows_opt = Some(tab_rows);
+    let mut ws_header_opt = ws_header;
+    let mut w_idx = 0;
+    while w_idx < widgets.len() {
+        let spec = widgets[w_idx].trim();
+        match spec {
+            "pinned" => {
+                if let Some(el) = essentials.take() {
+                    sections.push(el.into_any_element());
+                }
+                if !is_island || !pinned.is_empty() {
+                    sections.push(
+                        div()
+                            .h(px(1.0))
+                            .w_full()
+                            .flex_none()
+                            .bg(color_with_alpha(theme.frame_border, 0.7))
+                            .into_any_element(),
+                    );
+                }
+            }
+            "tabs" => {
+                let inline_new_tab = widgets.get(w_idx + 1).is_some_and(|next| next.trim() == "new_tab");
+                let tab_list = div()
+                    .id("sidebar-tabs-scroll")
+                    .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
+                    .flex()
+                    .when(!is_island, |el| el.flex_1())
+                    .flex_col()
+                    .gap(px(3.0))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(ws_header_opt.take())
+                    .children(tab_rows_opt.take().unwrap_or_default())
+                    .when(inline_new_tab, |el| el.child(make_new_tab_btn()));
+                sections.push(tab_list.into_any_element());
+                if inline_new_tab {
+                    w_idx += 1;
+                }
+            }
+            "new_tab" => {
+                sections.push(make_new_tab_btn().into_any_element());
+            }
+            "collapse" => {
+                let inset = sidebar_toggle_edge_inset(model.config.sidebar_width);
+                let is_right = model.config.tab_position == TabPosition::Right;
+                sections.push(
+                    div()
                         .flex()
                         .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .h(px(24.0))
-                        .px(px(6.0))
-                        .mt(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(header_bg)
-                        .border_l_2()
-                        .border_color(color(g_accent))
-                        .when(is_group_focused, |el| {
-                            el.border_1().border_l_2().border_color(color(accent))
-                        })
-                        .text_size(px(font_meta))
-                        .text_color(color(theme.text))
-                        .hover(|s| s.bg(color_with_alpha(g_accent, 0.22)))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                            window.prevent_default();
-                        })
-                        .on_click(cx.listener(move |state, _, window, cx| {
-                            handler(state, ChromeAction::ToggleTabGroup(group_id), window, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |state, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                menu_handler(
-                                    state,
-                                    ChromeAction::OpenGroupMenu {
-                                        group_id,
-                                        position: event.position,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .on_drag(dragged_group, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                        .drag_over::<DraggedChromeTabGroup>(move |style, _, _, _| {
-                            style.border_t_2().border_color(color(accent))
-                        })
-                        .drag_over::<DraggedChromeTab>(move |style, _, _, _| {
-                            style.border_t_2().border_color(color(accent))
-                        })
-                        .on_drop(cx.listener(move |state, dragged: &DraggedChromeTabGroup, window, cx| {
-                            drop_group_handler(
-                                state,
-                                ChromeAction::MoveTabGroupToGroup {
-                                    group_id: dragged.group_id,
-                                    target_group_id: group_id,
-                                },
-                                window,
-                                cx,
-                            );
-                        }))
-                        .on_drop(cx.listener(move |state, dragged: &DraggedChromeTab, window, cx| {
-                            if let Some(target) = first_view {
-                                drop_tab_handler(
-                                    state,
-                                    ChromeAction::MoveTabToView {
-                                        from: dragged.view,
-                                        target,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }))
-                        .child(
-                            div().flex().items_center().gap(px(5.0)).min_w_0().child(glyph).child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(label_text),
-                            ),
-                        )
-                        .child(div().text_color(color(theme.muted)).child(format!("{count}")))
+                        .w_full()
+                        .when(is_right, |el| el.justify_end().pr(px(inset)))
+                        .when(!is_right, |el| el.justify_start().pl(px(inset)))
+                        .child(render_sidebar_toggle_button("sb-toggle-collapse", model, false, cx, on_action))
                         .into_any_element(),
                 );
             }
-            if group.collapsed {
-                continue;
+            "workspaces" => {
+                sections.push(render_workspace_bar(model, accent, cx, on_action));
             }
+            _ => {}
         }
-        tab_rows.push(render_sidebar_tab_row(tab, total_tabs, model, accent, cx, on_action));
+        w_idx += 1;
     }
 
-    let tab_list = div()
-        .id("sidebar-tabs-scroll")
-        .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
-        .flex()
-        .when(!is_island, |el| el.flex_1())
-        .flex_col()
-        .gap(px(3.0))
-        .min_h_0()
-        .overflow_y_scroll()
-        .children(ws_header)
-        .children(tab_rows)
-        .child(new_tab_btn);
-
-    let focus_hint = model.tab_bar_focus.as_ref().map(|focus| {
-        let label = if focus.is_caret {
-            format!("SEL {} · d r u U p M f W Esc", focus.selection_count)
-        } else {
-            "TABS · j/k J/K v d r u R p f ⏎".to_owned()
-        };
-        div()
-            .flex_none()
-            .px(px(6.0))
-            .py(px(4.0))
-            .rounded(px(5.0))
-            .bg(color_with_alpha(accent, 0.14))
-            .border_1()
-            .border_color(color_with_alpha(accent, 0.45))
-            .text_size(px((font_meta - 0.5).max(9.0)))
-            .text_color(color(theme.text))
-            .truncate()
-            .child(label)
-    });
-
-    let footer = render_workspace_bar(model, accent, cx, on_action);
-
     container
-        .p(px(8.0))
+        .py(px(6.0))
+        .px(px(SIDEBAR_CONTAINER_PX))
         .gap(px(if is_island { 6.0 } else { 8.0 }))
-        .children(essentials)
-        .when(!is_island || !pinned.is_empty(), |el| {
-            el.child(div().h(px(1.0)).w_full().bg(color_with_alpha(theme.frame_border, 0.7)))
-        })
-        .child(tab_list)
-        .children(focus_hint)
-        .child(footer)
+        .children(sections)
         .into_any_element()
 }
 
@@ -1149,12 +1275,14 @@ fn render_sidebar_tab_row<S: 'static>(
     tab: &TabSummary,
     total: usize,
     model: &ChromeModel,
+    sidebar_surface: gpui::Rgba,
     accent: u32,
     cx: &Context<S>,
     on_action: &ActionHandler<S>,
 ) -> AnyElement {
     let theme = &model.config.theme;
     let font_ui = ui_font_size(theme);
+    let font_meta = meta_font_size(theme);
     let cached = model.favicon_cache.get(&tab.view);
     let title = format_tab_title(&model.config.tab_title_format, tab, total);
     let fallback = if tab.title.is_empty() {
@@ -1179,10 +1307,6 @@ fn render_sidebar_tab_row<S: 'static>(
         .tab_bar_focus
         .as_ref()
         .is_some_and(|f| f.selected_views.contains(&view));
-    let group_accent = tab
-        .group_id
-        .and_then(|gid| model.groups.iter().find(|g| g.id == gid))
-        .map(|g| g.accent);
     let row_bg = if is_selected {
         blend_colors(theme.tab_selected_bg, accent, 0.28)
     } else if tab.is_active {
@@ -1194,6 +1318,18 @@ fn render_sidebar_tab_row<S: 'static>(
     } else {
         color(theme.tab_bg)
     };
+    let fade_bg = if is_selected {
+        blend_colors(theme.tab_selected_bg, accent, 0.28)
+    } else if tab.is_active {
+        blend_colors(theme.tab_selected_bg, accent, 0.12)
+    } else if is_focused {
+        color(theme.tab_hover_bg)
+    } else {
+        sidebar_surface
+    };
+    let fade_transparent = fade_bg.alpha(0.0);
+    let hover_fade_bg = color(theme.tab_hover_bg);
+    let hover_fade_transparent = hover_fade_bg.alpha(0.0);
     let fg = if tab.is_active || is_focused || is_selected {
         theme.tab_selected_fg
     } else {
@@ -1212,7 +1348,12 @@ fn render_sidebar_tab_row<S: 'static>(
     let indicator_w = model.config.tab_indicator_width.max(0.0);
     let align_center = model.config.tab_title_alignment == "center";
     let align_right = model.config.tab_title_alignment == "right";
+    let has_status_icons =
+        tab.is_asking || tab.is_picture_in_picture || tab.is_playing_audio || tab.is_muted;
     let tooltip = tab_tooltip_card(tab, model, accent);
+    let has_custom_bg = is_selected || tab.is_active || is_focused;
+    let row_left_pad = pad.3.min(5.0);
+    let row_right_pad = if has_status_icons { 18.0 } else { 2.0 };
     div()
         .id(("sb-tab", tab.view))
         .when_some(tooltip, |el, card| {
@@ -1226,15 +1367,14 @@ fn render_sidebar_tab_row<S: 'static>(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(5.0))
         .min_h(px(34.0))
         .pt(px(pad.0))
-        .pr(px(pad.1))
+        .pr(px(row_right_pad))
         .pb(px(pad.2))
-        .pl(px(pad.3))
+        .pl(px(row_left_pad))
         .rounded(px(theme.tab_radius))
         .bg(row_bg)
-        .when(tab.group_id.is_some(), |row| row.ml(px(8.0)))
         .when(is_focused, |row| row.border_1().border_color(color(accent)))
         .when(!is_focused && is_selected, |row| {
             row.border_1().border_color(color_with_alpha(accent, 0.65))
@@ -1245,23 +1385,11 @@ fn render_sidebar_tab_row<S: 'static>(
         .when(!is_focused && !is_selected && !tab.is_active, |row| {
             row.hover(|style| style.bg(color(theme.tab_hover_bg)))
         })
-        .when_some(group_accent, |row, g_accent| {
+        .when(tab.is_active && indicator_w > 0.0 && tab.group_id.is_none(), |row| {
             row.child(
                 div()
                     .absolute()
-                    .left(px(0.0))
-                    .top(px(4.0))
-                    .bottom(px(4.0))
-                    .w(px(2.0))
-                    .rounded_full()
-                    .bg(color_with_alpha(g_accent, 0.85)),
-            )
-        })
-        .when(tab.is_active && indicator_w > 0.0, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left(px(2.0))
+                    .left(px(1.0))
                     .top(px(8.0))
                     .bottom(px(8.0))
                     .w(px(indicator_w))
@@ -1285,9 +1413,11 @@ fn render_sidebar_tab_row<S: 'static>(
         })
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .when(align_center, |el| el.text_center())
                 .when(align_right, |el| el.text_right())
                 .text_size(px(font_ui - 0.5))
@@ -1299,7 +1429,43 @@ fn render_sidebar_tab_row<S: 'static>(
                 .map(|el| crate::ui::theme::tab_font(el, theme, tab.is_active))
                 .when(tab.is_unloaded, |el| el.italic().opacity(0.6))
                 .text_color(color(if tab.is_unloaded { theme.muted } else { fg }))
-                .child(title),
+                .child(title)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(if has_status_icons { 0.0 } else { 15.0 }))
+                        .w(px(22.0))
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(fade_transparent, 0.0),
+                            linear_color_stop(fade_bg, 1.0),
+                        ))
+                        .when(!has_custom_bg, |el| {
+                            el.group_hover("sb-tab", |s| {
+                                s.bg(linear_gradient(
+                                    90.0,
+                                    linear_color_stop(hover_fade_transparent, 0.0),
+                                    linear_color_stop(hover_fade_bg, 1.0),
+                                ))
+                            })
+                        }),
+                )
+                .when(!has_status_icons, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(px(15.0))
+                            .bg(fade_bg)
+                            .when(!has_custom_bg, |s| {
+                                s.group_hover("sb-tab", |st| st.bg(hover_fade_bg))
+                            }),
+                    )
+                }),
         )
         .when(tab.is_asking, |row| {
             row.child(
@@ -1344,24 +1510,42 @@ fn render_sidebar_tab_row<S: 'static>(
         })
         .child(
             div()
-                .id(("sb-tab-close", view))
+                .absolute()
+                .right(px(2.0))
+                .top_0()
+                .bottom_0()
                 .flex()
-                .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(18.0))
-                .rounded(px(5.0))
-                .text_size(px(12.0))
-                .text_color(color(theme.muted))
-                .when(!tab.is_active, |close| close.opacity(0.0))
-                .group_hover("sb-tab", |style| style.opacity(1.0))
-                .hover(|style| style.bg(color(theme.hover)).text_color(color(theme.text)))
-                .child("×")
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |state, _, window, cx| {
-                    cx.stop_propagation();
-                    close_btn_handler(state, ChromeAction::CloseTab(view), window, cx);
-                })),
+                .min_w(px(16.0))
+                .child(
+                    div()
+                        .text_size(px((font_meta - 0.5).max(9.0)))
+                        .text_color(color(theme.muted))
+                        .group_hover("sb-tab", |style| style.opacity(0.0))
+                        .child(format!("{}", tab.index + 1)),
+                )
+                .child(
+                    div()
+                        .id(("sb-tab-close", view))
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .text_size(px(12.0))
+                        .text_color(color(theme.muted))
+                        .opacity(0.0)
+                        .group_hover("sb-tab", |style| style.opacity(1.0))
+                        .hover(|style| style.bg(color(theme.hover)).text_color(color(theme.text)))
+                        .child("×")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            cx.stop_propagation();
+                            close_btn_handler(state, ChromeAction::CloseTab(view), window, cx);
+                        })),
+                ),
         )
         .when(tab.is_loading || tab.has_error, |row| {
             row.child(
@@ -1439,6 +1623,56 @@ fn render_sidebar_tab_row<S: 'static>(
                 );
             }
         }))
+        .into_any_element()
+}
+
+fn render_sidebar_toggle_button<S: 'static>(
+    id: &'static str,
+    model: &ChromeModel,
+    is_rail: bool,
+    cx: &Context<S>,
+    on_action: &ActionHandler<S>,
+) -> AnyElement {
+    let theme = &model.config.theme;
+    let is_right = model.config.tab_position == TabPosition::Right;
+    let toggle_handler = on_action.clone();
+    let side_bar = div()
+        .flex_none()
+        .w(px(if is_rail { 2.0 } else { 4.0 }))
+        .h_full()
+        .rounded(px(1.0))
+        .bg(color_with_alpha(theme.muted, if is_rail { 0.45 } else { 0.9 }));
+    let icon = div()
+        .flex()
+        .items_center()
+        .gap(px(1.5))
+        .w(px(14.0))
+        .h(px(11.0))
+        .p(px(1.5))
+        .rounded(px(2.5))
+        .border_1()
+        .border_color(color(theme.muted))
+        .when(is_right, |el| el.flex_row_reverse())
+        .child(side_bar)
+        .child(div().flex_1());
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(SIDEBAR_TOGGLE_SIZE))
+        .rounded(px(7.0))
+        .hover(|style| style.bg(color(theme.tab_hover_bg)))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |state, _, window, cx| {
+            cx.stop_propagation();
+            toggle_handler(state, ChromeAction::ToggleSidebarCollapsed, window, cx);
+        }))
+        .child(icon)
         .into_any_element()
 }
 
@@ -1528,6 +1762,30 @@ fn render_workspace_bar<S: 'static>(
             })
     });
 
+    let scroll_handle = model.workspace_bar_scroll.clone();
+    let (can_scroll_left, can_scroll_right) = scroll_handle
+        .as_ref()
+        .map(|h| {
+            let offset_x = f32::from(h.offset().x);
+            let max_x = f32::from(h.max_offset().x);
+            (offset_x < -1.0, max_x > 1.0 && (-offset_x) < max_x - 1.0)
+        })
+        .unwrap_or((false, false));
+
+    let edge_indicator = |id: &'static str, glyph: &'static str| {
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(12.0))
+            .h(px(26.0))
+            .text_size(px(12.0))
+            .text_color(color(accent))
+            .child(glyph)
+    };
+
     div()
         .flex()
         .flex_none()
@@ -1543,9 +1801,21 @@ fn render_workspace_bar<S: 'static>(
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap(px(3.0))
-                .overflow_hidden()
-                .children(pills),
+                .gap(px(2.0))
+                .when(can_scroll_left, |el| el.child(edge_indicator("ws-more-left", "‹")))
+                .child(
+                    div()
+                        .id("ws-pills-scroll")
+                        .when_some(scroll_handle, |el, handle| el.track_scroll(&handle))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(3.0))
+                        .overflow_x_scroll()
+                        .children(pills),
+                )
+                .when(can_scroll_right, |el| el.child(edge_indicator("ws-more-right", "›"))),
         )
         .child(
             div()
@@ -1567,12 +1837,13 @@ fn render_workspace_bar<S: 'static>(
         .into_any_element()
 }
 
-/// Collapsed icon rail (50–56px wide, matching `tabrail.fret`).
+/// Collapsed icon rail matching the expanded sidebar geometry and group bars.
 #[allow(clippy::too_many_arguments)]
 fn render_icon_rail<S: 'static>(
     container: gpui::Stateful<Div>,
     model: &ChromeModel,
     is_island: bool,
+    sidebar_surface: gpui::Rgba,
     pinned: &[&TabSummary],
     regular: &[&TabSummary],
     accent: u32,
@@ -1580,66 +1851,230 @@ fn render_icon_rail<S: 'static>(
     on_action: &ActionHandler<S>,
 ) -> AnyElement {
     let theme = &model.config.theme;
-    let new_tab_handler = on_action.clone();
+    let font_ui = ui_font_size(theme);
 
-    let pinned_tiles = pinned
+    let pinned_tiles: Vec<AnyElement> = pinned
         .iter()
-        .map(|tab| render_rail_tile(tab, model, accent, cx, on_action));
+        .map(|tab| render_rail_tile(tab, model, accent, cx, on_action))
+        .collect();
     let mut regular_tiles: Vec<AnyElement> = Vec::new();
-    let mut seen_groups: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    for tab in regular {
+    let mut i = 0;
+    while i < regular.len() {
+        let tab = regular[i];
         if let Some(group_id) = tab.group_id
             && let Some(group) = model.groups.iter().find(|g| g.id == group_id)
-            && group.collapsed
         {
-            if seen_groups.insert(group_id) {
-                let count = regular.iter().filter(|t| t.group_id == Some(group_id)).count();
-                regular_tiles.push(render_rail_group_tile(group, count, model, accent, cx, on_action));
+            let mut end = i + 1;
+            while end < regular.len() && regular[end].group_id == Some(group_id) {
+                end += 1;
             }
+            let members = &regular[i..end];
+            let g_accent = group.accent;
+            if group.collapsed {
+                let tile = render_rail_group_tile(group, members.len(), model, accent, cx, on_action);
+                regular_tiles.push(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .items_center()
+                        .w_full()
+                        .pl(px(4.0))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(2.0))
+                                .bottom(px(2.0))
+                                .w(px(3.0))
+                                .rounded_full()
+                                .bg(color(g_accent)),
+                        )
+                        .child(tile)
+                        .into_any_element(),
+                );
+            } else {
+                let handler = on_action.clone();
+                let menu_handler = on_action.clone();
+                let drop_group_handler = on_action.clone();
+                let drop_tab_handler = on_action.clone();
+                let is_group_focused = model
+                    .tab_bar_focus
+                    .as_ref()
+                    .is_some_and(|f| f.focused_group_id == Some(group_id));
+                let label_text = match group.icon.as_deref().filter(|s| !s.is_empty()) {
+                    Some(icon) => format!("{icon} {}", group.name),
+                    None => group.name.clone(),
+                };
+                let dragged_group = DraggedChromeTabGroup {
+                    group_id,
+                    label: label_text.clone(),
+                    accent: g_accent,
+                    bg: theme.tab_selected_bg,
+                    fg: theme.tab_selected_fg,
+                };
+                let first_view = members.first().map(|t| t.view);
+                let fade_bg = if is_group_focused {
+                    let ov = color(g_accent);
+                    let t = 0.16_f32;
+                    gpui::Rgba {
+                        r: sidebar_surface.r * (1.0 - t) + ov.r * t,
+                        g: sidebar_surface.g * (1.0 - t) + ov.g * t,
+                        b: sidebar_surface.b * (1.0 - t) + ov.b * t,
+                        a: 1.0,
+                    }
+                } else {
+                    sidebar_surface
+                };
+                let fade_transparent = fade_bg.alpha(0.0);
+                let header = div()
+                    .id(("rail-group-hdr", group_id))
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w_full()
+                    .h(px(20.0))
+                    .px(px(2.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .rounded(px(4.0))
+                    .when(is_group_focused, |el| {
+                        el.bg(color_with_alpha(g_accent, 0.16))
+                            .border_1()
+                            .border_color(color(accent))
+                    })
+                    .text_size(px((font_ui - 2.0).max(10.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(g_accent))
+                    .hover(|s| s.bg(color_with_alpha(g_accent, 0.12)))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.prevent_default();
+                    })
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        handler(state, ChromeAction::ToggleTabGroup(group_id), window, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            menu_handler(
+                                state,
+                                ChromeAction::OpenGroupMenu {
+                                    group_id,
+                                    position: event.position,
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_drag(dragged_group, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    .drag_over::<DraggedChromeTabGroup>(move |style, _, _, _| {
+                        style.border_t_2().border_color(color(accent))
+                    })
+                    .drag_over::<DraggedChromeTab>(move |style, _, _, _| {
+                        style.border_t_2().border_color(color(accent))
+                    })
+                    .on_drop(cx.listener(move |state, dragged: &DraggedChromeTabGroup, window, cx| {
+                        drop_group_handler(
+                            state,
+                            ChromeAction::MoveTabGroupToGroup {
+                                group_id: dragged.group_id,
+                                target_group_id: group_id,
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+                    .on_drop(cx.listener(move |state, dragged: &DraggedChromeTab, window, cx| {
+                        if let Some(target) = first_view {
+                            drop_tab_handler(
+                                state,
+                                ChromeAction::MoveTabToView {
+                                    from: dragged.view,
+                                    target,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child(label_text)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(px(14.0))
+                            .bg(linear_gradient(
+                                90.0,
+                                linear_color_stop(fade_transparent, 0.0),
+                                linear_color_stop(fade_bg, 1.0),
+                            )),
+                    );
+                let member_tiles: Vec<AnyElement> = members
+                    .iter()
+                    .map(|t| render_rail_tile(t, model, accent, cx, on_action))
+                    .collect();
+                regular_tiles.push(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .w_full()
+                        .gap(px(4.0))
+                        .mt(px(2.0))
+                        .pl(px(4.0))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(2.0))
+                                .bottom(px(2.0))
+                                .w(px(3.0))
+                                .rounded_full()
+                                .bg(color(g_accent)),
+                        )
+                        .child(header)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(member_tiles),
+                        )
+                        .into_any_element(),
+                );
+            }
+            i = end;
             continue;
         }
         regular_tiles.push(render_rail_tile(tab, model, accent, cx, on_action));
+        i += 1;
     }
-    let pinned_separator = (!pinned.is_empty() && !regular.is_empty()).then(|| {
+    let make_rail_new_tab = || {
+        let new_tab_handler = on_action.clone();
         div()
-            .id("rail-pinned-separator")
+            .id("rail-new-tab")
+            .flex()
             .flex_none()
-            .w(px(28.0))
-            .h(px(1.0))
-            .my(px(2.0))
-            .bg(color_with_alpha(theme.overlay_border, 0.9))
-    });
-
-    let tab_scroll = div()
-        .id("rail-tabs-scroll")
-        .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
-        .flex()
-        .when(!is_island, |el| el.flex_1())
-        .flex_col()
-        .items_center()
-        .gap(px(6.0))
-        .min_h_0()
-        .overflow_y_scroll()
-        .children(pinned_tiles)
-        .children(pinned_separator)
-        .children(regular_tiles)
-        .child(
-            div()
-                .id("rail-new-tab")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(36.0))
-                .rounded(px(theme.tab_radius))
-                .text_size(px(16.0))
-                .text_color(color(theme.muted))
-                .hover(|style| style.bg(color(theme.tab_hover_bg)).text_color(color(theme.text)))
-                .child("+")
-                .on_click(cx.listener(move |state, _, window, cx| {
-                    new_tab_handler(state, ChromeAction::NewTab, window, cx);
-                })),
-        );
+            .items_center()
+            .justify_center()
+            .size(px(36.0))
+            .rounded(px(theme.tab_radius))
+            .text_size(px(16.0))
+            .text_color(color(theme.muted))
+            .hover(|style| style.bg(color(theme.tab_hover_bg)).text_color(color(theme.text)))
+            .child("+")
+            .on_click(cx.listener(move |state, _, window, cx| {
+                new_tab_handler(state, ChromeAction::NewTab, window, cx);
+            }))
+    };
 
     let ws_dots = (!model.workspaces.is_empty()).then(|| {
         div()
@@ -1714,13 +2149,106 @@ fn render_icon_rail<S: 'static>(
             }))
     });
 
+    let default_widgets = [
+        "pinned".to_owned(),
+        "tabs".to_owned(),
+        "new_tab".to_owned(),
+        "collapse".to_owned(),
+        "workspaces".to_owned(),
+    ];
+    let widgets: &[String] = if model.config.tabs_widgets.is_empty() {
+        &default_widgets
+    } else {
+        &model.config.tabs_widgets
+    };
+
+    let mut sections: Vec<AnyElement> = Vec::new();
+    let mut pinned_opt = Some(pinned_tiles);
+    let mut regular_opt = Some(regular_tiles);
+    let mut ws_opt = ws_dots;
+    let mut w_idx = 0;
+    while w_idx < widgets.len() {
+        let spec = widgets[w_idx].trim();
+        match spec {
+            "pinned" => {
+                if let Some(tiles) = pinned_opt.take()
+                    && !tiles.is_empty()
+                {
+                    sections.push(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(tiles)
+                            .into_any_element(),
+                    );
+                    sections.push(
+                        div()
+                            .id("rail-pinned-separator")
+                            .flex_none()
+                            .w(px(28.0))
+                            .h(px(1.0))
+                            .bg(color_with_alpha(theme.overlay_border, 0.9))
+                            .into_any_element(),
+                    );
+                }
+            }
+            "tabs" => {
+                let inline_new_tab = widgets.get(w_idx + 1).is_some_and(|next| next.trim() == "new_tab");
+                let tab_scroll = div()
+                    .id("rail-tabs-scroll")
+                    .when_some(model.tab_bar_scroll.clone(), |el, handle| el.track_scroll(&handle))
+                    .flex()
+                    .when(!is_island, |el| el.flex_1())
+                    .flex_col()
+                    .items_center()
+                    .w_full()
+                    .gap(px(4.0))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(regular_opt.take().unwrap_or_default())
+                    .when(inline_new_tab, |el| el.child(make_rail_new_tab()));
+                sections.push(tab_scroll.into_any_element());
+                if inline_new_tab {
+                    w_idx += 1;
+                }
+            }
+            "new_tab" => {
+                sections.push(make_rail_new_tab().into_any_element());
+            }
+            "collapse" => {
+                // Match expanded sidebar position: centered in the collapsed rail and pinned to the outer edge.
+                let inset = sidebar_toggle_edge_inset(model.config.sidebar_width);
+                let is_right = model.config.tab_position == TabPosition::Right;
+                sections.push(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .when(is_right, |el| el.justify_end().pr(px(inset)))
+                        .when(!is_right, |el| el.justify_start().pl(px(inset)))
+                        .child(render_sidebar_toggle_button("rail-toggle-expand", model, true, cx, on_action))
+                        .into_any_element(),
+                );
+            }
+            "workspaces" => {
+                if let Some(el) = ws_opt.take() {
+                    sections.push(el.into_any_element());
+                }
+            }
+            _ => {}
+        }
+        w_idx += 1;
+    }
+
     container
-        .py(px(8.0))
-        .px(px(4.0))
+        .py(px(6.0))
+        .px(px(SIDEBAR_CONTAINER_PX))
         .items_center()
         .gap(px(8.0))
-        .child(tab_scroll)
-        .children(ws_dots)
+        .children(sections)
         .into_any_element()
 }
 
@@ -1769,7 +2297,7 @@ fn render_rail_group_tile<S: 'static>(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(40.0))
+        .size(px(38.0))
         .rounded(px(theme.tab_radius))
         .bg(color_with_alpha(g_accent, if is_focused { 0.30 } else { 0.16 }))
         .border_1()
@@ -1781,26 +2309,16 @@ fn render_rail_group_tile<S: 'static>(
         .hover(|style| style.bg(color_with_alpha(g_accent, 0.26)))
         .child(
             div()
-                .absolute()
-                .left(px(0.0))
-                .top(px(6.0))
-                .bottom(px(6.0))
-                .w(px(3.0))
-                .rounded_full()
-                .bg(color(g_accent)),
-        )
-        .child(
-            div()
-                .text_size(px(15.0))
+                .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color(theme.text))
+                .text_color(color(g_accent))
                 .child(icon_text),
         )
         .child(
             div()
                 .absolute()
                 .top(px(2.0))
-                .right(px(4.0))
+                .right(px(3.0))
                 .text_size(px(8.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(theme.muted))
@@ -1901,10 +2419,6 @@ fn render_rail_tile<S: 'static>(
         with_alpha_u32(theme.frame_border, 0x10)
     };
 
-    let group_accent = tab
-        .group_id
-        .and_then(|gid| model.groups.iter().find(|g| g.id == gid))
-        .map(|g| g.accent);
     let tooltip = tab_tooltip_card(tab, model, accent);
     div()
         .id(("rail-tab", view))
@@ -1919,71 +2433,35 @@ fn render_rail_tile<S: 'static>(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(40.0))
+        .size(px(38.0))
         .rounded(px(theme.tab_radius))
         .bg(bg)
         .border_1()
         .border_color(color(border))
         .hover(|style| style.bg(color(theme.tab_hover_bg)))
-        .when_some(group_accent, |el, g_accent| {
-            let group_id = tab.group_id.unwrap_or(0);
-            let group_name = model
-                .groups
-                .iter()
-                .find(|g| g.id == group_id)
-                .map(|g| g.name.clone())
-                .unwrap_or_default();
-            let dragged_group = DraggedChromeTabGroup {
-                group_id,
-                label: group_name,
-                accent: g_accent,
-                bg: theme.tab_selected_bg,
-                fg: theme.tab_selected_fg,
-            };
-            el.child(
-                div()
-                    .id(("rail-group-bar", view))
-                    .absolute()
-                    .left(px(0.0))
-                    .top(px(4.0))
-                    .bottom(px(4.0))
-                    .w(px(7.0))
-                    .flex()
-                    .items_center()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_drag(dragged_group, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                    .child(
-                        div()
-                            .w(px(3.0))
-                            .h_full()
-                            .rounded_full()
-                            .bg(color(g_accent)),
-                    ),
-            )
-        })
         .child(
             div()
                 .absolute()
-                .top(px(2.0))
-                .left(px(4.0))
-                .text_size(px(8.0))
+                .top(px(1.0))
+                .right(px(2.5))
+                .text_size(px(7.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(if tab.is_active { accent } else { theme.muted }))
                 .child(format!("{}", tab.index + 1)),
         )
         .when(model.config.tab_favicons_show != "never", |el| {
             let builtin = super::BuiltinView::for_url(&tab.url).map(|(view, _)| view);
-            el.child(render_favicon_badge(
+            el.child(div().pt(px(3.0)).pr(px(1.0)).child(render_favicon_badge(
                 tab.favicon.as_ref(),
                 cached,
                 builtin,
                 label,
-                18.0,
+                16.0,
                 theme,
                 tab.is_active,
                 tab.is_unloaded,
                 accent,
-            ))
+            )))
         })
         .when(model.config.tab_favicons_show == "never", |el| {
             el.child(
@@ -1999,18 +2477,23 @@ fn render_rail_tile<S: 'static>(
                     )),
             )
         })
-        .when(tab.is_asking || tab.is_muted || tab.is_playing_audio, |el| {
-            let dot_color = if tab.is_asking {
-                theme.palette.yellow
-            } else if tab.is_muted {
-                theme.muted
-            } else {
-                accent
-            };
+        .when(tab.is_asking, |el| {
             el.child(
                 div()
                     .absolute()
                     .top(px(3.0))
+                    .left(px(3.0))
+                    .size(px(5.0))
+                    .rounded_full()
+                    .bg(color(theme.palette.yellow)),
+            )
+        })
+        .when(tab.is_muted || tab.is_playing_audio, |el| {
+            let dot_color = if tab.is_muted { theme.muted } else { accent };
+            el.child(
+                div()
+                    .absolute()
+                    .bottom(px(3.0))
                     .right(px(3.0))
                     .size(px(6.0))
                     .rounded_full()
@@ -2021,10 +2504,10 @@ fn render_rail_tile<S: 'static>(
             el.child(
                 div()
                     .absolute()
-                    .bottom(px(2.0))
-                    .left(px(6.0))
-                    .right(px(6.0))
-                    .h(px(2.5))
+                    .bottom(px(1.5))
+                    .left(px(10.0))
+                    .right(px(10.0))
+                    .h(px(2.0))
                     .rounded_full()
                     .bg(color(if tab.has_error {
                         theme.tab_indicator_error
@@ -2195,5 +2678,25 @@ mod tests {
         let (all_pinned, all_regular) = filter_workspace_tabs(&tabs, None);
         assert_eq!(all_pinned.len(), 1);
         assert_eq!(all_regular.len(), 2);
+    }
+
+    #[test]
+    fn effective_sidebar_target_width_uses_compact_rail_and_clamps_expanded() {
+        assert_eq!(effective_sidebar_target_width(220.0, false), 220.0);
+        assert_eq!(effective_sidebar_target_width(120.0, false), SIDEBAR_EXPANDED_THRESHOLD);
+        assert_eq!(effective_sidebar_target_width(220.0, true), SIDEBAR_RAIL_WIDTH);
+        assert_eq!(effective_sidebar_target_width(50.0, false), 50.0);
+        assert_eq!(effective_sidebar_target_width(30.0, true), 48.0);
+    }
+
+    #[test]
+    fn sidebar_toggle_edge_inset_centers_button_in_collapsed_rail() {
+        let inset = sidebar_toggle_edge_inset(220.0);
+        assert_eq!(inset, 9.5);
+        // Outer padding (3) + inset (9.5) + button (26) + inset (9.5) + outer padding (3) + border (1) = 52.
+        assert_eq!(
+            SIDEBAR_CONTAINER_PX * 2.0 + inset * 2.0 + SIDEBAR_TOGGLE_SIZE + 1.0,
+            SIDEBAR_RAIL_WIDTH
+        );
     }
 }

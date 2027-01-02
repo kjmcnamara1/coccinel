@@ -1,5 +1,5 @@
 [package]
-name = "fret_gpui"
+name = "fret"
 version = "0.2.1"
 edition = "2024"
 publish = false

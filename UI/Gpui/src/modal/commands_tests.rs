@@ -879,8 +879,27 @@ fn workspace_new_and_toggle_compact() {
             color: "#7aa2f7".to_owned()
         }
     );
-    assert_eq!(parse_one("tab-unload"), BrowserCommand::TabUnload { index: None });
-    assert_eq!(parse_one("tab-unload 3"), BrowserCommand::TabUnload { index: Some(3) });
+    assert_eq!(
+        parse_one("tab-unload"),
+        BrowserCommand::TabUnload {
+            index: None,
+            count: 1
+        }
+    );
+    assert_eq!(
+        parse_one("tab-unload 3"),
+        BrowserCommand::TabUnload {
+            index: Some(3),
+            count: 1
+        }
+    );
+    assert_eq!(
+        parse_with("tab-unload", Some(3)),
+        BrowserCommand::TabUnload {
+            index: None,
+            count: 3
+        }
+    );
     assert_eq!(parse_one("toggle-compact"), BrowserCommand::ToggleCompact);
     assert_eq!(parse_one("tab-bar-toggle"), BrowserCommand::ToggleCompact);
     assert_eq!(parse_one("tab-bar-focus"), BrowserCommand::FocusTabBar);
@@ -1183,80 +1202,7 @@ fn macro_record_and_run() {
     assert_eq!(invalid("macro-run"), "macro-run requires a register");
 }
 
-// --- Quickmarks and bookmarks ---
-
-#[test]
-fn quickmark_add_without_arguments_prompts_for_current_page() {
-    assert_eq!(
-        parse_one("quickmark-add"),
-        BrowserCommand::QuickmarkAdd { name: None, url: None }
-    );
-    assert_eq!(
-        parse_one("quickmark-add gh"),
-        BrowserCommand::QuickmarkAdd {
-            name: Some("gh".to_owned()),
-            url: None
-        }
-    );
-}
-
-#[test]
-fn quickmark_add_takes_url_then_name_like_fret() {
-    // The `quickmark-add` prompt is prefilled with the current URL, and the user types the name after it.
-    assert_eq!(
-        parse_one("quickmark-add https://github.com gh"),
-        BrowserCommand::QuickmarkAdd {
-            name: Some("gh".to_owned()),
-            url: Some("https://github.com".to_owned())
-        }
-    );
-}
-
-#[test]
-fn quickmark_del_name_or_all() {
-    assert_eq!(
-        parse_one("quickmark-del"),
-        BrowserCommand::QuickmarkDel { name: None, all: false }
-    );
-    assert_eq!(
-        parse_one("quickmark-del gh"),
-        BrowserCommand::QuickmarkDel {
-            name: Some("gh".to_owned()),
-            all: false
-        }
-    );
-    assert_eq!(
-        parse_one("quickmark-del --all"),
-        BrowserCommand::QuickmarkDel { name: None, all: true }
-    );
-}
-
-#[test]
-fn quickmark_load_name_and_target() {
-    assert_eq!(
-        parse_one("quickmark-load gh"),
-        BrowserCommand::QuickmarkLoad {
-            name: "gh".to_owned(),
-            target: OpenTarget::Current
-        }
-    );
-    assert_eq!(
-        parse_one("quickmark-load -t my docs"),
-        BrowserCommand::QuickmarkLoad {
-            name: "my docs".to_owned(),
-            target: OpenTarget::Tab
-        }
-    );
-    assert_eq!(
-        parse_one("quickmark-load -b gh"),
-        BrowserCommand::QuickmarkLoad {
-            name: "gh".to_owned(),
-            target: OpenTarget::TabBg
-        }
-    );
-    assert_eq!(invalid("quickmark-load"), "quickmark-load requires a name");
-    assert_eq!(invalid("quickmark-load -t"), "quickmark-load requires a name");
-}
+// --- Bookmarks ---
 
 #[test]
 fn bookmark_add_url_and_title() {
@@ -1308,7 +1254,7 @@ fn bookmark_load_url_and_target() {
             target: OpenTarget::Window
         }
     );
-    assert_eq!(invalid("bookmark-load"), "bookmark-load requires a URL");
+    assert_eq!(invalid("bookmark-load"), "bookmark-load requires a URL or name");
 }
 
 #[test]
@@ -1983,9 +1929,9 @@ fn cmd_set_text_keeps_flags_of_the_preset_command() {
         }
     );
     assert_eq!(
-        parse_one("cmd-set-text -s :quickmark-load -t"),
+        parse_one("cmd-set-text -s :bookmark-load -t"),
         BrowserCommand::CmdSetText {
-            text: ":quickmark-load -t".to_owned(),
+            text: ":bookmark-load -t".to_owned(),
             append_space: true
         }
     );
@@ -2096,10 +2042,10 @@ fn default_aliases_expand() {
         }
     );
     assert_eq!(
-        parse_one("quickmark-save gh"),
-        BrowserCommand::QuickmarkAdd {
-            name: Some("gh".to_owned()),
-            url: None
+        parse_one("bookmark-save https://example.com ex"),
+        BrowserCommand::BookmarkAdd {
+            url: Some("https://example.com".to_owned()),
+            title: Some("ex".to_owned())
         }
     );
 }
@@ -2320,9 +2266,6 @@ fn registry_lists_the_fret_command_set() {
         "jump-mark",
         "macro-record",
         "macro-run",
-        "quickmark-add",
-        "quickmark-del",
-        "quickmark-load",
         "bookmark-add",
         "bookmark-del",
         "bookmark-load",

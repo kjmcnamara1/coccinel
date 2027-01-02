@@ -182,6 +182,7 @@ pub enum BrowserCommand {
     TabOnly,
     TabUnload {
         index: Option<usize>,
+        count: u32,
     },
     Split {
         url: Option<String>,
@@ -279,18 +280,6 @@ pub enum BrowserCommand {
     MacroRun {
         register: char,
         count: u32,
-    },
-    QuickmarkAdd {
-        name: Option<String>,
-        url: Option<String>,
-    },
-    QuickmarkDel {
-        name: Option<String>,
-        all: bool,
-    },
-    QuickmarkLoad {
-        name: String,
-        target: OpenTarget,
     },
     BookmarkAdd {
         url: Option<String>,
@@ -869,7 +858,7 @@ impl CommandRegistry {
             ("w", "session-save"),
             ("h", "help"),
             ("undo", "tab-undo"),
-            ("quickmark-save", "quickmark-add"),
+            ("bookmark-save", "bookmark-add"),
         ] {
             default_aliases.insert(alias.to_owned(), expansion.to_owned());
         }
@@ -1309,7 +1298,10 @@ impl CommandRegistry {
             "tab-only" => BrowserCommand::TabOnly,
             "tab-unload" => {
                 let index = args.first().and_then(|s| s.parse::<usize>().ok());
-                BrowserCommand::TabUnload { index }
+                BrowserCommand::TabUnload {
+                    index,
+                    count: effective_count,
+                }
             }
             "split" => {
                 let flags = parse_flags(args)?;
@@ -1499,31 +1491,6 @@ impl CommandRegistry {
                     count: effective_count,
                 }
             }
-            // Fret order is `<url> <name>`; the no-name prompt prefills the URL and the user types the name.
-            "quickmark-add" => BrowserCommand::QuickmarkAdd {
-                name: args.last().cloned(),
-                url: (args.len() > 1).then(|| args[0].clone()),
-            },
-            "quickmark-del" => {
-                let flags = parse_flags(args)?;
-                BrowserCommand::QuickmarkDel {
-                    name: flags.positional.first().cloned(),
-                    all: flags.all,
-                }
-            }
-            "quickmark-load" => {
-                let flags = parse_flags(args)?;
-                let name = flags.positional.join(" ");
-                if name.is_empty() {
-                    return Err(CommandParseError::InvalidArguments(
-                        "quickmark-load requires a name".to_owned(),
-                    ));
-                }
-                BrowserCommand::QuickmarkLoad {
-                    name,
-                    target: open_target_from_flags(&flags),
-                }
-            }
             "bookmark-add" => BrowserCommand::BookmarkAdd {
                 url: args.first().cloned(),
                 title: (args.len() > 1).then(|| args[1..].join(" ")),
@@ -1540,7 +1507,7 @@ impl CommandRegistry {
                 let url = flags.positional.join(" ");
                 if url.is_empty() {
                     return Err(CommandParseError::InvalidArguments(
-                        "bookmark-load requires a URL".to_owned(),
+                        "bookmark-load requires a URL or name".to_owned(),
                     ));
                 }
                 BrowserCommand::BookmarkLoad {
@@ -2112,7 +2079,7 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
         ),
         CommandMeta::builtin(
             "tab-unload",
-            "Unload an inactive tab to free memory",
+            "Unload the current or indexed tab and following tabs to free memory",
             ":tab-unload [index]",
             &[],
         ),
@@ -2188,20 +2155,7 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
             &[],
         ),
         CommandMeta::builtin("macro-run", "Replay macro register", ":macro-run <reg|@> [count]", &[]),
-        CommandMeta::builtin("quickmark-add", "Add quickmark", ":quickmark-add [url] [name]", &[]),
-        CommandMeta::builtin(
-            "quickmark-del",
-            "Delete quickmark",
-            ":quickmark-del [--all] [name]",
-            &["--all"],
-        ),
-        CommandMeta::builtin(
-            "quickmark-load",
-            "Open quickmark",
-            ":quickmark-load [-t|-b|-w|-p] <name>",
-            &["-t", "-b", "-w", "-p"],
-        ),
-        CommandMeta::builtin("bookmark-add", "Add bookmark", ":bookmark-add [url] [title]", &[]),
+        CommandMeta::builtin("bookmark-add", "Add bookmark", ":bookmark-add [url] [name]", &[]),
         CommandMeta::builtin(
             "bookmark-del",
             "Delete bookmark",
@@ -2211,7 +2165,7 @@ fn builtin_command_metadata() -> Vec<CommandMeta> {
         CommandMeta::builtin(
             "bookmark-load",
             "Open bookmark",
-            ":bookmark-load [-t|-b|-w|-p] <url>",
+            ":bookmark-load [-t|-b|-w|-p] <name|url>",
             &["-t", "-b", "-w", "-p"],
         ),
         CommandMeta::builtin(

@@ -932,14 +932,7 @@ pub enum LuaAction {
     QueryBookmarks {
         request_id: u64,
     },
-    QueryQuickmarks {
-        request_id: u64,
-    },
     SetBookmarks {
-        request_id: Option<u64>,
-        items: Vec<(String, String)>,
-    },
-    SetQuickmarks {
         request_id: Option<u64>,
         items: Vec<(String, String)>,
     },

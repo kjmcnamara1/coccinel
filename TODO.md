@@ -2,17 +2,26 @@
 
 ## Picture in Picture
 
+- [x] right click menu
+- [x] gP keymap
+
 ## Organize/Bookmark Management
+
+- [ ] Nested folders
+- [ ] Colored labels
+- [ ] Load bookmark folder to tab group and save tab group to bookmark folder
 
 ## Status Bar
 
-- [ ] Back/Forward indicators/buttons
-- [ ] Ad block
+- [x] Back/Forward indicators/buttons
+- [x] Ad block
 - [ ] Extensions/plugins?
-- [ ] Site loading bar along long edge of statusbar
-- [ ] Remove tab n/N indicator
+- [x] Site loading bar along long edge of statusbar
+- [x] Remove tab n/N indicator
 - [ ] Mode pill?
-- [ ] Window close button?
+- [x] Window close button?
+
+- [ ] Fix what gets highlighted for different hint modes
 
 ## Website
 

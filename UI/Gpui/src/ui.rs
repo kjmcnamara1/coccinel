@@ -65,25 +65,29 @@ pub fn run() -> anyhow::Result<()> {
     }
     if cli.show_help {
         print!("{}", crate::config::USAGE);
-        // The engine options are Ladybird's, so its own help lists them when a Hub is known.
-        if let Some(hub_path) = &cli.hub_path {
-            std::process::Command::new(hub_path).arg("--help").status()?;
-        }
+        let ladybird_help = cli
+            .hub_path
+            .as_ref()
+            .and_then(|hub_path| std::process::Command::new(hub_path).arg("--help").output().ok())
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .map(|text| crate::config::format_ladybird_help(&text))
+            .unwrap_or_else(|| crate::config::LADYBIRD_HELP_FALLBACK.to_owned());
+        print!("{ladybird_help}");
         return Ok(());
     }
-    let hub_path = cli
-        .hub_path
-        .clone()
-        .context("pass --hub or set FRET_HUB to the path of the Hub")?;
+    let hub_path = cli.hub_path.clone().context(
+        "could not find ladybird-hub (checked next to fret, $FRET_BUILD/libexec, $PATH, and ~/.local/libexec; pass --hub or set FRET_HUB)",
+    )?;
 
     let app = fret::init_app_runtime(&cli)?;
-    let startup_tabs = fret::resolve_startup_tabs(&app, &cli);
+    let startup_session = fret::resolve_startup_session(&app, &cli);
     let is_private = cli.is_private || cli.target == Some(OpenTarget::Private);
     let is_app_mode = cli.app_url.is_some();
     let app_id = cli
         .app_url
         .as_deref()
-        .map(|raw| tabs::webapp_app_id(startup_tabs.first().map_or(raw, |tab| tab.url.as_str())));
+        .map(|raw| tabs::webapp_app_id(startup_session.tabs.first().map_or(raw, |tab| tab.url.as_str())));
     let profile = if cli.has_profile_option {
         HubProfile::FromArguments
     } else if let Some(dir) = cli.basedir.as_ref() {
@@ -132,7 +136,7 @@ pub fn run() -> anyhow::Result<()> {
                 is_private,
                 is_app_mode,
                 app_id,
-                startup_tabs,
+                startup_session,
                 cx,
             );
             if let Some(download) = ublock_download {
@@ -332,12 +336,12 @@ impl Shell {
 
     fn start_with_tabs(
         &mut self,
-        tabs: Vec<fret::StartupTab>,
+        session: fret::StartupSession,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         self.init_window_compositor(window, cx)?;
-        self.open_first_startup_tabs(tabs, window, cx)?;
+        self.open_first_startup_tabs(session, window, cx)?;
         self.finish_start(window, cx);
         Ok(())
     }

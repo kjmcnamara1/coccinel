@@ -808,39 +808,6 @@ impl LuaRuntime {
         Ok(self.drain_actions())
     }
 
-    pub fn resolve_quickmarks(
-        &mut self,
-        request_id: u64,
-        items: Option<Vec<(String, String)>>,
-        err: Option<&str>,
-    ) -> anyhow::Result<Vec<LuaAction>> {
-        let entry = self.state.borrow_mut().quickmarks_callbacks.remove(&request_id);
-        let Some(entry) = entry else {
-            return Ok(Vec::new());
-        };
-        let callback: Function = self.lua.registry_value(&entry.callback).map_err(map_lua_err)?;
-        let arg = match items {
-            Some(list) => {
-                let tbl = self
-                    .lua
-                    .create_table_with_capacity(list.len(), 0)
-                    .map_err(map_lua_err)?;
-                for (i, (name, url)) in list.into_iter().enumerate() {
-                    let row = self.lua.create_table_with_capacity(0, 2).map_err(map_lua_err)?;
-                    row.raw_set("name", name).map_err(map_lua_err)?;
-                    row.raw_set("url", url).map_err(map_lua_err)?;
-                    tbl.raw_set(i + 1, row).map_err(map_lua_err)?;
-                }
-                Value::Table(tbl)
-            }
-            None => Value::Nil,
-        };
-        let res = callback.call::<()>((arg, err.map(str::to_owned)));
-        let _ = self.lua.remove_registry_value(entry.callback);
-        res.map_err(|e| anyhow::anyhow!("fret.quickmarks callback error: {e}"))?;
-        Ok(self.drain_actions())
-    }
-
     pub fn resolve_set_marks(
         &mut self,
         request_id: u64,

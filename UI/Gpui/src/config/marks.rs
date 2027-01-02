@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Plain-text quickmarks and bookmarks storage with `.prev` backups on full replacement.
+//! Plain-text bookmarks storage with `.prev` backups on full replacement.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,110 +33,6 @@ fn backup_existing(path: &Path) -> anyhow::Result<Option<PathBuf>> {
     }
     fs::copy(path, &backup).with_context(|| format!("failed to back up {} to {}", path.display(), backup.display()))?;
     Ok(Some(backup))
-}
-
-/// Fret-compatible quickmarks file (`<config>/quickmarks`, one `name url` entry per line).
-#[derive(Clone, Debug)]
-pub struct Quickmarks {
-    path: PathBuf,
-    entries: BTreeMap<String, String>,
-}
-
-impl Quickmarks {
-    /// Loads quickmarks from `path`, returning an empty store when the file does not exist.
-    pub fn load(path: impl Into<PathBuf>) -> anyhow::Result<Self> {
-        let path = path.into();
-        let mut entries = BTreeMap::new();
-        if path.exists() {
-            let content =
-                fs::read_to_string(&path).with_context(|| format!("failed to read quickmarks {}", path.display()))?;
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                if let Some((name, url)) = trimmed.rsplit_once(char::is_whitespace) {
-                    let name = name.trim();
-                    let url = url.trim();
-                    if !name.is_empty() && !url.is_empty() {
-                        entries.insert(name.to_owned(), url.to_owned());
-                    }
-                }
-            }
-        }
-        Ok(Self { path, entries })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn backup_path(&self) -> PathBuf {
-        backup_path_for(&self.path)
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.entries.get(name).map(String::as_str)
-    }
-
-    pub fn list(&self) -> Vec<(String, String)> {
-        self.entries.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-    }
-
-    pub fn add(&mut self, name: impl Into<String>, url: impl Into<String>) -> anyhow::Result<()> {
-        let name = name.into().trim().to_owned();
-        let url = url.into().trim().to_owned();
-        ensure!(!name.is_empty(), "quickmark name cannot be empty");
-        ensure!(!url.is_empty(), "quickmark URL cannot be empty");
-        ensure!(
-            !name.contains('\n') && !url.contains('\n'),
-            "quickmark fields cannot contain newlines"
-        );
-        self.entries.insert(name, url);
-        self.save()
-    }
-
-    pub fn delete(&mut self, name: &str) -> anyhow::Result<bool> {
-        let removed = self.entries.remove(name).is_some();
-        if removed {
-            self.save()?;
-        }
-        Ok(removed)
-    }
-
-    /// Replaces all quickmarks, saving the previous file to `<path>.prev` if it existed.
-    pub fn replace(&mut self, items: Vec<(String, String)>) -> anyhow::Result<()> {
-        let mut next = BTreeMap::new();
-        for (name, url) in items {
-            let name = name.trim().to_owned();
-            let url = url.trim().to_owned();
-            if !name.is_empty() && !url.is_empty() {
-                next.insert(name, url);
-            }
-        }
-        backup_existing(&self.path)?;
-        self.entries = next;
-        self.save()
-    }
-
-    pub fn save(&self) -> anyhow::Result<()> {
-        let mut out = String::new();
-        for (name, url) in &self.entries {
-            out.push_str(name);
-            out.push(' ');
-            out.push_str(url);
-            out.push('\n');
-        }
-        write_atomic(&self.path, &out)
-    }
 }
 
 /// Fret-compatible plain-text bookmarks file (`<config>/bookmarks/urls`, one `url title` entry per line).
@@ -201,6 +96,23 @@ impl PlainBookmarks {
             .iter()
             .find(|(existing, _)| existing == url)
             .map(|(_, title)| title.as_str())
+    }
+
+    /// Resolves a bookmark by exact URL or case-insensitive custom name/title.
+    pub fn find_by_name_or_url(&self, query: &str) -> Option<&str> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|(url, _)| url == trimmed)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|(_, title)| !title.is_empty() && title.eq_ignore_ascii_case(trimmed))
+            })
+            .map(|(url, _)| url.as_str())
     }
 
     pub fn list(&self) -> Vec<(String, String)> {

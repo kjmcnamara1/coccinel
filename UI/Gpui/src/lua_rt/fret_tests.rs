@@ -1526,7 +1526,6 @@ fn host_data_callbacks_receive_errors() {
         r#"
         fret.history("q", function(e, err) fret.notify("h " .. tostring(e) .. " " .. err) end)
         fret.set_bookmarks({}, function(ok, err) fret.notify("b " .. tostring(ok) .. " " .. err) end)
-        fret.set_quickmarks({ { name = "g", url = "https://g.test" } })
         "#,
     );
     let hist = match &actions[0] {
@@ -1543,13 +1542,6 @@ fn host_data_callbacks_receive_errors() {
         }
         other => panic!("unexpected {other:?}"),
     };
-    assert_eq!(
-        actions[2],
-        LuaAction::SetQuickmarks {
-            request_id: None,
-            items: vec![("g".to_owned(), "https://g.test".to_owned())],
-        }
-    );
     assert_eq!(
         notes(&rt.resolve_history(hist, None, Some("db")).unwrap()),
         vec!["h nil db"]
@@ -1598,9 +1590,7 @@ try("c_write", function() c.a.b = 1 end)
 try("c_read", function() local _ = c.a.b end)
 try("history", function() fret.history("x", function() end) end)
 try("bookmarks", function() fret.bookmarks(function() end) end)
-try("quickmarks", function() fret.quickmarks(function() end) end)
 try("set_bookmarks", function() fret.set_bookmarks({}) end)
-try("set_quickmarks", function() fret.set_quickmarks({}) end)
 try("ui_css", function() fret.ui.css("a{}") end)
 try("page_type", function() fret.page.type("x") end)
 try("page_key", function() fret.page.key("x") end)
@@ -1653,9 +1643,7 @@ fn unapproved_plugin_is_denied_every_gated_api() {
         ("c_read", "settings"),
         ("history", "history"),
         ("bookmarks", "history"),
-        ("quickmarks", "history"),
         ("set_bookmarks", "marks"),
-        ("set_quickmarks", "marks"),
         ("ui_css", "ui"),
         ("page_type", "pages"),
         ("page_key", "pages"),
@@ -2382,9 +2370,7 @@ fn lua_types_list_every_mode_event_and_api_function() {
         "fret.open",
         "fret.history",
         "fret.bookmarks",
-        "fret.quickmarks",
         "fret.set_bookmarks",
-        "fret.set_quickmarks",
         "fret.answer_fileselect",
         "fret.spawn",
         "fret.which",

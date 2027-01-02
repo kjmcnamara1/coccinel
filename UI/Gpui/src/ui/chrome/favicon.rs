@@ -19,6 +19,7 @@ use crate::ui::theme::{blend_colors, color, color_with_alpha, with_alpha_u32};
 
 thread_local! {
     static BUILTIN_ICON_CACHE: RefCell<HashMap<(u8, u32), Arc<RenderImage>>> = RefCell::new(HashMap::new());
+    static CHEVRON_ICON_CACHE: RefCell<HashMap<(bool, u32), Arc<RenderImage>>> = RefCell::new(HashMap::new());
     static GRAYSCALE_FAVICON_CACHE: RefCell<HashMap<usize, (Weak<RenderImage>, Arc<RenderImage>)>> =
         RefCell::new(HashMap::new());
 }
@@ -90,6 +91,41 @@ fn builtin_icon_image(view: BuiltinView, fg_rgba: u32) -> Option<Arc<RenderImage
     let rendered = image.to_image_data(svg_renderer).ok()?;
     BUILTIN_ICON_CACHE.with(|cache| cache.borrow_mut().insert(key, rendered.clone()));
     Some(rendered)
+}
+
+/// Renders a cached crisp SVG chevron pointing down when expanded or right when collapsed.
+pub(super) fn render_chevron_icon(expanded: bool, fg_rgba: u32, size: f32) -> AnyElement {
+    let key = (expanded, fg_rgba);
+    let image = CHEVRON_ICON_CACHE
+        .with(|cache| cache.borrow().get(&key).cloned())
+        .or_else(|| {
+            let hex = format!("#{:06x}", fg_rgba >> 8);
+            let points = if expanded { "6 9 12 15 18 9" } else { "9 6 15 12 9 18" };
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="{hex}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="{points}"/></svg>"#
+            );
+            let img_data = Image::from_bytes(ImageFormat::Svg, svg.into_bytes());
+            let svg_renderer = SvgRenderer::new(Arc::new(()));
+            let rendered = img_data.to_image_data(svg_renderer).ok()?;
+            CHEVRON_ICON_CACHE.with(|cache| cache.borrow_mut().insert(key, rendered.clone()));
+            Some(rendered)
+        });
+    match image {
+        Some(rendered) => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .child(img(rendered).size(px(size)).object_fit(ObjectFit::Contain))
+            .into_any_element(),
+        None => div()
+            .flex_none()
+            .text_size(px(size))
+            .text_color(color(fg_rgba))
+            .child(if expanded { "⌄" } else { "›" })
+            .into_any_element(),
+    }
 }
 
 const MAX_FAVICON_DIMENSION: u32 = 4096;

@@ -23,7 +23,7 @@ use gpui::{
 };
 
 use crate::config::{
-    CliOptions, Config, ConfigPaths, ConfigWatcher, PlainBookmarks, Quickmarks, Session, SessionSaveOutcome,
+    CliOptions, Config, ConfigPaths, ConfigWatcher, PlainBookmarks, Session, SessionSaveOutcome,
     SessionStore, SessionTab, SessionWindow, SettingType, WatchKind, all_settings, setting_names,
 };
 use crate::contract::{
@@ -36,7 +36,7 @@ use crate::input;
 use crate::lua_rt::{self, LuaRuntime, LuaRuntimeConfig};
 use crate::modal::{
     BindingOrigin, BrowserCommand, CaretCommand, CommandHistory, CompletionData, CompletionState, FocusDirection,
-    HintKeyAction, ModalEngine, ModalOutcome, OtherWindowTabEntry, PromptKeyAction, QuickmarkEntry,
+    HintKeyAction, ModalEngine, ModalOutcome, OtherWindowTabEntry, PromptKeyAction,
     ScrollDirection as ModalScrollDir, SearchEngineEntry, SettingEntry as ModalSettingEntry, TabEntry,
     TabFocusTarget, TabMoveTarget, WindowEntry, YankTarget, fzf_score, generate_completions, parse_key,
 };
@@ -76,7 +76,6 @@ type LuaBindingEntry = (Mode, String, String, Option<String>, Option<String>);
 /// Application-wide state shared by all windows on the main UI thread.
 pub(super) struct AppRuntime {
     pub(super) config: Config,
-    pub(super) quickmarks: Quickmarks,
     pub(super) plain_bookmarks: PlainBookmarks,
     pub(super) sessions: SessionStore,
     pub(super) lua: LuaRuntime,
@@ -226,8 +225,6 @@ pub(super) fn generate_lua_types_for_cli() -> String {
 pub(super) fn init_app_runtime(cli: &CliOptions) -> anyhow::Result<Rc<RefCell<AppRuntime>>> {
     let paths = cli.config_paths();
     let config = Config::load(paths.clone())?;
-    let quickmarks = Quickmarks::load(&paths.quickmarks_file)
-        .with_context(|| format!("could not load quickmarks from {}", paths.quickmarks_file.display()))?;
     let plain_bookmarks = PlainBookmarks::load(&paths.bookmarks_urls_file)
         .with_context(|| format!("could not load bookmarks from {}", paths.bookmarks_urls_file.display()))?;
     let sessions = SessionStore::new(&paths.sessions_dir);
@@ -238,7 +235,6 @@ pub(super) fn init_app_runtime(cli: &CliOptions) -> anyhow::Result<Rc<RefCell<Ap
 
     let mut runtime = AppRuntime {
         config,
-        quickmarks,
         plain_bookmarks,
         sessions,
         lua,
@@ -309,8 +305,10 @@ pub(super) struct StartupTab {
     pub(super) url: String,
     pub(super) title: String,
     pub(super) pinned: bool,
+    pub(super) muted: bool,
     pub(super) active: bool,
     pub(super) lazy: bool,
+    pub(super) group_id: Option<u64>,
     pub(super) favicon: Option<FaviconBitmap>,
 }
 
@@ -320,44 +318,72 @@ impl StartupTab {
             url,
             title: String::new(),
             pinned: false,
+            muted: false,
             active: false,
             lazy: false,
+            group_id: None,
             favicon: None,
         }
     }
 }
 
-/// Resolves startup tabs from `--app`, CLI arguments, saved session, start pages, or default page.
-pub(super) fn resolve_startup_tabs(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptions) -> Vec<StartupTab> {
+/// Startup tabs and tab groups restored for the initial browser window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct StartupSession {
+    pub(super) tabs: Vec<StartupTab>,
+    pub(super) groups: Vec<TabGroupInfo>,
+}
+
+/// Resolves startup tabs and tab groups from `--app`, CLI arguments, saved session, start pages, or default page.
+pub(super) fn resolve_startup_session(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptions) -> StartupSession {
     let runtime = app.borrow();
     if let Some(app_url) = &cli.app_url {
-        return vec![StartupTab::from_url(resolve_open_url(&runtime.config, app_url))];
+        return StartupSession {
+            tabs: vec![StartupTab::from_url(resolve_open_url(&runtime.config, app_url))],
+            groups: Vec::new(),
+        };
     }
     if !cli.urls.is_empty() {
-        return cli
-            .urls
-            .iter()
-            .map(|raw| StartupTab::from_url(resolve_open_url(&runtime.config, raw)))
-            .collect();
+        return StartupSession {
+            tabs: cli
+                .urls
+                .iter()
+                .map(|raw| StartupTab::from_url(resolve_open_url(&runtime.config, raw)))
+                .collect(),
+            groups: Vec::new(),
+        };
     }
     if runtime.config.auto_save_session() {
         let name = runtime.config.session_default_name();
         if runtime.sessions.exists(name)
             && let Ok(session) = runtime.sessions.load(name)
         {
-            let saved: Vec<SessionTab> = session
-                .windows
-                .into_iter()
-                .flat_map(|window| window.tabs.into_iter())
-                .filter(|tab| !tab.url.is_empty())
-                .collect();
-            if !saved.is_empty() {
-                let active_index = saved.iter().position(|tab| tab.active).unwrap_or(0);
+            let mut saved_tabs: Vec<(SessionTab, Option<u64>)> = Vec::new();
+            let mut groups: Vec<TabGroupInfo> = Vec::new();
+            let mut next_group_id: u64 = 1;
+            for window in session.windows {
+                let mut id_map: BTreeMap<u64, u64> = BTreeMap::new();
+                for group in window.groups {
+                    let mapped_id = next_group_id;
+                    next_group_id += 1;
+                    id_map.insert(group.id, mapped_id);
+                    groups.push(TabGroupInfo { id: mapped_id, ..group });
+                }
+                for tab in window.tabs {
+                    if tab.url.is_empty() {
+                        continue;
+                    }
+                    let mapped_group = tab.group_id.and_then(|gid| id_map.get(&gid).copied());
+                    saved_tabs.push((tab, mapped_group));
+                }
+            }
+            if !saved_tabs.is_empty() {
+                let active_index = saved_tabs.iter().position(|(tab, _)| tab.active).unwrap_or(0);
                 let lazy_restore = runtime.config.session_lazy_restore();
-                return saved
+                let tabs = saved_tabs
                     .into_iter()
                     .enumerate()
-                    .map(|(idx, tab)| {
+                    .map(|(idx, (tab, group_id))| {
                         let is_active = idx == active_index;
                         let favicon = tab
                             .favicon_key
@@ -367,28 +393,46 @@ pub(super) fn resolve_startup_tabs(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptio
                             url: tab.url,
                             title: tab.title,
                             pinned: tab.pinned,
+                            muted: tab.muted,
                             active: is_active,
                             lazy: lazy_restore && !is_active,
+                            group_id,
                             favicon,
                         }
                     })
                     .collect();
+                return StartupSession { tabs, groups };
             }
         }
     }
     let start_pages = runtime.config.start_pages();
     if !start_pages.is_empty() {
-        return start_pages
-            .iter()
-            .cloned()
-            .map(StartupTab::from_url)
-            .collect();
+        return StartupSession {
+            tabs: start_pages
+                .iter()
+                .cloned()
+                .map(StartupTab::from_url)
+                .collect(),
+            groups: Vec::new(),
+        };
     }
     let default_page = runtime.config.default_page();
     if !default_page.is_empty() {
-        return vec![StartupTab::from_url(default_page.to_owned())];
+        return StartupSession {
+            tabs: vec![StartupTab::from_url(default_page.to_owned())],
+            groups: Vec::new(),
+        };
     }
-    vec![StartupTab::from_url(super::BLANK_PAGE.to_owned())]
+    StartupSession {
+        tabs: vec![StartupTab::from_url(super::BLANK_PAGE.to_owned())],
+        groups: Vec::new(),
+    }
+}
+
+/// Resolves startup tabs from `--app`, CLI arguments, saved session, start pages, or default page.
+#[cfg(test)]
+pub(super) fn resolve_startup_tabs(app: &Rc<RefCell<AppRuntime>>, cli: &CliOptions) -> Vec<StartupTab> {
+    resolve_startup_session(app, cli).tabs
 }
 
 /// Resolves startup URLs from `--app`, CLI arguments, saved session, start pages, or default page.
@@ -486,6 +530,12 @@ enum PendingA11y {
     FollowSearchMatch {
         open_in_new_tab: bool,
     },
+    SetMark {
+        register: char,
+    },
+    JumpMark {
+        register: char,
+    },
     Blur,
 }
 
@@ -517,9 +567,11 @@ pub(super) struct FretState {
     pub(super) groups: Vec<TabGroupInfo>,
     pub(super) compact: bool,
     pub(super) sidebar_collapsed: bool,
+    pub(super) sidebar_width_anim: Option<(f32, f32, Instant)>,
     pub(super) tab_bar_focus: TabBarFocusState,
     pub(super) tab_bar_focus_handle: Option<FocusHandle>,
     pub(super) tab_bar_scroll: ScrollHandle,
+    pub(super) workspace_bar_scroll: ScrollHandle,
     pub(super) tab_bar_hover_revealed: bool,
     pub(super) tab_bar_hide_at: Option<Instant>,
     pub(super) tab_bar_force_visible: bool,
@@ -601,9 +653,11 @@ impl FretState {
             groups: Vec::new(),
             compact: false,
             sidebar_collapsed,
+            sidebar_width_anim: None,
             tab_bar_focus: TabBarFocusState::default(),
             tab_bar_focus_handle: None,
             tab_bar_scroll: ScrollHandle::new(),
+            workspace_bar_scroll: ScrollHandle::new(),
             tab_bar_hover_revealed: false,
             tab_bar_hide_at: None,
             tab_bar_force_visible: false,
@@ -804,9 +858,8 @@ impl Shell {
             shell.toggle_tab_bar_visibility(window, cx);
         }))
         .on_action(cx.listener(|shell, _: &ToggleSidebarCollapsed, window, cx| {
-            shell.fret.sidebar_collapsed = !shell.fret.sidebar_collapsed;
-            shell.sync_views(window);
-            cx.notify();
+            let next = !shell.fret.sidebar_collapsed;
+            shell.set_sidebar_collapsed(next, window, cx);
         }))
         .on_action(cx.listener(|shell, _: &FocusTabBar, window, cx| {
             shell.focus_tab_bar(window, cx);
@@ -1102,8 +1155,10 @@ impl Shell {
                     url: pane.state.url.clone(),
                     title: pane.state.title.clone(),
                     pinned: pane.is_pinned,
+                    muted: pane.is_muted,
                     active: index == self.active,
                     workspace_id: pane.workspace_id,
+                    group_id: pane.group_id,
                     scroll_y: 0.0,
                     view_id: pane.view,
                     private: self.is_private,
@@ -1119,6 +1174,7 @@ impl Shell {
                 private: self.is_private,
                 tabs,
                 workspaces: self.fret.workspaces.clone(),
+                groups: self.fret.groups.clone(),
                 split_layout: self.fret.split_root.clone(),
             }],
         }
@@ -1566,40 +1622,12 @@ impl Shell {
                 false
             }
             ModalOutcome::MarkSet(reg) => {
-                if let Some(pane) = self.panes.get(self.active) {
-                    let url = pane.state.url.clone();
-                    let tab_id = pane.view;
-                    if let Err(error) = self.fret.modal.marks_mut().set(tab_id, reg, url, 0.0, 0.0) {
-                        self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
-                    } else {
-                        self.push_status_message(MessageLevel::Info, "marks", format!("Mark '{reg}' set"));
-                    }
-                }
+                self.set_mark_with_tree(reg, cx);
                 cx.notify();
                 false
             }
             ModalOutcome::MarkJump(reg) => {
-                if let Some(pane) = self.panes.get(self.active) {
-                    let tab_id = pane.view;
-                    let current_url = pane.state.url.clone();
-                    match self.fret.modal.marks_mut().jump(tab_id, reg, &current_url, 0.0, 0.0) {
-                        Ok(crate::modal::MarkTarget::Local(mark)) => {
-                            let url = mark.url;
-                            self.load_url(tab_id, &url);
-                        }
-                        Ok(crate::modal::MarkTarget::Global(mark)) => {
-                            let url = mark.url;
-                            if let Some(existing) = self.panes.iter().position(|p| p.state.url == url) {
-                                self.select_tab(existing, window, cx);
-                            } else {
-                                self.load_url(tab_id, &url);
-                            }
-                        }
-                        Err(error) => {
-                            self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
-                        }
-                    }
-                }
+                self.jump_mark_with_tree(reg, window, cx);
                 cx.notify();
                 false
             }
@@ -1758,7 +1786,14 @@ impl Shell {
         self.finish_composition();
         let initial_text = initial.to_owned();
         let cursor_end = initial_text.len();
-        let theme = self.fret.app.borrow().config.theme();
+        let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
         let field = cx.new(|cx| {
             let mut field = TextField::new(initial_text.clone(), cx);
             field.placeholder = if is_search { "Search in page" } else { "Enter command" };
@@ -2116,12 +2151,6 @@ impl Shell {
                 })
                 .collect();
             let themes = app.config.available_themes();
-            let quickmarks = app
-                .quickmarks
-                .list()
-                .into_iter()
-                .map(|(name, url)| QuickmarkEntry { name, url })
-                .collect();
             let search_engines = app
                 .config
                 .search_engine_list()
@@ -2160,7 +2189,6 @@ impl Shell {
                 other_windows,
                 other_window_tabs,
                 search_engines,
-                quickmarks,
                 bookmarks,
                 history,
                 sessions,
@@ -2196,6 +2224,87 @@ impl Shell {
                 hub.find_in_page_previous_match(view);
             }
         });
+    }
+
+    fn set_mark_with_tree(&mut self, register: char, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get(self.active) else {
+            return;
+        };
+        let (tab_id, url) = (pane.view, pane.state.url.clone());
+        let (scroll_x, scroll_y) = if register.is_ascii_lowercase() {
+            let Some(tree) = self.fresh_accessibility_tree(tab_id, PendingA11y::SetMark { register }) else {
+                return;
+            };
+            tree.scroll_offset()
+        } else {
+            (0.0, 0.0)
+        };
+        if let Err(error) = self.fret.modal.marks_mut().set(tab_id, register, url, scroll_x, scroll_y) {
+            self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
+        } else {
+            self.push_status_message(MessageLevel::Info, "marks", format!("Mark '{register}' set"));
+        }
+        cx.notify();
+    }
+
+    fn jump_mark_with_tree(&mut self, register: char, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get(self.active) else {
+            return;
+        };
+        let (tab_id, current_url) = (pane.view, pane.state.url.clone());
+        let Some(target) = self.fret.modal.marks().get(tab_id, register) else {
+            let message = if crate::modal::Marks::is_valid_jump_register(register) {
+                format!("mark '{register}' is not set")
+            } else {
+                format!("invalid mark register '{register}'")
+            };
+            self.push_status_message(MessageLevel::Warning, "marks", message);
+            cx.notify();
+            return;
+        };
+        match target {
+            crate::modal::MarkTarget::Global(mark) => {
+                let _ = self.fret.modal.marks_mut().jump(tab_id, register, &current_url, 0.0, 0.0);
+                let url = mark.url;
+                if let Some(existing) = self.panes.iter().position(|p| p.state.url == url) {
+                    self.select_tab(existing, window, cx);
+                } else {
+                    self.load_url(tab_id, &url);
+                }
+            }
+            crate::modal::MarkTarget::Local(mark) if mark.url != current_url => {
+                let _ = self.fret.modal.marks_mut().jump(tab_id, register, &current_url, 0.0, 0.0);
+                self.load_url(tab_id, &mark.url);
+            }
+            crate::modal::MarkTarget::Local(_) => {
+                let Some(tree) = self.fresh_accessibility_tree(tab_id, PendingA11y::JumpMark { register }) else {
+                    return;
+                };
+                let (current_x, current_y) = tree.scroll_offset();
+                if let Ok(crate::modal::MarkTarget::Local(mark)) =
+                    self.fret
+                        .modal
+                        .marks_mut()
+                        .jump(tab_id, register, &current_url, current_x, current_y)
+                {
+                    let dx = mark.scroll_x - current_x;
+                    let dy = mark.scroll_y - current_y;
+                    if dx.abs() >= 1.0 || dy.abs() >= 1.0 {
+                        let scroll_cfg = {
+                            let app = self.fret.app.borrow();
+                            ScrollConfig {
+                                smooth: false,
+                                ..ScrollConfig::from_config(&app.config, Some(&current_url))
+                            }
+                        };
+                        let vp = self.active_viewport_css();
+                        let anchor = ((vp.width * 0.5) as i32, (vp.height * 0.5) as i32);
+                        self.execute_scroll_plan(scroll_px(dx, dy, anchor, scroll_cfg), cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn scroll_to_perc_with_tree(&mut self, perc: f64, horizontal: bool, cx: &mut Context<Self>) {
@@ -3153,9 +3262,28 @@ impl Shell {
                     self.remove_tab(idx, window, cx);
                 }
             }
-            BrowserCommand::TabUnload { index } => {
-                let target_idx = index.map(|n| n.saturating_sub(1)).unwrap_or(self.active);
-                self.unload_tab_at(target_idx, true);
+            BrowserCommand::TabUnload { index, count } => {
+                let real_indices = self.real_tab_indices();
+                let start_pos = match index {
+                    Some(n) => {
+                        let wanted = n.saturating_sub(1);
+                        real_indices
+                            .iter()
+                            .position(|&p| p == wanted)
+                            .or_else(|| (wanted < real_indices.len()).then_some(wanted))
+                    }
+                    None => real_indices.iter().position(|&p| p == self.active),
+                };
+                let Some(start_pos) = start_pos else {
+                    return;
+                };
+                let target_views: Vec<ViewId> = real_indices
+                    .iter()
+                    .skip(start_pos)
+                    .take(count.max(1) as usize)
+                    .map(|&idx| self.panes[idx].view)
+                    .collect();
+                self.unload_tabs_by_views(&target_views, true, window, cx);
                 cx.notify();
             }
             BrowserCommand::Split { url, direction } => self.split_active_pane(url, direction, window, cx),
@@ -3222,6 +3350,9 @@ impl Shell {
                 };
                 if let Some(id) = id {
                     self.fret.active_workspace_id = id;
+                    if let Some(pos) = self.fret.workspaces.iter().position(|w| w.id == id) {
+                        self.fret.workspace_bar_scroll.scroll_to_item(pos);
+                    }
                     if let Some(idx) = self
                         .panes
                         .iter()
@@ -3301,7 +3432,14 @@ impl Shell {
                 };
                 match color {
                     Some(color) => {
-                        let theme = self.fret.app.borrow().config.theme();
+                        let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
                         if let Some(rgba) = parse_accent_color(&color, &theme) {
                             if let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id) {
                                 group.accent = rgba;
@@ -3352,7 +3490,14 @@ impl Shell {
             }
             BrowserCommand::WorkspaceColor { color } => {
                 let ws_id = self.fret.active_workspace_id;
-                let theme = self.fret.app.borrow().config.theme();
+                let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
                 if let Some(rgba) = parse_accent_color(&color, &theme) {
                     if let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id) {
                         ws.accent = rgba;
@@ -3399,6 +3544,9 @@ impl Shell {
                 }
                 if self.fret.active_workspace_id == delete_id {
                     self.fret.active_workspace_id = fallback_id;
+                    if let Some(pos) = self.fret.workspaces.iter().position(|w| w.id == fallback_id) {
+                        self.fret.workspace_bar_scroll.scroll_to_item(pos);
+                    }
                     if let Some(idx) = self
                         .panes
                         .iter()
@@ -3418,9 +3566,8 @@ impl Shell {
                 self.toggle_tab_bar_visibility(window, cx);
             }
             BrowserCommand::ToggleSidebarCollapsed => {
-                self.fret.sidebar_collapsed = !self.fret.sidebar_collapsed;
-                self.sync_views(window);
-                cx.notify();
+                let next = !self.fret.sidebar_collapsed;
+                self.set_sidebar_collapsed(next, window, cx);
             }
             BrowserCommand::FocusTabBar => self.focus_tab_bar(window, cx),
             BrowserCommand::WindowNew { url, private } => {
@@ -3509,16 +3656,10 @@ impl Shell {
                 }
             }
             BrowserCommand::SetMark { register } => {
-                if let Some(pane) = self.panes.get(self.active) {
-                    let (view, url) = (pane.view, pane.state.url.clone());
-                    if let Err(error) = self.fret.modal.marks_mut().set(view, register, url, 0.0, 0.0) {
-                        self.push_status_message(MessageLevel::Warning, "marks", error.to_string());
-                    }
-                }
+                self.set_mark_with_tree(register, cx);
             }
             BrowserCommand::JumpMark { register } => {
-                let outcome = ModalOutcome::MarkJump(register);
-                self.handle_modal_outcome(outcome, "", window, cx);
+                self.jump_mark_with_tree(register, window, cx);
             }
             BrowserCommand::MacroRecord { register } => match register {
                 Some(reg) => {
@@ -3541,52 +3682,28 @@ impl Shell {
                     self.handle_modal_outcome(ModalOutcome::MacroRun(register), "", window, cx);
                 }
             }
-            BrowserCommand::QuickmarkAdd { name, url } => {
-                let url = url.unwrap_or_else(|| self.active_url());
-                if let Some(name) = name {
-                    let res = self.fret.app.borrow_mut().quickmarks.add(&name, &url);
-                    if let Err(error) = res {
-                        self.push_status_message(MessageLevel::Error, "quickmarks", error.to_string());
-                    } else {
-                        self.push_status_message(MessageLevel::Info, "quickmarks", format!("Added quickmark '{name}'"));
-                    }
-                } else {
-                    self.open_command_overlay(":", &format!("quickmark-add {url}"), false, false, window, cx);
-                }
-            }
-            BrowserCommand::QuickmarkDel { name, all } => {
-                let mut app = self.fret.app.borrow_mut();
-                let res = if all {
-                    app.quickmarks.replace(Vec::new())
-                } else if let Some(name) = name {
-                    app.quickmarks.delete(&name).map(|_| ())
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = res {
-                    drop(app);
-                    self.push_status_message(MessageLevel::Error, "quickmarks", error.to_string());
-                }
-            }
-            BrowserCommand::QuickmarkLoad { name, target } => {
-                let url = self.fret.app.borrow().quickmarks.get(&name).map(str::to_owned);
-                match url {
-                    Some(url) => self.open_url_with_target(&url, target, window, cx),
-                    None => self.push_status_message(
-                        MessageLevel::Warning,
-                        "quickmarks",
-                        format!("Quickmark '{name}' not found"),
-                    ),
-                }
-            }
             BrowserCommand::BookmarkAdd { url, title } => {
-                let url = url.unwrap_or_else(|| self.active_url());
-                let title = title.unwrap_or_else(|| self.active_title());
-                let res = self.fret.app.borrow_mut().plain_bookmarks.add(&url, &title);
-                self.add_bookmark_direct(&url, &title);
-                match res {
-                    Ok(()) => self.push_status_message(MessageLevel::Info, "bookmarks", format!("Bookmarked {url}")),
-                    Err(error) => self.push_status_message(MessageLevel::Error, "bookmarks", error.to_string()),
+                if url.is_none() && title.is_none() {
+                    let active_url = self.active_url();
+                    let active_title = self.active_title();
+                    let prefill = if active_title.trim().is_empty() {
+                        format!("bookmark-add {active_url} ")
+                    } else {
+                        format!("bookmark-add {active_url} {active_title}")
+                    };
+                    self.open_command_overlay(":", &prefill, false, false, window, cx);
+                } else {
+                    let url = url.unwrap_or_else(|| self.active_url());
+                    let title = title.unwrap_or_else(|| self.active_title());
+                    let res = self.fret.app.borrow_mut().plain_bookmarks.add(&url, &title);
+                    self.add_bookmark_direct(&url, &title);
+                    match res {
+                        Ok(()) => {
+                            let label = if title.trim().is_empty() { url } else { title };
+                            self.push_status_message(MessageLevel::Info, "bookmarks", format!("Bookmarked {label}"));
+                        }
+                        Err(error) => self.push_status_message(MessageLevel::Error, "bookmarks", error.to_string()),
+                    }
                 }
             }
             BrowserCommand::BookmarkDel { url, all } => {
@@ -3609,7 +3726,10 @@ impl Shell {
             BrowserCommand::BookmarkLoad { url, target } => {
                 let resolved = {
                     let app = self.fret.app.borrow();
-                    resolve_open_url(&app.config, &url)
+                    app.plain_bookmarks
+                        .find_by_name_or_url(&url)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| resolve_open_url(&app.config, &url))
                 };
                 self.open_url_with_target(&resolved, target, window, cx);
             }
@@ -4236,9 +4356,7 @@ impl Shell {
         if name == "tabs.collapsed"
             && let Some(collapsed) = value.as_bool()
         {
-            self.fret.sidebar_collapsed = collapsed;
-            self.sync_views(window);
-            cx.notify();
+            self.set_sidebar_collapsed(collapsed, window, cx);
         }
         if name.starts_with("ui.theme") || name.starts_with("ui.auto_theme") || name.starts_with("colors.") {
             self.emit_lua_event(LuaEvent::ThemeChanged, BTreeMap::new(), window, cx);
@@ -4470,7 +4588,14 @@ impl Shell {
                     default,
                     secret,
                 } => {
-                    let theme = self.fret.app.borrow().config.theme();
+                    let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
                     let field = cx.new(|cx| {
                         let mut f = TextField::new(default.clone(), cx);
                         f.is_masked = secret;
@@ -4669,37 +4794,9 @@ impl Shell {
                         .unwrap_or_default();
                     self.apply_lua_actions(follow_up, window, cx);
                 }
-                LuaAction::QueryQuickmarks { request_id } => {
-                    let items = self.fret.app.borrow().quickmarks.list();
-                    let follow_up = self
-                        .fret
-                        .app
-                        .borrow_mut()
-                        .lua
-                        .resolve_quickmarks(request_id, Some(items), None)
-                        .unwrap_or_default();
-                    self.apply_lua_actions(follow_up, window, cx);
-                }
                 LuaAction::SetBookmarks { request_id, items } => {
                     self.replace_bookmarks_from_lua(&items);
                     let res = self.fret.app.borrow_mut().plain_bookmarks.replace(items);
-                    if let Some(req) = request_id {
-                        let (ok, err) = match res {
-                            Ok(()) => (true, None),
-                            Err(e) => (false, Some(e.to_string())),
-                        };
-                        let follow_up = self
-                            .fret
-                            .app
-                            .borrow_mut()
-                            .lua
-                            .resolve_set_marks(req, ok, err.as_deref())
-                            .unwrap_or_default();
-                        self.apply_lua_actions(follow_up, window, cx);
-                    }
-                }
-                LuaAction::SetQuickmarks { request_id, items } => {
-                    let res = self.fret.app.borrow_mut().quickmarks.replace(items);
                     if let Some(req) = request_id {
                         let (ok, err) = match res {
                             Ok(()) => (true, None),
@@ -4804,7 +4901,14 @@ impl Shell {
         }
         if input.id == GROUP_COLOR_INPUT_ID {
             if let Some(group_id) = self.fret.pending_group_color_id.take() {
-                let theme = self.fret.app.borrow().config.theme();
+                let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
                 if let Some(rgba) = parse_accent_color(&text, &theme) {
                     if let Some(group) = self.fret.groups.iter_mut().find(|g| g.id == group_id) {
                         group.accent = rgba;
@@ -4855,7 +4959,14 @@ impl Shell {
         }
         if input.id == WS_COLOR_INPUT_ID {
             if let Some(ws_id) = self.fret.pending_ws_color_id.take() {
-                let theme = self.fret.app.borrow().config.theme();
+                let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
                 if let Some(rgba) = parse_accent_color(&text, &theme) {
                     if let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id) {
                         ws.accent = rgba;
@@ -4981,13 +5092,14 @@ impl Shell {
             ChromeAction::Reload => self.reload(window, cx),
             ChromeAction::EditLocation => self.edit_location(window, cx),
             ChromeAction::ToggleAdblock => self.toggle_bool_setting("content.blocking.enabled", None, window, cx),
+            ChromeAction::CloseWindow => self.close_window(window, cx),
             ChromeAction::ToggleDarkMode => {
                 self.toggle_bool_setting("colors.webpage.darkmode.enabled", None, window, cx)
             }
             ChromeAction::ResetZoom => self.with_active_view(crate::hub::Hub::reset_zoom),
             ChromeAction::ToggleSidebarCollapsed => {
-                self.fret.sidebar_collapsed = !self.fret.sidebar_collapsed;
-                cx.notify();
+                let next = !self.fret.sidebar_collapsed;
+                self.set_sidebar_collapsed(next, window, cx);
             }
             ChromeAction::ToggleCompact => {
                 self.toggle_tab_bar_visibility(window, cx);
@@ -5123,7 +5235,14 @@ impl Shell {
             }
             ChromeAction::ApplyPickerValue { target, value } => {
                 self.fret.picker_overlay = None;
-                let theme = self.fret.app.borrow().config.theme();
+                let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
                 match target {
                     PickerTarget::WorkspaceIcon(ws_id) => {
                         if let Some(ws) = self.fret.workspaces.iter_mut().find(|w| w.id == ws_id) {
@@ -5235,6 +5354,9 @@ impl Shell {
             }
             ChromeAction::SwitchWorkspace(id) => {
                 self.fret.active_workspace_id = id;
+                if let Some(pos) = self.fret.workspaces.iter().position(|w| w.id == id) {
+                    self.fret.workspace_bar_scroll.scroll_to_item(pos);
+                }
                 if let Some(index) = self
                     .panes
                     .iter()
@@ -5318,7 +5440,7 @@ impl Shell {
                 } else {
                     Vec::new()
                 };
-                let entries = if selected.len() > 1 && selected.contains(&view) {
+                let mut entries = if selected.len() > 1 && selected.contains(&view) {
                     use super::chrome::TabBatchOp;
                     let n = selected.len();
                     let all_pinned = selected
@@ -5462,6 +5584,38 @@ impl Shell {
                         },
                     ]
                 };
+                if matches!(
+                    self.fret.app.borrow().config.tab_position(),
+                    crate::contract::TabPosition::Left | crate::contract::TabPosition::Right
+                ) {
+                    entries.push(ChromeMenuEntry {
+                        label: if self.fret.sidebar_collapsed {
+                            "Expand tab bar"
+                        } else {
+                            "Collapse tab bar"
+                        }
+                        .to_owned(),
+                        action: ChromeAction::ToggleSidebarCollapsed,
+                        is_danger: false,
+                        is_separator_before: true,
+                    });
+                }
+                self.fret.last_menu_position = position;
+                self.fret.context_menu = Some(ChromeContextMenu { position, entries });
+                cx.notify();
+            }
+            ChromeAction::OpenTabBarMenu { position } => {
+                let entries = vec![ChromeMenuEntry {
+                    label: if self.fret.sidebar_collapsed {
+                        "Expand tab bar"
+                    } else {
+                        "Collapse tab bar"
+                    }
+                    .to_owned(),
+                    action: ChromeAction::ToggleSidebarCollapsed,
+                    is_danger: false,
+                    is_separator_before: false,
+                }];
                 self.fret.last_menu_position = position;
                 self.fret.context_menu = Some(ChromeContextMenu { position, entries });
                 cx.notify();
@@ -5636,17 +5790,21 @@ impl Shell {
             }
             ChromeAction::SelectOverlayItem { id, index } => self.resolve_select_overlay(id, Some(index), window, cx),
             ChromeAction::SubmitInputOverlay { id, text } => {
-                self.fret.input_overlay = None;
-                self.fret.input_field = None;
-                let actions = self
-                    .fret
-                    .app
-                    .borrow_mut()
-                    .lua
-                    .resolve_ui_input(id, Some(text))
-                    .unwrap_or_default();
-                self.apply_lua_actions(actions, window, cx);
-                self.focus_pane(self.active, window, cx);
+                if self.fret.input_overlay.as_ref().is_some_and(|input| input.id == id) {
+                    self.submit_input_overlay(window, cx);
+                } else {
+                    self.fret.input_overlay = None;
+                    self.fret.input_field = None;
+                    let actions = self
+                        .fret
+                        .app
+                        .borrow_mut()
+                        .lua
+                        .resolve_ui_input(id, Some(text))
+                        .unwrap_or_default();
+                    self.apply_lua_actions(actions, window, cx);
+                    self.focus_pane(self.active, window, cx);
+                }
             }
             ChromeAction::ToggleFilePickerMark { id, index } => {
                 if let Some(picker) = &mut self.fret.file_picker
@@ -5694,6 +5852,8 @@ impl Shell {
                         PendingA11y::FollowSearchMatch { open_in_new_tab } => {
                             self.follow_active_search_match(open_in_new_tab, window, cx);
                         }
+                        PendingA11y::SetMark { register } => self.set_mark_with_tree(register, cx),
+                        PendingA11y::JumpMark { register } => self.jump_mark_with_tree(register, window, cx),
                         PendingA11y::Blur => self.blur_active_page_focus(),
                     }
                 }
@@ -5821,7 +5981,11 @@ impl Shell {
         let (config, adblock_enabled, force_dark, lua_widgets) = {
             let mut app = self.fret.app.borrow_mut();
             let cfg = &app.config;
-            let theme = cfg.theme();
+            let theme = if self.is_private {
+                cfg.theme().with_private_tint()
+            } else {
+                cfg.theme()
+            };
             let tab_show = if self.fret.tab_bar_force_visible {
                 TabShow::Always
             } else {
@@ -5862,6 +6026,8 @@ impl Shell {
             let hints_padding = padding_of("hints.padding", (1.0, 3.0, 1.0, 3.0));
             let statusbar_padding = padding_of("statusbar.padding", (2.0, 6.0, 2.0, 6.0));
             let widgets = cfg.statusbar_widgets().to_vec();
+            let tabs_widgets = cfg.get_string_list("tabs.widgets").to_vec();
+            let sidebar_width = cfg.tab_width() as f32;
             let chrome_cfg = ChromeConfig {
                 theme,
                 tab_position: cfg.tab_position(),
@@ -5883,8 +6049,10 @@ impl Shell {
                 tabs_padding,
                 hints_padding,
                 statusbar_padding,
-                sidebar_width: cfg.tab_width() as f32,
+                sidebar_width,
+                sidebar_width_override: None,
                 sidebar_collapsed: self.fret.sidebar_collapsed,
+                tabs_widgets,
                 tab_show_edge_px: cfg.get_int("tabs.show_edge_px").clamp(2, 100) as f32,
                 tab_island: cfg.get_bool("tabs.island"),
                 tab_bar_revealed: self.fret.tab_bar_focus.active || self.fret.tab_bar_hover_revealed,
@@ -5894,6 +6062,8 @@ impl Shell {
                 is_switching_tabs: self.fret.is_switching_tabs,
                 split_gap: crate::ui::theme::PANE_GAP,
                 statusbar_position: cfg.statusbar_position(),
+                statusbar_progress_height: cfg.get_int("statusbar.progress_height").clamp(0, 12) as f32,
+                statusbar_hide_inactive_nav: cfg.get_bool("statusbar.hide_inactive_nav"),
                 statusbar_show: cfg.statusbar_show(),
                 statusbar_widgets: widgets.clone(),
                 overlay_position: cfg.overlay_position(),
@@ -5912,6 +6082,18 @@ impl Shell {
             }
             (chrome_cfg, adblock, dark, lua_widgets)
         };
+
+        let sidebar_width_override = self.current_animated_sidebar_width(Instant::now());
+        if sidebar_width_override.is_some() {
+            let shell = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = shell.update(cx, |_, cx| cx.notify());
+            });
+        } else if self.fret.sidebar_width_anim.is_some() {
+            self.fret.sidebar_width_anim = None;
+        }
+        let mut config = config;
+        config.sidebar_width_override = sidebar_width_override;
 
         let tab_numbers: BTreeMap<ViewId, usize> = self.real_tab_numbers().into_iter().collect();
         let tabs: Vec<TabSummary> = self
@@ -6065,6 +6247,7 @@ impl Shell {
             tab_bar_focus,
             tab_bar_focus_handle: self.fret.tab_bar_focus_handle.clone(),
             tab_bar_scroll: Some(self.fret.tab_bar_scroll.clone()),
+            workspace_bar_scroll: Some(self.fret.workspace_bar_scroll.clone()),
             favicon_cache: self.fret.favicon_cache.clone(),
             preview_cache: self.fret.preview_cache.clone(),
             location_field: self.omnibox_location_field(),
@@ -6299,21 +6482,42 @@ impl Shell {
         }
     }
 
-    /// Toggles the tab bar between pinned-visible and the configured `tabs.show` behavior.
-    ///
-    /// When `tabs.show` is `always`, toggles between visible and hidden.
+    /// Toggles the tab bar between shown and hidden, honoring the current rendered visibility.
     pub(super) fn toggle_tab_bar_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let configured = self.fret.app.borrow().config.tab_show();
-        if configured == TabShow::Always {
+        let effective_show = if self.fret.tab_bar_force_visible {
+            TabShow::Always
+        } else {
+            configured
+        };
+        let real_count = self.panes.iter().filter(|p| p.split_clone_of.is_none()).count();
+        let docked = !self.is_app_mode
+            && effective_show != TabShow::Switching
+            && chrome::should_show_tabs(
+                effective_show,
+                real_count,
+                self.fret.compact,
+                self.fret.is_switching_tabs,
+                self.is_fullscreen(),
+            );
+        let overlay = !docked
+            && (self.fret.tab_bar_focus.active
+                || self.fret.tab_bar_hover_revealed
+                || (effective_show == TabShow::Switching
+                    && self.fret.is_switching_tabs
+                    && !self.is_app_mode
+                    && !self.is_fullscreen()));
+        let is_showing = docked || overlay;
+        if is_showing {
             self.fret.tab_bar_force_visible = false;
-            self.fret.compact = !self.fret.compact;
+            self.fret.tab_bar_hover_revealed = false;
+            self.fret.tab_bar_hide_at = None;
+            self.fret.compact = configured != TabShow::Switching;
         } else {
             self.fret.compact = false;
-            self.fret.tab_bar_force_visible = !self.fret.tab_bar_force_visible;
-            if self.fret.tab_bar_force_visible {
-                self.fret.tab_bar_hover_revealed = false;
-                self.fret.tab_bar_hide_at = None;
-            }
+            self.fret.tab_bar_force_visible = configured != TabShow::Always;
+            self.fret.tab_bar_hover_revealed = false;
+            self.fret.tab_bar_hide_at = None;
         }
         self.sync_views(window);
         cx.notify();
@@ -6369,11 +6573,7 @@ impl Shell {
 
         let bar_extent = match tab_position {
             crate::contract::TabPosition::Left | crate::contract::TabPosition::Right => {
-                if self.fret.sidebar_collapsed || sidebar_width < chrome::SIDEBAR_RAIL_THRESHOLD {
-                    sidebar_width.clamp(48.0, 60.0)
-                } else {
-                    sidebar_width.max(chrome::SIDEBAR_EXPANDED_THRESHOLD)
-                }
+                chrome::effective_sidebar_target_width(sidebar_width, self.fret.sidebar_collapsed)
             }
             crate::contract::TabPosition::Top | crate::contract::TabPosition::Bottom => 36.0,
         };
@@ -6391,9 +6591,39 @@ impl Shell {
         }
     }
 
+    fn set_sidebar_collapsed(&mut self, collapsed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fret.sidebar_collapsed == collapsed {
+            return;
+        }
+        let now = Instant::now();
+        let configured = self.fret.app.borrow().config.tab_width() as f32;
+        let from = self
+            .current_animated_sidebar_width(now)
+            .unwrap_or_else(|| chrome::effective_sidebar_target_width(configured, self.fret.sidebar_collapsed));
+        let to = chrome::effective_sidebar_target_width(configured, collapsed);
+        self.fret.sidebar_collapsed = collapsed;
+        self.fret.sidebar_width_anim = if (from - to).abs() > 0.5 {
+            Some((from, to, now))
+        } else {
+            None
+        };
+        self.sync_views(window);
+        cx.notify();
+    }
+
+    fn current_animated_sidebar_width(&self, now: Instant) -> Option<f32> {
+        const DURATION_SECS: f32 = 0.18;
+        let (from, to, started_at) = self.fret.sidebar_width_anim?;
+        let t = (now.duration_since(started_at).as_secs_f32() / DURATION_SECS).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return None;
+        }
+        let eased = 1.0 - (1.0 - t).powi(3);
+        Some(from + (to - from) * eased)
+    }
+
     fn tab_bar_items(&self) -> Vec<TabBarItem> {
         let ws_id = self.fret.active_workspace_id;
-        let is_collapsed = self.fret.sidebar_collapsed;
         let mut items = Vec::new();
         let mut regular = Vec::new();
         for pane in &self.panes {
@@ -6411,7 +6641,7 @@ impl Shell {
             if let Some(group_id) = pane.group_id
                 && let Some(group) = self.fret.groups.iter().find(|g| g.id == group_id)
             {
-                if (!is_collapsed || group.collapsed) && seen_groups.insert(group_id) {
+                if seen_groups.insert(group_id) {
                     items.push(TabBarItem::Group(group_id));
                 }
                 if group.collapsed {
@@ -6637,6 +6867,9 @@ impl Shell {
             accent,
         });
         self.fret.active_workspace_id = next_id;
+        if let Some(pos) = self.fret.workspaces.iter().position(|w| w.id == next_id) {
+            self.fret.workspace_bar_scroll.scroll_to_item(pos);
+        }
         // New workspaces always open with `url.start_pages` (falling back to default page, then blank).
         let start_urls: Vec<String> = {
             let app = self.fret.app.borrow();
@@ -6806,7 +7039,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let theme = self.fret.app.borrow().config.theme();
+        let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
         let field = cx.new(|cx| {
             let mut f = TextField::new(initial.clone(), cx);
             f.set_theme_colors(&theme);
@@ -6823,6 +7063,92 @@ impl Shell {
         });
         self.sync_views(window);
         cx.notify();
+    }
+
+    fn select_on_remove_target(
+        &self,
+        start_pos: usize,
+        real_indices: &[usize],
+        remaining: &[usize],
+    ) -> Option<usize> {
+        if remaining.is_empty() {
+            return None;
+        }
+        let choice = self
+            .fret
+            .app
+            .borrow()
+            .config
+            .get_str("tabs.select_on_remove")
+            .to_owned();
+        match choice.as_str() {
+            "prev" => real_indices[..start_pos]
+                .iter()
+                .rev()
+                .copied()
+                .find(|idx| remaining.contains(idx))
+                .or_else(|| remaining.first().copied()),
+            "last-used" => remaining
+                .iter()
+                .copied()
+                .max_by_key(|&idx| self.panes[idx].last_used),
+            _ => real_indices[start_pos..]
+                .iter()
+                .copied()
+                .find(|idx| remaining.contains(idx))
+                .or_else(|| remaining.last().copied()),
+        }
+    }
+
+    fn unload_tabs_by_views(
+        &mut self,
+        target_views: &[ViewId],
+        warn_if_only_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target_views.is_empty() {
+            return;
+        }
+        let active_view = self.panes.get(self.active).map(|p| p.view);
+        if active_view.is_some_and(|v| target_views.contains(&v)) {
+            let real_indices = self.real_tab_indices();
+            let start_pos = real_indices
+                .iter()
+                .position(|&idx| target_views.contains(&self.panes[idx].view))
+                .unwrap_or(0);
+            let remaining: Vec<usize> = real_indices
+                .iter()
+                .copied()
+                .filter(|&idx| !target_views.contains(&self.panes[idx].view))
+                .collect();
+            if let Some(next_active) = self.select_on_remove_target(start_pos, &real_indices, &remaining) {
+                self.select_tab(next_active, window, cx);
+            } else {
+                let others: Vec<ViewId> = target_views
+                    .iter()
+                    .copied()
+                    .filter(|&v| Some(v) != active_view)
+                    .collect();
+                if others.is_empty() {
+                    if warn_if_only_active {
+                        self.push_status_message(MessageLevel::Info, "tabs", "Cannot unload the active tab");
+                    }
+                    return;
+                }
+                for view in others {
+                    if let Some(index) = self.pane_of(view) {
+                        self.unload_tab_at(index, false);
+                    }
+                }
+                return;
+            }
+        }
+        for &view in target_views {
+            if let Some(index) = self.pane_of(view) {
+                self.unload_tab_at(index, false);
+            }
+        }
     }
 
     fn unload_tab_at(&mut self, index: usize, warn_on_active: bool) {
@@ -6883,6 +7209,18 @@ impl Shell {
             return;
         };
         let visible = self.visible_tab_views();
+        let selected = if self.fret.tab_bar_focus.selection_anchor.is_some() {
+            self.fret.tab_bar_focus.selected_views(&visible)
+        } else {
+            Vec::new()
+        };
+        if selected.len() > 1 {
+            self.move_tabs_block(&selected, &visible, delta, cx);
+            if let Some(pos) = self.visible_tab_views().iter().position(|&v| v == cursor_view) {
+                self.fret.tab_bar_scroll.scroll_to_item(pos);
+            }
+            return;
+        }
         let to_idx = if let Some(cur_pos) = visible.iter().position(|&v| v == cursor_view) {
             let last_vis = visible.len().saturating_sub(1);
             let target_pos = (cur_pos as isize + delta).clamp(0, last_vis as isize) as usize;
@@ -6905,6 +7243,57 @@ impl Shell {
         if let Some(pos) = visible.iter().position(|&v| v == cursor_view) {
             self.fret.tab_bar_scroll.scroll_to_item(pos);
         }
+    }
+
+    fn move_tabs_block(
+        &mut self,
+        selected: &[ViewId],
+        visible: &[ViewId],
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let positions: Vec<usize> = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, view)| selected.contains(view).then_some(pos))
+            .collect();
+        let (Some(&first_pos), Some(&last_pos)) = (positions.first(), positions.last()) else {
+            return;
+        };
+        let Some((anchor_pos, insert_after)) =
+            chrome::block_move_anchor(visible.len(), first_pos, last_pos, delta)
+        else {
+            return;
+        };
+        let anchor_view = visible[anchor_pos];
+        let active_view = self.panes.get(self.active).map(|p| p.view);
+        self.grab = None;
+
+        let mut moving = Vec::with_capacity(selected.len());
+        let mut remaining = Vec::with_capacity(self.panes.len());
+        for pane in self.panes.drain(..) {
+            if selected.contains(&pane.view) {
+                moving.push(pane);
+            } else {
+                remaining.push(pane);
+            }
+        }
+        let Some(anchor_idx) = remaining.iter().position(|p| p.view == anchor_view) else {
+            remaining.extend(moving);
+            self.panes = remaining;
+            return;
+        };
+        let insert_at = if insert_after { anchor_idx + 1 } else { anchor_idx };
+        for (offset, pane) in moving.into_iter().enumerate() {
+            remaining.insert(insert_at + offset, pane);
+        }
+        self.panes = remaining;
+        if let Some(active) = active_view
+            && let Some(idx) = self.pane_of(active)
+        {
+            self.active = idx;
+        }
+        cx.notify();
     }
 
     fn resolve_workspace_id(&self, target: &str) -> Option<u64> {
@@ -6966,7 +7355,14 @@ impl Shell {
             return;
         }
         self.fret.pending_group_views = Some(views);
-        let theme = self.fret.app.borrow().config.theme();
+        let theme = {
+            let base = self.fret.app.borrow().config.theme();
+            if self.is_private {
+                base.with_private_tint()
+            } else {
+                base
+            }
+        };
         let field = cx.new(|cx| {
             let mut f = TextField::new(String::new(), cx);
             f.set_theme_colors(&theme);
@@ -7580,14 +7976,24 @@ impl Shell {
                 }
                 cx.stop_propagation();
             }
-            ("u", false) => {
-                let targets = self.tab_bar_target_views(&visible);
-                let warn_on_active = targets.len() == 1;
-                for view in targets {
-                    if let Some(index) = self.pane_of(view) {
-                        self.unload_tab_at(index, warn_on_active);
-                    }
+            ("d", true) => {
+                for _ in 0..count {
+                    self.reopen_closed_tab(window, cx);
                 }
+                cx.stop_propagation();
+            }
+            ("u", false) => {
+                let targets = if self.fret.tab_bar_focus.selection_anchor.is_none()
+                    && self.fret.tab_bar_focus.focused_group_id.is_none()
+                    && count > 1
+                    && let Some(cursor) = self.fret.tab_bar_focus.cursor_view
+                    && let Some(start) = visible.iter().position(|&v| v == cursor)
+                {
+                    visible.iter().skip(start).take(count as usize).copied().collect()
+                } else {
+                    self.tab_bar_target_views(&visible)
+                };
+                self.unload_tabs_by_views(&targets, targets.len() == 1, window, cx);
                 self.fret.tab_bar_focus.cancel_caret();
                 cx.notify();
                 cx.stop_propagation();

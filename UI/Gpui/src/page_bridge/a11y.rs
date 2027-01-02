@@ -1354,6 +1354,33 @@ impl A11yTree {
             .collect()
     }
 
+    /// Estimates the current viewport scroll offset `(scroll_x, scroll_y)` in CSS pixels
+    /// from the root document node and its top-level children (`boundingClientRect` coordinates).
+    pub fn scroll_offset(&self) -> (f64, f64) {
+        let mut min_x = 0.0_f64;
+        let mut min_y = 0.0_f64;
+        let mut inspect = |node: &AccessibilityNodeData| {
+            if !is_empty_rect(node.bounds) {
+                min_x = min_x.min(f64::from(node.bounds.x));
+                min_y = min_y.min(f64::from(node.bounds.y));
+            }
+        };
+        if let Some(root) = self.node(self.root_id) {
+            inspect(root);
+            for &child_id in &root.child_ids {
+                if let Some(child) = self.node(child_id) {
+                    inspect(child);
+                    for &grandchild_id in &child.child_ids {
+                        if let Some(grandchild) = self.node(grandchild_id) {
+                            inspect(grandchild);
+                        }
+                    }
+                }
+            }
+        }
+        ((-min_x).max(0.0), (-min_y).max(0.0))
+    }
+
     /// Estimates the rendered document content `(width, height)` in CSS pixels from node bounds.
     pub fn document_extent(&self) -> (f64, f64) {
         let mut min_x = f32::INFINITY;
@@ -2119,5 +2146,38 @@ mod tests {
             Some("https://example.com/target")
         );
         assert_eq!(tree.link_url_for_search_match("FRET", 1), None);
+    }
+
+    #[test]
+    fn scroll_offset_reads_negative_top_level_bounds() {
+        let root = node(
+            1,
+            -1,
+            vec![2],
+            "document",
+            "",
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+        );
+        let html = node(
+            2,
+            1,
+            vec![],
+            "generic",
+            "",
+            Rect {
+                x: -40,
+                y: -650,
+                width: 900,
+                height: 2400,
+            },
+        );
+        let mut tree = A11yTree::default();
+        tree.update_tree(vec![root, html], 1);
+        assert_eq!(tree.scroll_offset(), (40.0, 650.0));
     }
 }

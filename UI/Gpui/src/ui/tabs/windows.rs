@@ -100,7 +100,7 @@ pub(in crate::ui) fn open_window_with_startup_tabs(
     is_private: bool,
     is_app_mode: bool,
     app_id: Option<String>,
-    tabs: Vec<crate::ui::fret::StartupTab>,
+    session: crate::ui::fret::StartupSession,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
     let options = WindowOptions {
@@ -118,7 +118,7 @@ pub(in crate::ui) fn open_window_with_startup_tabs(
     });
     cx.spawn(async move |cx| {
         window.await?.update(cx, |shell, window, cx| {
-            let started = shell.start_with_tabs(tabs, window, cx);
+            let started = shell.start_with_tabs(session, window, cx);
             if started.is_err() {
                 shell.close_window(window, cx);
             }

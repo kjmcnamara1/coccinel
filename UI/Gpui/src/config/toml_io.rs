@@ -46,7 +46,6 @@ pub struct ConfigPaths {
     pub plugins_toml: PathBuf,
     pub pack_lock_json: PathBuf,
     pub themes_dir: PathBuf,
-    pub quickmarks_file: PathBuf,
     /// Search engines as Vimium C search engine rules.
     pub searchengines_file: PathBuf,
     pub bookmarks_urls_file: PathBuf,
@@ -65,7 +64,6 @@ impl ConfigPaths {
             plugins_toml: config_dir.join("plugins.toml"),
             pack_lock_json: data_dir.join("fret-pack-lock.json"),
             themes_dir: config_dir.join("themes"),
-            quickmarks_file: config_dir.join("quickmarks"),
             searchengines_file: config_dir.join("searchengines"),
             bookmarks_urls_file: config_dir.join("bookmarks").join("urls"),
             sessions_dir: data_dir.join("sessions"),
@@ -128,7 +126,6 @@ impl ConfigPaths {
              plugins.toml: {}\n\
              fret-pack-lock.json: {}\n\
              themes_dir: {}\n\
-             quickmarks: {}\n\
              bookmarks: {}\n\
              sessions_dir: {}\n\
              stores_dir: {}\n\
@@ -141,7 +138,6 @@ impl ConfigPaths {
             self.plugins_toml.display(),
             self.pack_lock_json.display(),
             self.themes_dir.display(),
-            self.quickmarks_file.display(),
             self.bookmarks_urls_file.display(),
             self.sessions_dir.display(),
             self.stores_dir.display(),

@@ -97,8 +97,10 @@ fn save_and_load_round_trip_every_field() {
                 url: "https://a.test/page?q=1".to_owned(),
                 title: "A \"quoted\" title".to_owned(),
                 pinned: true,
+                muted: true,
                 active: true,
                 workspace_id: 7,
+                group_id: Some(3),
                 scroll_y: 123.5,
                 view_id: 42,
                 private: false,
@@ -112,6 +114,22 @@ fn save_and_load_round_trip_every_field() {
             icon: "briefcase".to_owned(),
             accent: 0x1234_56ff,
         }],
+        groups: vec![
+            crate::contract::TabGroupInfo {
+                id: 3,
+                name: "Research".to_owned(),
+                icon: Some("📚".to_owned()),
+                accent: 0x9ece_6aff,
+                collapsed: true,
+            },
+            crate::contract::TabGroupInfo {
+                id: 4,
+                name: "Elden Ring".to_owned(),
+                icon: None,
+                accent: 0xe0af_68ff,
+                collapsed: false,
+            },
+        ],
         split_layout: Some(SplitNode::Split {
             direction: SplitDirection::Vertical,
             ratio: 0.25,

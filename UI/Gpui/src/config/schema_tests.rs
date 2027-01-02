@@ -802,7 +802,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "completion.open_categories",
         r#"StringList"#,
-        r#"StringList(["searchengines", "quickmarks", "bookmarks", "history", "filesystem"])"#,
+        r#"StringList(["searchengines", "bookmarks", "history", "filesystem"])"#,
         "None",
         "None",
     ),
@@ -1562,11 +1562,25 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
     ),
     (
+        "statusbar.hide_inactive_nav",
+        r#"Bool"#,
+        r#"Bool(false)"#,
+        "None",
+        "None",
+    ),
+    (
         "statusbar.position",
         r#"Enum(["top", "bottom"])"#,
         r#"String("bottom")"#,
         "None",
         "None",
+    ),
+    (
+        "statusbar.progress_height",
+        r#"Int"#,
+        r#"Int(2)"#,
+        "Some(0)",
+        "Some(12)",
     ),
     (
         "statusbar.show",
@@ -1578,7 +1592,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "statusbar.widgets",
         r#"StringList"#,
-        r#"StringList(["keypress", "search_match", "url", "scroll", "history", "tabs", "progress"])"#,
+        r#"StringList(["mode", "url", "keypress", "search_match", "history", "refresh", "block", "extensions", "close"])"#,
         "None",
         "None",
     ),
@@ -1690,7 +1704,7 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "tabs.title.format",
         r#"String"#,
-        r#"String("{audio}{index}: {current_title}")"#,
+        r#"String("{current_title}")"#,
         "None",
         "None",
     ),
@@ -1702,6 +1716,13 @@ const EXPECTED_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "None",
     ),
     ("tabs.tooltips", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
+    (
+        "tabs.widgets",
+        r#"StringList"#,
+        r#"StringList(["pinned", "tabs", "new_tab", "collapse", "workspaces"])"#,
+        "None",
+        "None",
+    ),
     ("tabs.tooltips.max_width", r#"Int"#, r#"Int(280)"#, "Some(120)", "None"),
     ("tabs.tooltips.show_memory", r#"Bool"#, r#"Bool(true)"#, "None", "None"),
     ("tabs.tooltips.show_preview", r#"Bool"#, r#"Bool(true)"#, "None", "None"),

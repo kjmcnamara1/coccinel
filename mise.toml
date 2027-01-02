@@ -1,7 +1,8 @@
 # Development tools and tasks for Fret. Run `mise tasks` to list them.
-# The engine builds through Meta/ladybird.py, and the GPUI UI in UI/Gpui is a Cargo workspace of its own.
+# The GPUI UI in UI/Gpui is the browser (`fret`) and uses primary task names.
+# Upstream Ladybird engine tasks live under `engine:` to keep fork work cleanly separated.
 # System libraries and compilers come from the distribution, as Documentation/BuildInstructionsLadybird.md lists.
-# `nice` runs builds at a low priority so the desktop stays responsive. The browsers themselves run at normal priority.
+# `nice` runs builds at a low priority so the desktop stays responsive. The browser itself runs at normal priority.
 # Put machine-specific values, such as FRET_BUILD for a worktree, in mise.local.toml.
 
 [tools]
@@ -22,9 +23,105 @@ FRET_BUILD = "{{ env.FRET_BUILD | default(value=exec(command='dirname \"$(git -C
 # Four jobs keep the link steps within 14 GB of memory.
 CARGO_BUILD_JOBS = "4"
 
-# Engine
+# Fret (GPUI UI)
 
-[tasks."deps:check"]
+[tasks.fmt]
+description = "Format the Fret GPUI UI"
+dir = "{{ config_root }}/UI/Gpui"
+run = "cargo fmt"
+
+[tasks."fmt:check"]
+description = "Check the formatting of the Fret GPUI UI"
+dir = "{{ config_root }}/UI/Gpui"
+run = "cargo fmt --check"
+
+[tasks.lint]
+description = "Run clippy on the Fret GPUI UI"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo clippy --all-targets"
+
+[tasks.check]
+description = "Type-check the Fret GPUI UI without building"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo check --all-targets"
+
+[tasks.test]
+description = "Run the Fret GPUI UI unit tests"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo test"
+
+[tasks.ci]
+description = "Run every check on the Fret GPUI UI"
+depends = ["fmt:check", "lint", "test"]
+
+[tasks.build]
+description = "Build the Fret debug binary"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo build"
+
+[tasks."build:release"]
+description = "Build the Fret release binary"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = "nice cargo build --release"
+
+[tasks.run]
+description = "Build and run Fret using the build tree's Hub; extra arguments are URLs or options"
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", FRET_HUB = "{{ env.FRET_HUB | default(value=env.FRET_BUILD ~ '/libexec/ladybird-hub') }}" }
+run = 'nice cargo build && cargo run --'
+
+[tasks."run:trace"]
+description = "Run Fret and log Hub messages the UI does not handle"
+dir = "{{ config_root }}/UI/Gpui"
+env = { FRET_TRACE = "1", LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", FRET_HUB = "{{ env.FRET_HUB | default(value=env.FRET_BUILD ~ '/libexec/ladybird-hub') }}" }
+run = 'nice cargo build && cargo run --'
+
+[tasks.install]
+description = "Install the engine runtime, fret binary, desktop entry, and icons into ~/.local"
+depends = ["engine:install"]
+dir = "{{ config_root }}/UI/Gpui"
+env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
+run = '''
+set -euo pipefail
+nice cargo install --path . --locked --root ~/.local
+rm -f ~/.local/bin/fret_gpui ~/.local/share/applications/fret-gpui.desktop
+install -dm755 ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps ~/.local/share/icons/hicolor/256x256/apps
+sed -e "s|@FRET_BIN@|${HOME}/.local/bin/fret|g" fret.desktop > ~/.local/share/applications/fret.desktop
+install -m644 ../Icons/fret.svg ~/.local/share/icons/hicolor/scalable/apps/fret-gpui.svg
+install -m644 ../Icons/fret.png ~/.local/share/icons/hicolor/256x256/apps/fret-gpui.png
+if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database ~/.local/share/applications || true; fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor || true; fi
+'''
+
+[tasks.uninstall]
+description = "Remove fret, desktop entry, icons, and installed engine helpers from ~/.local"
+run = '''
+set -euo pipefail
+cargo uninstall fret --root ~/.local || true
+cargo uninstall fret_gpui --root ~/.local || true
+rm -f ~/.local/bin/fret_gpui ~/.local/bin/ladybird \
+  ~/.local/libexec/ladybird-* \
+  ~/.local/share/applications/fret.desktop \
+  ~/.local/share/applications/fret-gpui.desktop \
+  ~/.local/share/icons/hicolor/scalable/apps/fret-gpui.svg \
+  ~/.local/share/icons/hicolor/256x256/apps/fret-gpui.png
+if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database ~/.local/share/applications || true; fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor || true; fi
+'''
+
+[tasks.clean]
+description = "Remove the Fret GPUI UI build output"
+dir = "{{ config_root }}/UI/Gpui"
+run = "cargo clean"
+
+# Engine (Ladybird)
+
+[tasks."engine:deps"]
 description = "Check system build tools that mise cannot install (see Documentation/BuildInstructionsLadybird.md)"
 run = '''
 missing=""
@@ -44,123 +141,34 @@ fi
 echo "All required system build dependencies found."
 '''
 
-[tasks.build]
-description = "Build the engine and the Qt UI"
+[tasks."engine:build"]
+description = "Build the Ladybird engine"
 run = "nice python3 Meta/ladybird.py build -j8"
 
-[tasks.run]
-description = "Build and run the Qt browser"
-run = "nice python3 Meta/ladybird.py build -j8 && python3 Meta/ladybird.py run --no-build"
+[tasks."engine:install"]
+description = "Install the Ladybird engine runtime into ~/.local (without the Qt browser binary)"
+run = '''
+set -euo pipefail
+nice python3 Meta/ladybird.py build -j8
+cmake --install "$FRET_BUILD" --prefix ~/.local --component ladybird_Runtime
+rm -f ~/.local/bin/ladybird
+'''
 
-[tasks.test]
-description = "Run the engine tests; an argument filters them by regex"
+[tasks."engine:test"]
+description = "Run the Ladybird engine tests; an argument filters them by regex"
 run = "nice python3 Meta/ladybird.py test -j8"
 
-[tasks.lint]
-description = "Run every linter the CI runs"
+[tasks."engine:lint"]
+description = "Run every linter the upstream CI runs"
 run = "Meta/lint-ci.sh"
 
-[tasks.fmt]
-description = "Format the C++ code"
+[tasks."engine:fmt"]
+description = "Format the engine C++ code"
 run = "python3 Meta/Linters/lint_clang_format.py --overwrite-inplace"
 
-[tasks.install]
-description = "Install the engine and the Qt browser"
-run = "nice python3 Meta/ladybird.py install -j8"
-
-[tasks.clean]
-description = "Remove the engine build"
+[tasks."engine:clean"]
+description = "Remove the Ladybird engine build"
 run = "python3 Meta/ladybird.py clean"
-
-# GPUI UI
-
-[tasks."gpui:fmt"]
-description = "Format the GPUI UI"
-dir = "{{ config_root }}/UI/Gpui"
-run = "cargo fmt"
-
-[tasks."gpui:fmt:check"]
-description = "Check the formatting of the GPUI UI"
-dir = "{{ config_root }}/UI/Gpui"
-run = "cargo fmt --check"
-
-[tasks."gpui:lint"]
-description = "Run clippy on the GPUI UI"
-dir = "{{ config_root }}/UI/Gpui"
-env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
-run = "nice cargo clippy --all-targets"
-
-[tasks."gpui:check"]
-description = "Type-check the GPUI UI without building"
-dir = "{{ config_root }}/UI/Gpui"
-env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
-run = "nice cargo check --all-targets"
-
-[tasks."gpui:test"]
-description = "Run the GPUI UI unit tests"
-dir = "{{ config_root }}/UI/Gpui"
-env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
-run = "nice cargo test"
-
-[tasks."gpui:ci"]
-description = "Run every check on the GPUI UI"
-depends = ["gpui:fmt:check", "gpui:lint", "gpui:test"]
-
-[tasks."gpui:build"]
-description = "Build the GPUI UI debug binary"
-dir = "{{ config_root }}/UI/Gpui"
-env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
-run = "nice cargo build"
-
-[tasks."gpui:build:release"]
-description = "Build the GPUI UI release binary"
-dir = "{{ config_root }}/UI/Gpui"
-env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc" }
-run = "nice cargo build --release"
-
-[tasks."gpui:run"]
-description = "Run the GPUI browser with the persistent profile; extra arguments are URLs or options"
-dir = "{{ config_root }}/UI/Gpui"
-env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", FRET_HUB = "{{ env.FRET_HUB | default(value=env.FRET_BUILD ~ '/libexec/ladybird-hub') }}" }
-run = 'nice cargo build && cargo run -- --hub "$FRET_HUB"'
-
-[tasks."gpui:run:trace"]
-description = "Run the GPUI browser and log Hub messages the UI does not handle"
-dir = "{{ config_root }}/UI/Gpui"
-env = { FRET_TRACE = "1", LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", FRET_HUB = "{{ env.FRET_HUB | default(value=env.FRET_BUILD ~ '/libexec/ladybird-hub') }}" }
-run = 'nice cargo build && cargo run -- --hub "$FRET_HUB"'
-
-[tasks."gpui:install"]
-description = "Install fret_gpui, desktop entry, and icons into ~/.local"
-dir = "{{ config_root }}/UI/Gpui"
-env = { LLVM_LIBC_INCLUDE_DIR = "{{ env.FRET_BUILD }}/vcpkg_installed/x64-linux-dynamic/include/llvm-libc", FRET_HUB = "{{ env.FRET_HUB | default(value=env.FRET_BUILD ~ '/libexec/ladybird-hub') }}" }
-run = '''
-set -euo pipefail
-nice cargo install --path . --locked --root ~/.local
-install -dm755 ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps ~/.local/share/icons/hicolor/256x256/apps
-sed -e "s|@FRET_BIN@|${HOME}/.local/bin/fret_gpui|g" -e "s|@FRET_HUB@|${FRET_HUB}|g" fret-gpui.desktop > ~/.local/share/applications/fret-gpui.desktop
-install -m644 ../Icons/fret.svg ~/.local/share/icons/hicolor/scalable/apps/fret-gpui.svg
-install -m644 ../Icons/fret.png ~/.local/share/icons/hicolor/256x256/apps/fret-gpui.png
-if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database ~/.local/share/applications || true; fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor || true; fi
-'''
-
-[tasks."gpui:uninstall"]
-description = "Remove fret_gpui, desktop entry, and icons from ~/.local"
-run = '''
-set -euo pipefail
-cargo uninstall fret_gpui --root ~/.local
-rm -f ~/.local/share/applications/fret-gpui.desktop \
-  ~/.local/share/icons/hicolor/scalable/apps/fret-gpui.svg \
-  ~/.local/share/icons/hicolor/256x256/apps/fret-gpui.png
-if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database ~/.local/share/applications || true; fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor || true; fi
-'''
-
-[tasks."gpui:clean"]
-description = "Remove the GPUI UI build output"
-dir = "{{ config_root }}/UI/Gpui"
-run = "cargo clean"
 
 # Upstream
 

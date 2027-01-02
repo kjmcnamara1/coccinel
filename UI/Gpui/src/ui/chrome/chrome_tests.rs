@@ -71,6 +71,7 @@ fn model(workspaces: Vec<WorkspaceInfo>, active_workspace_id: Option<u64>) -> Ch
         tab_bar_focus: None,
         tab_bar_focus_handle: None,
         tab_bar_scroll: None,
+        workspace_bar_scroll: None,
         favicon_cache: BTreeMap::new(),
         preview_cache: BTreeMap::new(),
         location_field: None,

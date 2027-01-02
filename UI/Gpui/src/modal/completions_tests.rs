@@ -102,10 +102,6 @@ fn data() -> CompletionData {
             name: "DuckDuckGo".to_owned(),
             url_template: "https://duckduckgo.com/?q={}".to_owned(),
         }],
-        quickmarks: vec![QuickmarkEntry {
-            name: "gh".to_owned(),
-            url: "https://github.com".to_owned(),
-        }],
         bookmarks: vec![BookmarkEntry {
             url: "https://ladybird.org".to_owned(),
             title: "Ladybird".to_owned(),
@@ -273,7 +269,7 @@ fn open_lists_default_categories_in_fret_order() {
         let items = complete(&format!(":{cmd} "));
         assert_eq!(
             categories(&items),
-            ["Search Engines", "Quickmarks", "Bookmarks", "History", "Filesystem"],
+            ["Search Engines", "Bookmarks", "History", "Filesystem"],
             "{cmd}"
         );
     }
@@ -284,15 +280,10 @@ fn open_items_carry_values_details_and_timestamps() {
     let items = complete(":open ");
     let engine = items.iter().find(|i| i.category == "Search Engines").unwrap();
     assert_eq!((engine.value.as_str(), engine.detail.as_str()), ("ddg", "DuckDuckGo"));
-    let quickmark = items.iter().find(|i| i.category == "Quickmarks").unwrap();
-    assert_eq!(
-        (quickmark.value.as_str(), quickmark.detail.as_str()),
-        ("gh", "https://github.com")
-    );
     let bookmark = items.iter().find(|i| i.category == "Bookmarks").unwrap();
     assert_eq!(
-        (bookmark.value.as_str(), bookmark.detail.as_str()),
-        ("https://ladybird.org", "Ladybird")
+        (bookmark.value.as_str(), bookmark.label.as_str(), bookmark.detail.as_str()),
+        ("https://ladybird.org", "Ladybird", "https://ladybird.org")
     );
     let news = items.iter().find(|i| i.value.contains("news")).unwrap();
     assert_eq!(news.category, "History");
@@ -302,8 +293,6 @@ fn open_items_carry_values_details_and_timestamps() {
 
 #[test]
 fn open_filters_every_category_by_query() {
-    let items = complete(":open github");
-    assert_eq!(categories(&items), ["Quickmarks"]);
     let items = complete(":open lady");
     assert_eq!(values(&items), ["https://ladybird.org"]);
     // Search engines match on their URL template as well.
@@ -406,16 +395,6 @@ fn tab_give_and_take_complete_other_windows_and_tabs() {
     assert_eq!(take[0].label, "2/1: Inbox");
     assert_eq!(values(&complete(":tab-take cal")), ["2/2"]);
     assert_eq!(values(&complete(":tab-take 2/1")), ["2/1"]);
-}
-
-#[test]
-fn quickmark_commands_complete_quickmark_names() {
-    for cmd in ["quickmark-load", "quickmark-del"] {
-        let items = complete(&format!(":{cmd} g"));
-        assert_eq!(values(&items), ["gh"], "{cmd}");
-        assert_eq!(items[0].category, "Quickmarks");
-    }
-    assert_eq!(values(&complete(":quickmark-load -t gh")), ["gh"]);
 }
 
 #[test]

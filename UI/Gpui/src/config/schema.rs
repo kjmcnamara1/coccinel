@@ -342,7 +342,7 @@ fn build_settings() -> Vec<SettingMeta> {
         meta_str(
             "completion.marks_order",
             "alphabetical",
-            "Sort order for bookmarks and quickmarks in completion.",
+            "Sort order for bookmarks in completion.",
         ),
         meta_int(
             "completion.min_chars",
@@ -358,7 +358,7 @@ fn build_settings() -> Vec<SettingMeta> {
         ),
         meta_list(
             "completion.open_categories",
-            &["searchengines", "quickmarks", "bookmarks", "history", "filesystem"],
+            &["searchengines", "bookmarks", "history", "filesystem"],
             "Categories shown for :open completion.",
         ),
         meta_bool(
@@ -1135,11 +1135,23 @@ fn build_settings() -> Vec<SettingMeta> {
             &[("top", "2"), ("bottom", "2"), ("left", "6"), ("right", "6")],
             "Padding in pixels inside the statusbar.",
         ),
+        meta_bool(
+            "statusbar.hide_inactive_nav",
+            false,
+            "Hide inactive back/forward buttons in the statusbar instead of dimming them.",
+        ),
         meta_enum(
             "statusbar.position",
             &["top", "bottom"],
             "bottom",
             "Edge where the statusbar is rendered.",
+        ),
+        meta_int(
+            "statusbar.progress_height",
+            2,
+            Some(0),
+            Some(12),
+            "Height in pixels of the site loading bar along the statusbar edge (0 to hide).",
         ),
         meta_enum(
             "statusbar.show",
@@ -1150,15 +1162,17 @@ fn build_settings() -> Vec<SettingMeta> {
         meta_list(
             "statusbar.widgets",
             &[
+                "mode",
+                "url",
                 "keypress",
                 "search_match",
-                "url",
-                "scroll",
                 "history",
-                "tabs",
-                "progress",
+                "refresh",
+                "block",
+                "extensions",
+                "close",
             ],
-            "Ordered list of widgets displayed in the statusbar.",
+            "Ordered list of widgets displayed in the statusbar (mode, url, keypress, search_match, history, refresh, block, extensions, close, downloads, muted, media, sharing, zoom, scroll, scroll_raw, tabs, progress, clock, clock:<fmt>, text:<literal>, lua:<name>).",
         ),
         // Tabs
         meta_int(
@@ -1315,7 +1329,7 @@ fn build_settings() -> Vec<SettingMeta> {
         ),
         meta_str(
             "tabs.title.format",
-            "{audio}{index}: {current_title}",
+            "{current_title}",
             "Format template for regular tab titles.",
         ),
         meta_str(
@@ -1327,6 +1341,11 @@ fn build_settings() -> Vec<SettingMeta> {
             "tabs.tooltips",
             true,
             "Show tooltip card previews when hovering over tabs.",
+        ),
+        meta_list(
+            "tabs.widgets",
+            &["pinned", "tabs", "new_tab", "collapse", "workspaces"],
+            "Ordered list of widgets displayed in the tab bar.",
         ),
         meta_int(
             "tabs.tooltips.max_width",
@@ -1554,7 +1573,6 @@ pub const NO_EFFECT_YET: &[&str] = &[
     "plugins.check_interval",
     "prompt.width",
     "search.wrap_messages",
-    "session.lazy_restore",
     "spellcheck.languages",
     "tabs.close_mouse_button",
     "tabs.close_mouse_button_on_bar",

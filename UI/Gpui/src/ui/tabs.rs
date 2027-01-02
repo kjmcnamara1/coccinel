@@ -307,29 +307,39 @@ impl Shell {
         Ok(())
     }
 
-    /// Restores startup tabs with saved title, URL, favicon, pin state, and optional lazy loading.
+    /// Restores startup tabs with saved title, URL, favicon, pin, mute, group, and optional lazy loading state.
     pub(super) fn open_first_startup_tabs(
         &mut self,
-        tabs: Vec<super::fret::StartupTab>,
+        session: super::fret::StartupSession,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        let super::fret::StartupSession { tabs, groups } = session;
         if tabs.is_empty() {
             return self.open_first_tabs(Vec::new(), window, cx);
         }
+        self.fret.groups = groups;
         let active_index = tabs.iter().position(|tab| tab.active).unwrap_or(0);
         for (idx, tab) in tabs.into_iter().enumerate() {
             let pane_idx = self.create_tab(Opening::Url(tab.url.clone()), self.panes.len(), window, cx)?;
             let view = self.panes[pane_idx].view;
             let shown_url = self.shown_url(&tab.url);
+            let group_id = tab
+                .group_id
+                .filter(|gid| self.fret.groups.iter().any(|group| group.id == *gid));
             if let Some(pane) = self.panes.get_mut(pane_idx) {
                 pane.state.url = shown_url;
                 pane.state.title = tab.title;
                 pane.is_pinned = tab.pinned;
+                pane.is_muted = tab.muted;
+                pane.group_id = group_id;
                 pane.is_unloaded = tab.lazy && idx != active_index;
             }
             if tab.pinned {
                 self.hub.set_pinned(view, true);
+            }
+            if tab.muted {
+                self.hub.toggle_mute(view);
             }
             if let Some(favicon) = tab.favicon {
                 if let Some(image) = super::chrome::convert_favicon_to_render_image(&favicon) {
@@ -338,6 +348,7 @@ impl Shell {
                 self.fret.page_bridge.favicons.insert(view, Some(favicon));
             }
         }
+        self.prune_empty_tab_groups();
         self.active = active_index.min(self.panes.len().saturating_sub(1));
         window.focus(&self.panes[self.active].focus, cx);
         self.sync_views(window);
@@ -483,6 +494,9 @@ impl Shell {
     // shortcut: pages are not asked before their window closes; run view_request_close_preflight for each tab first
     //     once the dialogs area can show before-unload prompts.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_app_mode && !self.is_private && !self.panes.is_empty() && cx.windows().len() <= 1 {
+            self.auto_save_session_if_enabled(false);
+        }
         // The page surfaces are children of the window's, so they have to go first.
         for pane in self.panes.drain(..) {
             self.hub.close_view(pane.view);

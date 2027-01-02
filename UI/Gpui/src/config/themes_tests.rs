@@ -451,3 +451,25 @@ fn fonts_parse_styles_sizes_and_families() {
     assert_eq!(parse_font_spec("monospace", "Inter", 13.0).unwrap().family, "monospace");
     assert!(parse_font_spec("  ", "Inter", 13.0).is_none());
 }
+
+#[test]
+fn private_tint_applies_purplish_shift_preserving_polarity_for_every_builtin_theme() {
+    for &name in BUILTIN_THEME_NAMES {
+        if name == "auto" {
+            continue;
+        }
+        let base = builtin_theme(name).unwrap();
+        let private = base.with_private_tint();
+        assert_ne!(private.tab_bar_bg, base.tab_bar_bg, "{name} tab_bar_bg");
+        assert_ne!(private.window_bg, base.window_bg, "{name} window_bg");
+        assert_ne!(private.status_normal_bg, base.status_normal_bg, "{name} status_normal_bg");
+        assert_ne!(private.overlay_bg, base.overlay_bg, "{name} overlay_bg");
+        assert_eq!(is_dark_color(private.tab_bar_bg), base.is_dark, "{name} polarity");
+        // Blue should rise relative to green when shifted toward purple.
+        let bg_diff = |c: u32| ((c >> 8) & 0xff) as i32 - ((c >> 16) & 0xff) as i32;
+        assert!(
+            bg_diff(private.tab_bar_bg) > bg_diff(base.tab_bar_bg),
+            "{name} should shift toward purple"
+        );
+    }
+}
