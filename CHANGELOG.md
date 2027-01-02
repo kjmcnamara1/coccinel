@@ -7,27 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2027-01-01
+
 ### Added
 - Exposed `view_toggle_picture_in_picture` on Hub IPC (backed by `WebContentServer::toggle_picture_in_picture` and `Page::toggle_picture_in_picture` with smart video scoring and tab-wide open-window lookup), added a Picture-in-Picture toggle button to default `<video controls>`, wired `BrowserCommand::PipToggle` (`gP` / `:pip-toggle`), and added full floating Picture-in-Picture window support in `UI/Gpui` (`app_id: "fret-pip"`, `title: "Picture-in-Picture"`, hover media controls, keyboard shortcuts, smart drag-to-move via `view_finish_handling_mouse_event`, edge resizing with aspect-ratio clamping, saved window size in `pip_state.json`, tab `PiP` indicator, explicit `PipEvent::Hide`, and `pip.auto_on_tab_switch`).
 - MPRIS v2.2 D-Bus media controls (`org.mpris.MediaPlayer2` / `org.mpris.MediaPlayer2.Player`) backed by Hub media session updates and actions (`media_session_update` / `media_session_action`), including metadata, extrapolated position, seek/jump signals, playback rate, artwork (`mpris:artUrl`), and `Raise`/`Quit`.
 - Favicons (cached images, `about:` SVG icons, unloaded grayscale, and monogram fallbacks) on completion rows in the tab-select menu (`T`).
 - Session favicon persistence (`<sessions_dir>/favicons/<hash>.bgra`, downscaled to at most 64x64) and startup restoration of tab titles, URLs, pinned state, active tab, and favicons before pages load.
-- Wired `session.lazy_restore` so inactive restored tabs stay unloaded (italic, muted, grayscale favicon) and defer loading until selected or reloaded.
+- Wired `session.lazy_restore` so inactive restored tabs stay unloaded (italic, muted, grayscale favicon) and defer loading until selected or reloaded; removed `session.lazy_restore` from `NO_EFFECT_YET`.
+- Added `:tab-give` and `:tab-take` commands with live cross-window tab transfer and completions.
+- Added `:version` command to open `about:version`.
+- Added `tabs.widgets` setting (default: `pinned`, `tabs`, `new_tab`, `collapse`, `workspaces`), `statusbar.progress_height`, and `statusbar.hide_inactive_nav`.
+- Added `ladybird-hub` auto-discovery and formatted Ladybird flags in `fret --help`.
+- Added private-window purple theme tinting (`ResolvedTheme::with_private_tint`) across chrome surfaces and menus.
+- Added Brave-style continuous tab group bars with cached SVG chevrons in both expanded and collapsed vertical sidebars, animated expand/collapse transition with a centered pinned toggle button, horizontal workspace scrolling with overflow edge indicators, right-edge title fade with index/close overlay, and rounded single-pane content and split-pane corners.
+- Added statusbar loading bar along the inner edge, clickable adblock toggle pill, refresh button, and red-hover window close button.
 
 ### Changed
+- Renamed crate, installed binary, and desktop entry from `fret_gpui` / `fret-gpui.desktop` to `fret` / `fret.desktop`, and reorganized `mise.toml` so GPUI tasks hold primary names and engine tasks are namespaced under `engine:`.
+- Made `statusbar.widgets` drive the full left-to-right statusbar layout (default: `["mode", "url", "keypress", "search_match", "history", "refresh", "block", "extensions", "close"]`) and styled `search_match` as a tinted pill chip.
+- Removed quickmarks in favor of named bookmarks (`b`, `B`, `m`) and removed the floating bottom-left link-hover bubble overlay.
+- Changed default `tabs.title.format` to `"{current_title}"` and reduced vertical tab bar horizontal padding.
+- Remapped Normal mode `cm` -> `tm`, `tB` -> `E`, `pp` -> `p`, `pP` -> `P`, `u` -> `tab-unload` (count-aware, following `tabs.select_on_remove`), and `D` -> `tab-undo` (count-aware).
+- Supported count prefixes for `J`/`K`/`j`/`k` in tab bar focus mode and moved multi-selected tabs together as a block.
+- Sorted which-key popup continuations case-insensitively with lowercase before uppercase.
+- Moved collapsed tab bar tab index `#` to top-right and audio/mute indicator to bottom-right with extra spacing from the favicon.
 - Moving a tab onto a tab in an expanded group now joins it into that group at its landing position; moving onto a collapsed group lands outside it so groups do not contain ungrouped tabs.
 - Moving a grouped tab past ungrouped tabs now absorbs any ungrouped tabs caught inside the group, allowing the group to be resized by moving its boundary tabs.
 - Removing a tab (or selection) from a group with `f` or `U` now places the removed tab(s) right after their group's last remaining member.
 - Pressing `f` in the tab bar on a tab or selection where all tabs are already grouped toggles them out of their group(s); pressing `f` on a group header ungroups the group and leaves its tabs selected.
-
-### Changed
 - Extracted built-in `about:` page rendering and request handling from `UI/Gpui/src/ui/fret.rs` into `UI/Gpui/src/ui/fret/builtin_pages.rs`.
 - Removed unused `UI/Gpui/src/ui/toolbar.rs` and `_unused_json_helper` in `UI/Gpui/src/lua_rt/pack.rs`.
-- Updated `fret_gpui --help` to print usage without requiring `--hub` or `FRET_HUB`.
 - Surfaced warning status messages for unimplemented Lua actions (`fret.answer_fileselect`, `fret.ui.page`, `fret.ui.css`, `fret.page.css`).
-- Replaced `/tmp` fallback loading for `quickmarks` and `bookmarks/urls` with explicit startup errors.
+- Replaced `/tmp` fallback loading for `bookmarks/urls` with explicit startup errors.
 
 ### Fixed
+- Fixed crash when expanding the vertical tab bar by replacing `window.request_animation_frame()` with `window.on_next_frame(...)`.
+- Persisted tab groups (`groups` and `group_id`) and tab mute state (`muted`) across session save/restore (with multi-window group ID remapping) and saved the session before draining panes in `close_window()`.
+- Fixed `search_match` widget to read Vim `/` and `?` search state with 1-based match indices.
+- Fixed `:tab-bar-toggle` with `tabs.show = "multiple"` to toggle based on current rendered visibility.
+- Fixed local set mark (`` ` ``) and jump mark (`'` / `''`) to read and restore viewport scroll position via a fresh accessibility tree without reloading same-URL pages.
+- Fixed `:theme` refreshing `about:settings`, themed page context menus and active workspace/tab accent colors, styled `about:settings` radio inputs with theme accent, cleaned up color swatch borders, and fixed the Confirm button in workspace/tab-group input dialogs.
 - Scoped `:tab-select` (`T`), `TabSelect`, and tab-select favicon lookup to the active workspace's tab numbering.
 - Prevented `fret.spawn` deadlocks on large stdin by writing stdin and reading stderr concurrently, with a 16 MiB output cap.
 - Prevented silent overwrite of corrupt `Bookmarks.json`, `plugin-permissions.json`, `fret.store`, and `fret-pack-lock.json` files.
@@ -101,7 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clamped workspace, tab group, and tab context menus and pickers within the window viewport.
 - Preserved splits when closing tabs and kept every workspace populated with at least one tab following `tabs.last_close`.
 
-[Unreleased]: https://github.com/kjmcnamara1/fret/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/kjmcnamara1/fret/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/kjmcnamara1/fret/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/kjmcnamara1/fret/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/kjmcnamara1/fret/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kjmcnamara1/fret/releases/tag/v0.1.0
